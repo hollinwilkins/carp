@@ -551,3 +551,55 @@ Board state after these runs:
 - `hammerblade` is loaded through xmutil, and u-dma-buf is inserted.
 - Neither survives a reboot; `hb-board.sh load` redoes both.
 - After a reboot, `k26-starter-kits` is the default app again.
+
+---
+
+## Benchmarks
+
+### B1. Tile-to-tile wake-up latency: polling vs `lr.w.aq` (2026-12-27)
+
+`bench/manycore/wake_latency/main.c`; run with
+`scripts/hb-board.sh run wake_latency hello_world 2 2`.
+
+Setup:
+- Tile (0,0) ping-pongs 100,000 round trips with a partner tile.
+- Each side stores the iteration number into the other's DMEM `flag`, then
+  waits for its own `flag` to change.
+- The wait is either a load loop (**poll**) or the `lr.w` / `lr.w.aq`
+  sequence (`software/spmd/bsg_lr_acq/main.c`), where `lr.w.aq` stalls the
+  core until a remote store clears the reservation.
+
+Timing:
+- The vanilla core has no cycle CSR (`bsg_vanilla_defines.svh:147-163`
+  lists every CSR it has). So each phase is bracketed by host-I/O stores, and
+  the ARM timestamps them with `CLOCK_MONOTONIC` (patch 0001, now
+  `0001-hammerblade-example-ps-reporting.patch`).
+- Cycles per round trip = elapsed × 20 MHz / N. With N = 10⁵, the ARM's µs
+  polling jitter is < 0.01 cycle.
+- `hb-sim.sh` and `hb-board.sh` build `bench/manycore/<prog>` out of tree
+  (`scripts/hb-bench.sh`) when that directory exists. Pass
+  `HB_BENCH_ARGS="N_ITERS=200"` for sim.
+
+Results (KV260, aclk 20 MHz, 3 runs each):
+
+| Partner | Wait | Round trip (cycles) | Runs |
+|---|---|---|---|
+| (1,0), 1 hop | poll | **22.99** | 22.986, 22.984, 22.986 |
+| (1,0), 1 hop | `lr.w.aq` | **20.00** | 19.998, 19.998, 19.997 |
+| (1,1), 2 hops | poll | **25.00** | 24.998 ×3 |
+| (1,1), 2 hops | `lr.w.aq` | **22.00** | 21.998 ×3 |
+
+Observations:
+- **`lr.w.aq` wakes faster than polling**, by exactly 3 cycles per round
+  trip (1.5 per wake). The stalled core resumes as soon as the reservation
+  clears. A poll loop only notices the change at its next load, and pays a
+  load-use stall plus a branch.
+- **Each extra mesh hop adds 1 cycle each way** (2 per round trip), in both
+  modes.
+- So the one-way tile-to-tile notify plus wake is about 10 cycles with
+  `lr.w.aq` at 1 hop, and most of it is fixed per-message overhead, not
+  distance.
+- The results are deterministic: no variation beyond timestamp noise.
+- Verilator (N = 200) gives the same functional behaviour; its wall-clock
+  timestamps are meaningless.
+- A cycle-level breakdown is still to do (Verilator waveform or trace).
