@@ -57,4 +57,27 @@ for line in "${PKGS[@]}"; do
     || { echo "!! $name failed; see $bld/*.log"; exit 1; }
   touch "$stamp"
 done
+# Boost: ZynqParrot cosim links boost_coroutine/context/system
+# (cosim/mk/Makefile.sim:51-53, cosim/include/common/bsg_axil.h:17).
+# Version matches upstream's docker/Dockerfile.ubuntu24.04.
+BOOST_VER=1.82.0; BOOST_U=${BOOST_VER//./_}
+if [[ ! -f "$PREFIX/.built-boost-$BOOST_VER" ]]; then
+  echo "== building boost $BOOST_VER (coroutine, context, system)"
+  tarball="$SRC/boost_$BOOST_U.tar.gz"
+  [[ -f "$tarball" ]] || curl -fL --retry 3 -o "$tarball" \
+    "https://archives.boost.io/release/$BOOST_VER/source/boost_$BOOST_U.tar.gz"
+  sha256sum "$tarball" >> "$SRC/SHA256SUMS.observed"
+  rm -rf "$SRC/boost_$BOOST_U" && tar -C "$SRC" -xf "$tarball"
+  ( cd "$SRC/boost_$BOOST_U" \
+    && ./bootstrap.sh --prefix="$PREFIX" --with-libraries=coroutine,context,system >bootstrap.log 2>&1 \
+    && ./b2 -j"$JOBS" --prefix="$PREFIX" toolset=gcc install >b2.log 2>&1 ) \
+    || { echo "!! boost failed; see $SRC/boost_$BOOST_U/*.log"; exit 1; }
+  touch "$PREFIX/.built-boost-$BOOST_VER"
+fi
+
+# Ubuntu's python-is-python3: bsg_replicant hardware/hardware.mk:119-121
+# (charv2hex) calls bare `python`; without it the ROM gets an empty entry and
+# Verilator fails with "Number is missing value digits: 32'b".
+ln -sf "$(command -v python3)" "$PREFIX/bin/python"
+
 echo "host tools installed in $PREFIX"
