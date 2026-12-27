@@ -1,0 +1,11 @@
+diff --git a/cosim/hammerblade-example/tcl/bd.tcl b/cosim/hammerblade-example/tcl/bd.tcl
+index 473fcf5..1d8e68f 100644
+--- a/cosim/hammerblade-example/tcl/bd.tcl
++++ b/cosim/hammerblade-example/tcl/bd.tcl
+@@ -54,5 +54,6 @@ proc vivado_create_ip { args } {
+ 
+ proc vivado_ipx_customize { args } {
+     ipx::remove_bus_parameter FREQ_HZ [ipx::get_bus_interfaces CLK.ACLK -of_objects [ipx::current_core]]
++    ipx::remove_bus_parameter FREQ_HZ [ipx::get_bus_interfaces CLK.RT_CLK -of_objects [ipx::current_core]]
+ }
+ 
