@@ -1,3 +1,9 @@
 tools/
 logs/
 build/
+scratch/
+bench/manycore/*/*.o
+bench/manycore/*/*.a
+bench/manycore/*/*.log
+bench/manycore/*/bsg_link.ld
+bench/manycore/*/main.riscv

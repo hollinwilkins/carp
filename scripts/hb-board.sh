@@ -18,7 +18,8 @@
 # Logs: logs/hb-board-<mc>.<bp>.<X>x<Y>-<timestamp>.log
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$REPO/scripts/env.sh" >/dev/null
+source "$REPO/scripts/env.sh"
+source "$REPO/scripts/hb-bench.sh" >/dev/null
 export IGNORE_CADENV=1
 
 BOARD="${HB_BOARD:-kv260}"
@@ -93,6 +94,7 @@ do_run() {
     # Same collateral flow as hb-sim.sh (skip_zeros=0), built in the
     # verilator directory, which has the NBF rules (Makefile.collateral).
     (cd "$EX/verilator" && rm -f ./*.nbf combined.riscv ./*.riscv32 ./*.rv64o &&
+        hb_prebuild_mc "$MC" "$TX" "$TY" "$EX/verilator" &&
         make -s "$nbf" NBF_FILE="$nbf" bsg_tiles_X="$TX" bsg_tiles_Y="$TY" skip_zeros=0) >/dev/null
     scp -q "$EX/verilator/$nbf" "$BOARD:${REMOTE_DIR#\~/}/"
     echo "== $nbf (${TX}x${TY}) on $BOARD, log $LOG"

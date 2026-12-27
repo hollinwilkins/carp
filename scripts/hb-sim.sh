@@ -15,6 +15,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO/scripts/env.sh"
+source "$REPO/scripts/hb-bench.sh"
 
 MC="${1:-hello}"; BP="${2:-hello_world}"; TX="${3:-1}"; TY="${4:-1}"
 shift $(( $# < 4 ? $# : 4 )); [[ "${1:-}" == "--" ]] && shift
@@ -30,6 +31,7 @@ cd "$SIMDIR"
 [[ "${REBUILD:-0}" == 1 ]] && rm -rf obj_dir
 # Per-program collateral is cached by name; always regenerate it.
 rm -f ./*.nbf combined.riscv ./*.riscv32 ./*.rv64o
+hb_prebuild_mc "$MC" "$TX" "$TY" "$SIMDIR"
 
 # skip_zeros=0: the Verilator harness randomizes all initial state
 # (cosim/include/verilator/bsg_zynq_pl.h: randReset(2)), including the DRAM

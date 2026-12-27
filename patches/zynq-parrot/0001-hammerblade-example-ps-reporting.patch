@@ -1,5 +1,5 @@
 diff --git a/cosim/hammerblade-example/ps.cpp b/cosim/hammerblade-example/ps.cpp
-index 2f9dde8..456157e 100644
+index 2f9dde8..3f3c847 100644
 --- a/cosim/hammerblade-example/ps.cpp
 +++ b/cosim/hammerblade-example/ps.cpp
 @@ -179,6 +179,7 @@ int ps_main(bsg_zynq_pl *zpl, int argc, char **argv) {
@@ -10,7 +10,7 @@ index 2f9dde8..456157e 100644
      while (mc_finished != NUM_MC_FINISH) {
          bsg_pr_dbg_ps("Waiting for incoming request packet\n");
          hb_mc_request_packet_t mc_pkt;
-@@ -192,6 +193,12 @@ int ps_main(bsg_zynq_pl *zpl, int argc, char **argv) {
+@@ -192,8 +193,20 @@ int ps_main(bsg_zynq_pl *zpl, int argc, char **argv) {
              fflush(stdout);
          } else if (mc_epa == 0xead0) {
              bsg_pr_info("MC finish packet received %d\n", ++mc_finished);
@@ -21,9 +21,18 @@ index 2f9dde8..456157e 100644
 +            ++mc_finished;
 +            rc = 1;
          } else {
-             bsg_pr_info("Errant request packet: %x %x\n", mc_epa, mc_data);
+-            bsg_pr_info("Errant request packet: %x %x\n", mc_epa, mc_data);
++            // Timestamped so tile programs can bracket measurements with
++            // host-I/O stores (the vanilla core has no cycle CSR).
++            struct timespec ts;
++            clock_gettime(CLOCK_MONOTONIC, &ts);
++            bsg_pr_info("Errant request packet: %x %x t_ns=%lld\n", mc_epa,
++                        mc_data,
++                        (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec);
          }
-@@ -214,7 +221,16 @@ int ps_main(bsg_zynq_pl *zpl, int argc, char **argv) {
+     }
+ 
+@@ -214,7 +227,16 @@ int ps_main(bsg_zynq_pl *zpl, int argc, char **argv) {
              printf("%c", mc_data & 0xff);
              fflush(stdout);
          } else if (mc_epa == 0x2000) {
@@ -41,7 +50,7 @@ index 2f9dde8..456157e 100644
          } else if (mc_epa >= 0x3000 && mc_epa < 0x4000) {
              int rom_idx = (mc_epa & 0xff) >> 2;
              zpl->shell_write(GP0_WR_CSR_ROM_ADDR, rom_idx, 0xf);
-@@ -226,7 +242,8 @@ int ps_main(bsg_zynq_pl *zpl, int argc, char **argv) {
+@@ -226,7 +248,8 @@ int ps_main(bsg_zynq_pl *zpl, int argc, char **argv) {
          }
      }
  
