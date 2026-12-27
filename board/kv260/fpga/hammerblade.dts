@@ -1,0 +1,17 @@
+// Device-tree overlay for the hammerblade-example design on the KV260.
+//
+// Only programs the PL (fpga_full + firmware-name) and pulses the four PL
+// resets (zynqmp_reset 116-119 = PL0..PL3), the same as pico-f8's
+// hw/board/fpga/pf8.dts. No UIO node: the control program maps the GP0/GP1
+// windows (0x4_0000_0000 / 0x5_0000_0000) through /dev/mem, which
+// STRICT_DEVMEM allows because they are not RAM. The DRAM the PL reaches
+// over S_AXI_HP1_FPD comes from u-dma-buf, loaded separately.
+/dts-v1/;
+/plugin/;
+
+&fpga_full {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    firmware-name = "hammerblade.bit.bin";
+    resets = <&zynqmp_reset 116>, <&zynqmp_reset 117>, <&zynqmp_reset 118>, <&zynqmp_reset 119>;
+};

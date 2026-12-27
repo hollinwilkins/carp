@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Run hammerblade-example on the KV260.
+#
+#   scripts/hb-board.sh package        # .bit -> .bit.bin, .dtbo, shell.json
+#   scripts/hb-board.sh install        # copy firmware + sources, build the
+#                                      #   control program on the board
+#   scripts/hb-board.sh load           # u-dma-buf + xmutil loadapp hammerblade
+#   scripts/hb-board.sh run [MC_PROG] [BP_PROG] [TILES_X] [TILES_Y]
+#                                      # make the NBF here, run it there
+#   scripts/hb-board.sh all [MC_PROG] [BP_PROG] [TILES_X] [TILES_Y]
+#
+# Defaults for run: hello hello_world 1 1 (as scripts/hb-sim.sh).
+# Environment: HB_BOARD (ssh host, default kv260), HB_TIMEOUT (run timeout
+# in seconds, default 120), UDMABUF_BYTES (default 134217728 = 128 MiB, what
+# ps.cpp's DRAM_ALLOCATE_SIZE_MB asks for).
+#
+# The board needs ~/hb/udmabuf/u-dma-buf.ko built (docs/bringup.md, phase 3).
+# Logs: logs/hb-board-<mc>.<bp>.<X>x<Y>-<timestamp>.log
+set -euo pipefail
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$REPO/scripts/env.sh" >/dev/null
+export IGNORE_CADENV=1
+
+BOARD="${HB_BOARD:-kv260}"
+APP=hammerblade
+HB_TIMEOUT="${HB_TIMEOUT:-120}"
+UDMABUF_BYTES="${UDMABUF_BYTES:-134217728}"
+EX="$ZP_DIR/cosim/hammerblade-example"
+VIV="$EX/vivado"
+OUT="$REPO/build/kv260"
+FW="$OUT/fw"
+STAGE="$OUT/stage"
+BOOTGEN="${BOOTGEN:-$HOME/Xilinx/2026.2/Vivado/bin/bootgen}"
+REMOTE_DIR='~/hb/stage'
+
+do_package() {
+    [[ -f "$VIV/hammerblade_bd_1.bit" ]] || { echo "no $VIV/hammerblade_bd_1.bit: run scripts/hb-fpga.sh" >&2; exit 1; }
+    mkdir -p "$FW"
+    cp "$VIV/hammerblade_bd_1.bit" "$FW/$APP.bit"
+    # The FPGA manager loads a .bit.bin (the bitstream without its header).
+    (cd "$FW" && echo "all: { $APP.bit }" > $APP.bif &&
+        "$BOOTGEN" -arch zynqmp -image $APP.bif -process_bitstream bin -w on > bootgen.log)
+    dtc -q -@ -I dts -O dtb -o "$FW/$APP.dtbo" "$REPO/board/kv260/fpga/$APP.dts"
+    echo '{"shell_type": "XRT_FLAT", "num_slots": "1"}' > "$FW/shell.json"
+    ls -l "$FW/$APP.bit.bin" "$FW/$APP.dtbo" "$FW/shell.json"
+}
+
+do_stage() {
+    local C="$ZP_DIR/cosim" I="$ZP_DIR/import"
+    [[ -f "$VIV/hammerblade_bd_1.map" ]] || { echo "no $VIV/hammerblade_bd_1.map: run scripts/hb-fpga.sh" >&2; exit 1; }
+    rm -rf "$STAGE"; mkdir -p "$STAGE/src" "$STAGE/include/board"
+    cp "$C/src/main.cpp" "$EX/ps.cpp" "$EX/ps.hpp" "$STAGE/src/"
+    cp "$REPO/board/kv260/include/bsg_zynq_pl.h" "$STAGE/include/board/"
+    # Headers the control program includes (found with g++ -MM): the common
+    # zynq-parrot ones, bsg_replicant's packet/EPA headers, and the machine
+    # header Vivado's collateral step generated.
+    cp "$C/include/common/"{bsg_argparse,bsg_printing,bsg_tag_bitbang,bsg_zynq_pl_base,bsg_zynq_pl_hardware,zynq_headers}.h "$STAGE/include/"
+    cp "$I/bsg_replicant/libraries/"bsg_manycore_{bits,epa,errno,features,packet,request_packet,response_packet}.h "$STAGE/include/"
+    cp "$VIV/bsg_manycore_machine.h" "$VIV/hammerblade_bd_1.map" "$STAGE/"
+    mv "$STAGE/bsg_manycore_machine.h" "$STAGE/include/"
+    sed -n 's/^DEFINES += //p' "$EX/Makefile.design" | tr '\n' ' ' > "$STAGE/design.defines"
+    cp "$REPO/board/kv260/Makefile" "$STAGE/"
+}
+
+do_install() {
+    do_stage
+    [[ -f "$FW/$APP.bit.bin" ]] || do_package
+    ssh "$BOARD" "mkdir -p $REMOTE_DIR"
+    rsync -a --delete "$STAGE/" "$BOARD:${REMOTE_DIR#\~/}/"
+    scp -q "$FW/$APP.bit.bin" "$FW/$APP.dtbo" "$FW/shell.json" "$BOARD:/tmp/"
+    ssh "$BOARD" "set -e
+        sudo mkdir -p /lib/firmware/xilinx/$APP
+        sudo mv /tmp/$APP.bit.bin /tmp/$APP.dtbo /tmp/shell.json /lib/firmware/xilinx/$APP/
+        cd $REMOTE_DIR && make -s control-program && ls -l control-program"
+}
+
+do_load() {
+    ssh "$BOARD" "set -e
+        if [ ! -e /dev/udmabuf0 ]; then
+            sudo insmod ~/hb/udmabuf/u-dma-buf.ko udmabuf0=$UDMABUF_BYTES
+        fi
+        printf 'udmabuf0 phys_addr=%s size=%s\n' \$(cat /sys/class/u-dma-buf/udmabuf0/phys_addr) \$(cat /sys/class/u-dma-buf/udmabuf0/size)
+        sudo xmutil unloadapp >/dev/null 2>&1 || true
+        sudo xmutil loadapp $APP
+        sudo xmutil listapps | grep -w $APP"
+}
+
+do_run() {
+    local MC="${1:-hello}" BP="${2:-hello_world}" TX="${3:-1}" TY="${4:-1}"
+    local nbf="$MC.$BP.nbf"
+    local LOG="$REPO/logs/hb-board-$MC.$BP.${TX}x${TY}-$(date +%Y%m%d-%H%M%S).log"
+    mkdir -p "$REPO/logs"
+    # Same collateral flow as hb-sim.sh (skip_zeros=0), built in the
+    # verilator directory, which has the NBF rules (Makefile.collateral).
+    (cd "$EX/verilator" && rm -f ./*.nbf combined.riscv ./*.riscv32 ./*.rv64o &&
+        make -s "$nbf" NBF_FILE="$nbf" bsg_tiles_X="$TX" bsg_tiles_Y="$TY" skip_zeros=0) >/dev/null
+    scp -q "$EX/verilator/$nbf" "$BOARD:${REMOTE_DIR#\~/}/"
+    echo "== $nbf (${TX}x${TY}) on $BOARD, log $LOG"
+    local start rc
+    start=$(date +%s.%N)
+    set +e
+    ssh "$BOARD" "cd $REMOTE_DIR && sudo timeout $HB_TIMEOUT ./control-program +c_args=$nbf" 2>&1 | tee "$LOG"
+    rc=${PIPESTATUS[0]}
+    set -e
+    echo "== rc=$rc, $(printf '%.2f' "$(echo "$(date +%s.%N) - $start" | bc)")s wall" | tee -a "$LOG"
+    [[ $rc -eq 0 ]] && grep -q "BSG PASS" "$LOG"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+    package) do_package ;;
+    stage)   do_stage ;;
+    install) do_install ;;
+    load)    do_load ;;
+    run)     do_run "$@" ;;
+    all)     do_package; do_install; do_load; do_run "$@" ;;
+    *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
