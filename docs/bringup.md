@@ -19,11 +19,13 @@ scripts/zp-patches.sh revert         # before committing
 |---|---|
 | `zynq-parrot/` | Upstream ZynqParrot as a git submodule. **Never edited in place.** |
 | `patches/<submodule-path>/NNNN-*.patch` | Our patches to upstream; `scripts/zp-patches.sh apply/revert/status` |
-| `scripts/` | `build-host-tools.sh`, `env.sh`, `hb-sim.sh`, `zp-patches.sh` |
+| `scripts/` | `build-host-tools.sh`, `env.sh`, `hb-sim.sh`, `zp-patches.sh`, `hb-fpga.sh` (bitstream), `hb-board.sh` (KV260 package/install/load/run) |
+| `board/kv260/` | PYNQ-free `bsg_zynq_pl.h`, on-board Makefile, overlay `.dts`, probe tools |
 | `sim/debug/` | Debug-only SV (e.g. a `bind`-based BP trap monitor) |
 | `docs/` | This notebook |
 | `tools/` (gitignored) | Project-local host-tool prefix `tools/host` and source tarballs |
 | `logs/` (gitignored) | Raw build and run logs |
+| `build/` (gitignored) | `kv260/fw` (bit.bin, dtbo, shell.json) and `kv260/stage` (what gets copied to the board) |
 
 ZynqParrot's build writes into `zynq-parrot/{install,work,riscv,bsg_cadenv}`,
 which upstream's `.gitignore` already covers. Generated machine files land in
@@ -316,3 +318,236 @@ Blocked or not done:
 - CUDA-Lite (`hb_mc_kernel_enqueue`, the `lr.w.aq` wait loop) isn't wired up
   in this example. `ps.cpp` loads a static SPMD image via NBF. Getting the
   bsg_replicant runtime onto the PS (or onto BP) is phase 4 groundwork.
+
+---
+
+## Phase 3: KV260 port (2026-12-27)
+
+### 3.1 The board
+
+- AMD Kria KV260 (K26 SOM, `xck26-sfvc784-2LV-c`), Ubuntu 24.04.2 LTS,
+  kernel `6.8.0-1036-xilinx`. ssh alias `kv260` (shared with pico-f8).
+  Power is through pico-f8's smart plug:
+  `/home/hollin/.t3/projects/pico-f8/scripts/kv260-power.sh {on,off,cycle}`.
+  Serial console at `/dev/ttyUSB1`, 115200.
+- Designs load with `xmutil loadapp <name>` (dfx-mgr) from
+  `/lib/firmware/xilinx/<name>/{<name>.bit.bin,<name>.dtbo,shell.json}`,
+  as pico-f8 does (`pico-f8/hw/board/build.sh`). Only one app is loaded at a
+  time, so `xmutil unloadapp` comes first.
+- Board packages added (apt, with sudo on the board): `g++` 13.3 and `make`,
+  to build the control program natively.
+
+### 3.2 Things measured on the board before writing any tcl
+
+Loading a bitstream through the FPGA manager does **not** reprogram the PS
+(clocks, AXI port widths). Those keep whatever the boot firmware set, so the
+design has to match them. Read through `/dev/mem` on the running board:
+
+| Register | Value | Meaning |
+|---|---|---|
+| `AFI_FS` 0xFD61_5000 | 0x0A00 | M_AXI_HPM0_FPD and HPM1_FPD are **128-bit** |
+| AFIFM (HP) `RDCTRL`/`WRCTRL` | 0x3B0 | S_AXI_HP ports are **128-bit** |
+| `pl_clk0` (clk debugfs) | 99,999,999 Hz | PL0 is IOPLL / 100 MHz |
+
+Upstream's Ultra96v2/KR260 BD leaves the PS at its defaults: pl_clk0 comes
+from RPLL at 96.97 MHz, and the ports are 32/64-bit. A width mismatch
+between the PS and the PL's AXI interconnect does not show up as an error;
+it corrupts or hangs transactions. So the KV260 board file pins all three
+(patch 0002).
+
+### 3.3 Patches (in `patches/zynq-parrot/`)
+
+- **0002-add-kv260-board.patch**:
+  - `Makefile.env`: `BOARDNAME=kv260` gives `PART=xck26-sfvc784-2LV-c`
+    and `HOST=zynq`.
+  - `cosim/hammerblade-example/vivado/Makefile`: kv260 joins the
+    `ultra96v2 mercuryxu1` board filter.
+  - `cosim/tcl/bd/vps_zynq_bd.kv260.tcl`: a copy of the kr260 file (itself
+    identical to ultra96v2: GP0 at 0x4_0000_0000 / 4 KB, GP1 at
+    0x5_0000_0000 / 1 GB, the PL's DRAM port on S_AXI_HP1_FPD). It adds PL0
+    = IOPLL 100 MHz and 128-bit HPM0, HPM1 and SAXIGP3 (§3.2), and it uses
+    `axi_interconnect` in place of the three SmartConnects (§3.4).
+  - `cosim/xdc/board.kv260.xdc`: an empty stub; the design uses no PL pins.
+- **0003-hammerblade-example-rt_clk-propagated-freq.patch**: `bd.tcl`'s
+  `vivado_ipx_customize` also strips `FREQ_HZ` from `CLK.RT_CLK`, the same
+  thing upstream already does for `CLK.ACLK` in that file, and for both
+  clocks in `black-parrot-example/tcl/bd.tcl:66-67`.
+  - Without it, validation fails with `BD 41-238`: the top IP says rt_clk =
+    8,000,000 Hz, but the clk_wiz output is 7,999,942 Hz. That check needs
+    exact equality.
+  - Things that did **not** fix it: making pl_clk0 exactly 100 MHz (IOPLL
+    still gives 99,999,992 Hz in the BD), more digits on PSS_REF_CLK, and
+    `FREQ_TOLERANCE_HZ` on the ports (ignored).
+
+- **0004-hammerblade-example-add-mask-write-bit-from-1r1w.patch**: adds
+  `bsg_mem/bsg_mem_1rw_sync_mask_write_bit_from_1r1w.sv` to
+  `Makefile.hardware`.
+  - `vivado_create_design` swaps in basejump's hardened UltraScale+
+    memories (`tcl/vivado-utils.tcl:141-158`).
+  - The hardened `bsg_mem_1rw_sync_mask_write_bit`
+    (`hard/ultrascale_plus/bsg_mem/bsg_mem_1rw_sync_mask_write_bit.sv:92-99`)
+    instantiates that module when `els_p*width_p >= 512`, and nothing listed
+    it. Synthesis failed with `Synth 8-439 module ... not found` under the
+    vcache's `bsg_cache`.
+  - Verilator never sees the hardened files, which is why the sim was fine.
+
+### 3.4 Bitstream build
+
+```
+scripts/zp-patches.sh apply
+scripts/hb-fpga.sh            # make -C .../hammerblade-example/vivado fpga_build
+```
+
+`hb-fpga.sh` sets `BOARDNAME=kv260`, `VIVADO_MODE=batch`,
+`THREADS=$(nproc)` and `IGNORE_CADENV=1`. `config.tcl` is generated once
+and never refreshed (`Makefile.vivado:12-18`), so the script deletes it on
+each run; this costs about 80 s of IP repackaging.
+
+**SmartConnect `sc_ultralite` vs. a packaged BD (Vivado 2026.2).** The first
+full build failed in the BD-wrapper elaboration (`ELAB=1`,
+`tcl/vivado-utils.tcl:76-81`) with `Synth 8-5809 Error generated from
+encrypted envelope` in `sc_ultralite_v1_0_vl_rfs.sv`. With `ELAB=0`, the
+real `synth_1` run failed the same way.
+- ZynqParrot builds the PS side as its own block design and packages it as
+  the `vps` IP (`ipx::package_project -module`,
+  `vivado_package_ip` in `tcl/vivado-utils.tcl`). The top-level BD
+  instantiates that IP, and `synth_checkpoint_mode None` (`:70`)
+  synthesizes the result globally.
+- In 2026.2, a 1:1 SmartConnect toward an AXI-Lite master expands to
+  `sc_ultralite` ("sc_ul").
+- Minimal reproduction in a scratch project (PS + one SmartConnect → 32-bit
+  AXI-Lite port):
+  - The plain BD elaborates.
+  - The same BD packaged as an IP and instantiated in a new BD fails with
+    the same errors.
+- Ruled out:
+  - Adding the imported `sc_util` directory to the include path did not
+    help.
+  - The file properties (`LIBRARY`, `FILE_TYPE`, `USED_IN`) are the same in
+    both projects.
+  - SmartConnect's other encrypted modules (`sc_node`, `sc_mmu`, …)
+    elaborate fine.
+- The root cause is not visible from outside the encrypted source.
+- Workaround: the KV260 `vps` file uses `axi_interconnect` (1 SI, 1 MI,
+  automatic width and protocol conversion) for GP0, GP1 and HP0. In the
+  same packaged-IP test that elaborates. Upstream's other boards are
+  untouched.
+
+Result (run 5, after the fixes above): **bitstream built in 1412 s wall**
+(IP packaging ~1.5 min, `synth_1` 9m18s, then place, route and bitstream).
+- No errors and no critical warnings in `synth_1`.
+- Timing met: WNS **+12.179 ns**, WHS +0.010 ns, 0 failing endpoints of
+  122,616. aclk is 20 MHz (50 ns), rt_clk 8 MHz, from pl_clk0 at 100 MHz.
+- Utilization (placed, xck26):
+
+| Resource | Used | Available | % |
+|---|---|---|---|
+| CLB LUTs | 82,359 | 117,120 | 70.3 |
+| CLB registers | 26,588 | 234,240 | 11.4 |
+| Block RAM tiles | 40.5 | 144 | 28.1 |
+| URAM | 0 | 64 | 0 |
+
+- Handoff map: `-DHP0_ADDR_BASE=0x00000000 -DGP0_ADDR_BASE=0x400000000
+  -DGP1_ADDR_BASE=0x500000000`.
+- The LUTs are the limit: a 2×2 pod plus BP uses 70%, so larger grids will
+  need a smaller BP config or fewer FPU features (phase 4).
+- A build in progress was killed when the T3 server restarted, even though
+  it had been `disown`ed. Run long builds with
+  `setsid nohup … < /dev/null &`.
+
+### 3.5 DRAM for the PL without PYNQ
+
+Upstream's zynq backend (`cosim/include/zynq/bsg_zynq_pl.h`) embeds Python
+(pybind11) to call `pynq.Overlay` (bitstream) and `pynq.allocate`
+(physically contiguous DRAM). Upstream's `hammerblade-example/zynq/Makefile`
+contains only `$(error FPGA run not currently supported)`. The board has no
+PYNQ. Options tried:
+
+- **dma-heap** (`/dev/dma_heap/*`): allocation works, but
+  `/proc/self/pagemap` gives no PFNs for dma-buf mmaps (every page
+  "unresolved", even as root). So the physical address is unknown. Probe:
+  `board/kv260/tools/dmaheap_probe.c`.
+- **`/dev/mem` on RAM**: blocked by `STRICT_DEVMEM`. PL register windows
+  are fine.
+- **u-dma-buf** (github.com/ikwzm/udmabuf, v5.9.0,
+  `0c45271c2331a002baedb9253dcfda9155802dad`, built on the board against
+  the running kernel's headers in `~/hb/udmabuf`): **used**.
+  - `sudo insmod u-dma-buf.ko udmabuf0=134217728` gives `/dev/udmabuf0` with
+    `phys_addr=0x44a00000`, 128 MiB, `dma_coherent=0`. Opened with
+    `O_SYNC`, the mapping is uncached, which is what `pynq.allocate` gives
+    upstream.
+  - Not persistent across reboots: `hb-board.sh load` insmods it when
+    `/dev/udmabuf0` is missing.
+  - The address is below 4 GB, which matters because `ps.cpp` writes it into
+    a 32-bit CSR.
+
+### 3.6 Board-side control program
+
+- `board/kv260/include/bsg_zynq_pl.h` replaces upstream's zynq
+  `bsg_zynq_pl.h`. It has no Python:
+  - The constructor only maps GP0/GP1 through `/dev/mem`, as the base
+    class `bsg_zynq_pl_hardware.h` does; `xmutil` has already loaded the
+    PL.
+  - `allocate_dram` maps `/dev/udmabuf0`, zeroes it, and returns
+    `phys_addr` from sysfs.
+- `board/kv260/Makefile` builds `main.cpp` + `ps.cpp` on the board with
+  `g++`. It stands in for `mk/Makefile.zynq` + `Makefile.host`. Inputs:
+  - The defines from `Makefile.design`'s `DEFINES +=` lines.
+  - The Vivado handoff `hammerblade_bd_1.map`, which gives the
+    `-D<port>_ADDR_BASE` values.
+  - `-D_BSD_SOURCE -D_DEFAULT_SOURCE`, required by `bsg_manycore_features.h`.
+  - `HP1_ADDR_BASE=0`, a dummy: HP1 is PL-internal (top → bram_0), but
+    `zynq_headers.h` wants it defined.
+- The headers needed come from `g++ -MM` and are copied by
+  `scripts/hb-board.sh stage`. A trial build with placeholder addresses
+  took 9 s on the board.
+- `scripts/hb-board.sh`:
+  - `package`: bootgen `.bit.bin`, `dtc` overlay
+    (`board/kv260/fpga/hammerblade.dts`), `shell.json`.
+  - `install`: firmware → `/lib/firmware/xilinx/hammerblade`, then sources
+    → `~/hb/stage` and `make`.
+  - `load`: u-dma-buf + `xmutil loadapp hammerblade`.
+  - `run MC BP X Y`: makes the NBF locally with `skip_zeros=0`, as in sim,
+    then runs `sudo ./control-program +c_args=<nbf>` under a timeout.
+- Recovery if the PL hangs the AXI bus (and with it the board):
+  `kv260-power.sh cycle`.
+
+### 3.7 Results
+
+```
+scripts/zp-patches.sh apply
+scripts/hb-fpga.sh                                   # ~24 min
+scripts/hb-board.sh package && scripts/hb-board.sh install
+scripts/hb-board.sh load                             # u-dma-buf + xmutil loadapp
+scripts/hb-board.sh run                              # hello hello_world 1 1
+scripts/hb-board.sh run hello hello_world 2 2
+scripts/hb-board.sh run bsg_barrier_amoadd_test hello_world 2 2
+```
+
+| Run (KV260) | Result | Wall (incl. ssh + NBF load) | Verilator, for comparison |
+|---|---|---|---|
+| hello 1×1 + BP hello_world | **BSG PASS**, BP code 0, "Hello World!" | 3.0 s | 1m31s |
+| hello 2×2 | **BSG PASS**: four 0x1260 stores (x=0,1,0,1), core (1,1) prints | 1.2 s | 1m47s |
+| bsg_barrier_amoadd_test 2×2 | **BSG PASS**, MC finish, then BP code 0 | 1.2 s | 1m13s |
+
+The output matches the Verilator runs line for line, apart from the virtual
+addresses. Logs: `logs/hb-board-*.log`.
+
+Problems hit on the board:
+- **SIGBUS in `allocate_dram`.** The first version zeroed the u-dma-buf
+  buffer with `memset`. On aarch64, glibc's `memset` uses `DC ZVA`, which
+  faults on the non-cacheable (`O_SYNC`) mapping. It now zeroes with
+  volatile 64-bit stores. The same applies to any future code that touches
+  this buffer from the PS: no `memset`/`memcpy` on it.
+- **Wrong program in the NBF.** `make <prog>.<bp>.nbf` alone builds `hello`,
+  because `Makefile.collateral:73-74` takes the program names from
+  `NBF_FILE`, not from the target. `hb-board.sh` now passes `NBF_FILE`, as
+  `hb-sim.sh` already did. The first "barrier" run was really hello and is
+  not counted.
+- `ps.cpp: nbf finish command, line 0`: `line_count` is never incremented in
+  `ps.cpp`, in sim too. Cosmetic.
+
+Board state after these runs:
+- `hammerblade` is loaded through xmutil, and u-dma-buf is inserted.
+- Neither survives a reboot; `hb-board.sh load` redoes both.
+- After a reboot, `k26-starter-kits` is the default app again.
