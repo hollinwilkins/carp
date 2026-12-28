@@ -7,8 +7,8 @@
 // gen i emits i*1000003 + 7*k for k = 0..N-1, keeps a float sum in
 // registers across the yields, and ends with a record: a marker, its id and
 // that sum. check verifies every gen's sequence is in order and complete,
-// and the sums. Gen 0 is yield_gen_deep, whose 2 KB of locals don't fit the
-// tiles' DMEM coroutine area, so it runs on a DRAM stack: both modes run.
+// and the sums. Gen 0 is yield_gen_deep, with 2 KB of locals: built with
+// -DCARP_CORO_DMEM=1024 the others run in DMEM mode and it in DRAM mode.
 #include "carp.h"
 
 #define G 3
