@@ -48,7 +48,9 @@ void carp_emit(carp_io *io, int o, int v) {
 
 int carp_room(const carp_io *io, int o) { return io->h->s->bound[o] - io->h->count[o]; }
 
-carp_run_stats carp_run_host(carp_graph *g) {
+// bulk: a stage with inputs runs only once they are all closed (the
+// tiles' bulk mode, one stage at a time as on a GPU).
+carp_run_stats carp__run_host(carp_graph *g, int bulk) {
     carp_run_stats st = { 0 };
     int order[CARP_MAX_STAGES], done[CARP_MAX_STAGES] = { 0 }, pending[CARP_MAX_STAGES] = { 0 };
     if (!carp__check(g) || !carp__order_stages(g, order)) { st.error = (uint32_t)-1; return st; }
@@ -82,6 +84,7 @@ carp_run_stats carp_run_host(carp_graph *g) {
             }
             int final = closed && !ready;
             if (s->n_in && !ready && !closed && !pending[si]) continue;
+            if (bulk && s->n_in && !closed && !pending[si]) continue;
             int room = 1;
             for (int o = 0; o < s->n_out; o++)
                 if (s->out[o]->hq->cap - s->out[o]->hq->count < s->bound[o]) room = 0;
@@ -108,3 +111,5 @@ carp_run_stats carp_run_host(carp_graph *g) {
     st.cycles = carp_cycles() - c0;
     return st;
 }
+
+carp_run_stats carp_run_host(carp_graph *g) { return carp__run_host(g, 0); }

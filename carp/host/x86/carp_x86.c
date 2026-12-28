@@ -1,7 +1,7 @@
 // carp's host runtime on x86 (docs/planning/milestone3.md 3.2): a carp
 // program built natively runs every graph with carp_run_host, so stage code
 // can be checked (and debugged) on the workstation before the board.
-// carp_run ignores its options; buffers are host memory with made-up device
+// carp_run honors bulk and ignores workers (one thread); buffers are host memory with made-up device
 // addresses in the board's buffer range.
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,8 +38,7 @@ void carp_write(carp_dptr d, const void *src, uint32_t bytes) { if (bytes) memcp
 void carp_read(void *dst, carp_dptr d, uint32_t bytes) { if (bytes) memcpy(dst, carp__host_ptr(d), bytes); }
 
 carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
-    (void)opts;
-    return carp_run_host(g);
+    return carp__run_host(g, opts.bulk);
 }
 
 void carp_state_read(carp_stage *s, void *dst, uint32_t bytes) { memcpy(dst, s->host_state, bytes); }

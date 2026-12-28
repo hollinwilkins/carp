@@ -49,5 +49,6 @@ void carp__abort(void) __attribute__((noreturn));
 // Buffers (carp_alloc): device address ranges, with a host copy for
 // carp_run_host. carp_host_ptr finds a device address's host copy.
 void *carp__host_ptr(carp_dptr d);
+carp_run_stats carp__run_host(carp_graph *g, int bulk);  // carp_run_host, optionally in bulk mode
 extern int carp__ran_on_host;                        // the last run was carp_run_host
 #endif
