@@ -1,6 +1,6 @@
 # carp plan: overview
 
-Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milestone2.md](milestone2.md)). M3 is next. M3–M4 are outlined here and are designed at their check-ins.
+Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milestone2.md](milestone2.md)). M3 is in progress ([milestone3.md](milestone3.md)). M4 is outlined here and is designed at its check-in.
 
 **Provenance and status labels used in this plan**
 
@@ -90,7 +90,7 @@ The baseline, also *from user*:
 
 The CPU backend's output is the image reference. The sort/join strategy ([R4-Q2](../research/r4-forward-progress.md#open-questions)) is chosen here.
 
-Done when: a koivg scene renders on the board through carp and matches the CPU backend's image, and memory use is reported against both baselines. Not designed yet.
+Done when: a koivg scene renders on the board through carp and matches the CPU backend's image, and memory use is reported against both baselines. Design: [milestone3.md](milestone3.md), from research [R11](../research/r11-koivg-cpu-backend.md). *From Claude:* the sort/join is an ordered merge in the fine stage, with strips binned by tile row in the draw stage ([R11](../research/r11-koivg-cpu-backend.md#draw-order-the-ordered-merge)).
 
 ### 3.4 M4: optional hardware and scale
 
@@ -190,6 +190,7 @@ None at this level. Each milestone document has its own.
 | R6 | [r6-koivg-anatomy.md](../research/r6-koivg-anatomy.md) | koivg's stages, buffers and overflow handling |
 | R7 | [r7-related-work.md](../research/r7-related-work.md) | Related work (first pass, citations unchecked) |
 | R10 | [r10-single-source.md](../research/r10-single-source.md) | One C file for BlackParrot and the tiles: the plugin, stripping, shared layouts (M2) |
+| R11 | [r11-koivg-cpu-backend.md](../research/r11-koivg-cpu-backend.md) | koivg's CPU backend and its mapping onto a carp graph; draw order without a sort (M3) |
 
 ## Appendix B. Measurements so far
 

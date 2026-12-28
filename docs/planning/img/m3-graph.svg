@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="510" viewBox="0 0 1000 510">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#555"/></marker></defs>
+<rect width="1000" height="510" fill="#ffffff"/>
+<rect x="20" y="15" width="290" height="300" rx="10" fill="none" stroke="#b5b5b5" stroke-width="1.2" stroke-dasharray="4 4"/>
+<text x="30" y="33" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">x86, build time: kvg-scene</text>
+<rect x="40" y="55" width="250" height="55" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
+<text x="165.0" y="79.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Scene generator</text>
+<text x="165.0" y="96.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">koivg API calls</text>
+<rect x="40" y="140" width="250" height="55" rx="8" fill="#fff4e0" stroke="#d08a1a" stroke-width="1.6"/>
+<text x="165.0" y="164.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">koivg CPU backend</text>
+<text x="165.0" y="181.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">reference PNG</text>
+<rect x="40" y="225" width="250" height="70" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="165.0" y="248.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Export</text>
+<text x="165.0" y="265.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">batches + tag scans,</text>
+<text x="165.0" y="282.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">draw table, row CRCs</text>
+<path d="M 165.0 110 L 165.0 140" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 70 110 L 70 225" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="330" y="15" width="650" height="300" rx="10" fill="none" stroke="#b5b5b5" stroke-width="1.2" stroke-dasharray="4 4"/>
+<text x="340" y="33" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">Tiles: the carp graph</text>
+<rect x="350" y="60" width="150" height="55" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="425.0" y="84.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">draw 0</text>
+<text x="425.0" y="101.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">flatten, tile, sort, strips</text>
+<rect x="350" y="200" width="150" height="55" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="425.0" y="224.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">draw D-1</text>
+<text x="425.0" y="241.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">every D-th path</text>
+<text x="425" y="165" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="18" font-weight="normal" fill="#444" text-anchor="middle">…</text>
+<rect x="800" y="60" width="160" height="55" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="880.0" y="84.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">fine 0</text>
+<text x="880.0" y="101.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">rows r mod F = 0</text>
+<rect x="800" y="200" width="160" height="55" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="880.0" y="224.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">fine F-1</text>
+<text x="880.0" y="241.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">merge in draw order</text>
+<text x="880" y="165" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="18" font-weight="normal" fill="#444" text-anchor="middle">…</text>
+<path d="M 500 87.5 L 800 87.5" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="650.0" y="81.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" fill="#333" text-anchor="middle">q[0][0]: strips by row</text>
+<path d="M 500 95 L 800 220" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 500 220 L 800 95" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 500 227.5 L 800 227.5" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="650.0" y="245.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" fill="#333" text-anchor="middle">q[D-1][F-1]</text>
+<text x="560" y="290" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#333" text-anchor="middle">D × F queues; a marker ends each draw</text>
+<rect x="20" y="340" width="960" height="155" rx="10" fill="none" stroke="#b5b5b5" stroke-width="1.2" stroke-dasharray="4 4"/>
+<text x="30" y="358" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">BlackParrot (host)</text>
+<rect x="40" y="400" width="210" height="70" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
+<text x="145.0" y="431.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Load scene</text>
+<text x="145.0" y="448.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">carp_buffer_new, carp_write</text>
+<rect x="300" y="400" width="200" height="70" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
+<text x="400.0" y="431.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">carp_run</text>
+<text x="400.0" y="448.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">streaming or bulk</text>
+<rect x="550" y="400" width="190" height="70" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
+<text x="645.0" y="431.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Read RGBA8</text>
+<text x="645.0" y="448.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">row CRCs vs reference</text>
+<rect x="790" y="400" width="170" height="70" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="875.0" y="431.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">PNG</text>
+<text x="875.0" y="448.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">hex on the console</text>
+<path d="M 250 435.0 L 300 435.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 500 435.0 L 550 435.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 740 435.0 L 790 435.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 165.0 295 L 165 400" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="200.0" y="377.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" fill="#333" text-anchor="middle">scene.h</text>
+<path d="M 400 400 L 425 255" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)" stroke-dasharray="5 4"/>
+<path d="M 880 255 L 645 400" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)" stroke-dasharray="5 4"/>
+<text x="785" y="330" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#333" text-anchor="start">fine encodes its rows</text>
+</svg>
