@@ -96,12 +96,13 @@ s = Svg(1000, 190)
 steps = [("m1", ["M1", "Runtime in C", "+ microbenchmarks"], "ms", False),
          ("m2", ["M2", "carp: graph API", "+ Clang plugin"], "ms", False),
          ("m3", ["M3", "koivg stages", "on carp"], "ms", False),
-         ("m4", ["M4", "one carp graph", "across cells (sim)"], "ms", False)]
+         ("m4", ["M4", "one carp graph", "across cells (sim)"], "ms", False),
+         ("m5", ["M5", "koivg's draw step", "as a pipeline"], "ms", False)]
 for i, (k, lines, kind, dashed) in enumerate(steps):
-    s.box(k, 20 + i * 250, 40, 210, 90, lines, kind=kind, dashed=dashed)
-for a, b in [("m1", "m2"), ("m2", "m3"), ("m3", "m4")]:
+    s.box(k, 20 + i * 196, 40, 172, 90, lines, kind=kind, dashed=dashed)
+for a, b in [("m1", "m2"), ("m2", "m3"), ("m3", "m4"), ("m4", "m5")]:
     s.arrow(a, "r", b, "l")
-s.text(20, 165, "M1–M3 run on the KV260 board, cross-checked in Verilator; M4 runs in a multi-cell Verilator simulation.", size=12)
+s.text(20, 165, "M1–M3 and M5 run on the KV260 board, cross-checked in Verilator; M4 (and M5 P4) in a multi-cell Verilator simulation.", size=12)
 s.save("overview-milestones.svg")
 
 # ---------------------------------------------------------------- overview: the machine
@@ -237,3 +238,20 @@ s.line([(740, 380), (740, 220)], label="local pops", lx=40, ly=0)
 s.line([(735, 80), (735, 120)], dashed=True)
 s.line([(255, 80), (255, 120)], dashed=True)
 s.save("m4-cells.svg")
+
+# ---------------------------------------------------------------- M5: koivg's draw step split
+s = Svg(1000, 330)
+s.group(20, 15, 300, 300, "geom[G]: every G-th path")
+s.box("fl", 40, 60, 260, 70, ["flatten (koivg, unchanged)", "on the DRAM stack; carp_yield", "when the line window fills"], kind="rt")
+s.box("tw", 40, 190, 260, 70, ["tile walk", "a window's lines to tiles,", "binned by row band"], kind="rt")
+s.arrow("fl", "b", "tw", "t", label="≤ L lines")
+s.group(560, 15, 420, 300, "band[F]: tile rows r mod F = b")
+s.box("col", 580, 50, 380, 55, ["collect draw d's tiles", "ordered merge by owner(d)"], kind="rt")
+s.box("srt", 580, 125, 380, 55, ["sort, cells, strips", "koivg's kvg__cpu_draw_strips"], kind="rt")
+s.box("bl", 580, 200, 380, 45, ["blend into the band's rows"], kind="rt")
+s.box("enc", 580, 260, 380, 40, ["encode RGBA8"], kind="rt")
+s.arrow("col", "b", "srt", "t")
+s.arrow("srt", "b", "bl", "t")
+s.arrow("bl", "b", "enc", "t")
+s.line([(300, 225), (430, 225), (430, 78), (580, 78)], label="tile records (6 words), G × F queues", lx=-60, ly=-10)
+s.save("m5-split.svg")

@@ -1,24 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="190" viewBox="0 0 1000 190">
 <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#555"/></marker></defs>
 <rect width="1000" height="190" fill="#ffffff"/>
-<rect x="20" y="40" width="210" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
-<text x="125.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M1</text>
-<text x="125.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">Runtime in C</text>
-<text x="125.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">+ microbenchmarks</text>
-<rect x="270" y="40" width="210" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
-<text x="375.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M2</text>
-<text x="375.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">carp: graph API</text>
-<text x="375.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">+ Clang plugin</text>
-<rect x="520" y="40" width="210" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
-<text x="625.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M3</text>
-<text x="625.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">koivg stages</text>
-<text x="625.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">on carp</text>
-<rect x="770" y="40" width="210" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
-<text x="875.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M4</text>
-<text x="875.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">one carp graph</text>
-<text x="875.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">across cells (sim)</text>
-<path d="M 230 85.0 L 270 85.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
-<path d="M 480 85.0 L 520 85.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
-<path d="M 730 85.0 L 770 85.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
-<text x="20" y="165" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="start">M1–M3 run on the KV260 board, cross-checked in Verilator; M4 runs in a multi-cell Verilator simulation.</text>
+<rect x="20" y="40" width="172" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
+<text x="106.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M1</text>
+<text x="106.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">Runtime in C</text>
+<text x="106.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">+ microbenchmarks</text>
+<rect x="216" y="40" width="172" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
+<text x="302.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M2</text>
+<text x="302.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">carp: graph API</text>
+<text x="302.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">+ Clang plugin</text>
+<rect x="412" y="40" width="172" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
+<text x="498.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M3</text>
+<text x="498.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">koivg stages</text>
+<text x="498.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">on carp</text>
+<rect x="608" y="40" width="172" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
+<text x="694.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M4</text>
+<text x="694.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">one carp graph</text>
+<text x="694.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">across cells (sim)</text>
+<rect x="804" y="40" width="172" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
+<text x="890.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M5</text>
+<text x="890.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">koivg's draw step</text>
+<text x="890.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">as a pipeline</text>
+<path d="M 192 85.0 L 216 85.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 388 85.0 L 412 85.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 584 85.0 L 608 85.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 780 85.0 L 804 85.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="20" y="165" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="start">M1–M3 and M5 run on the KV260 board, cross-checked in Verilator; M4 (and M5 P4) in a multi-cell Verilator simulation.</text>
 </svg>

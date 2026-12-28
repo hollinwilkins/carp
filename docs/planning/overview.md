@@ -1,6 +1,6 @@
 # carp plan: overview
 
-Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milestone2.md](milestone2.md)). M3 is in progress ([milestone3.md](milestone3.md)): bit-exact on the board, measurements running. M4 is in progress ([milestone4.md](milestone4.md)): one carp graph across several cells, in simulation.
+Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milestone2.md](milestone2.md)). M3 is in progress ([milestone3.md](milestone3.md)): bit-exact on the board, measurements running. M4 is in progress ([milestone4.md](milestone4.md)): one carp graph across several cells, in simulation. M5 is planned ([milestone5.md](milestone5.md)): koivg's draw step split into a carp pipeline.
 
 **Provenance and status labels used in this plan**
 
@@ -19,6 +19,7 @@ Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milesto
   - [3.2 M2: carp, the graph API and its compiler plugin](#32-m2-carp-the-graph-api-and-its-compiler-plugin)
   - [3.3 M3: koivg's stages on carp](#33-m3-koivgs-stages-on-carp)
   - [3.4 M4: one carp graph across several cells](#34-m4-one-carp-graph-across-several-cells)
+  - [3.5 M5: koivg's draw step as a carp pipeline](#35-m5-koivgs-draw-step-as-a-carp-pipeline)
 - [4. Decisions this plan starts from](#4-decisions-this-plan-starts-from)
 - [5. Design shared by all milestones](#5-design-shared-by-all-milestones)
   - [5.1 The machine](#51-the-machine)
@@ -54,7 +55,7 @@ Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milesto
 
 ## 3. Milestones
 
-![Milestones M1 to M4 in order](img/overview-milestones.svg)
+![Milestones M1 to M5 in order](img/overview-milestones.svg)
 
 *From Claude* (the owner asked Claude to choose the order): measure first, then design the API around the measurements, then port the real workload.
 
@@ -97,6 +98,10 @@ Done when: a koivg scene renders on the board through carp and matches the CPU b
 *From user* (2026-12-27): scale out by simulating several HammerBlade cells on a large CPU, not by FPGAs; "we really want to show multiple cells working together" ([R12](../research/r12-scale-out.md)). M4 runs one carp graph over the cells of bsg_replicant's 4-cell Verilator machine, with an x86 host, and queues between cells in tile memory ([R13](../research/r13-multi-cell.md)). koivg's draws and fine stages go in different cells. Design: [milestone4.md](milestone4.md).
 
 Left for later, from the earlier outline (*from user:* hardware changes are optional, with a software baseline always required): a 16 × 8 cell, a bigger board configuration, hardware queue features ([R5-Q3](../research/r5-queues.md#open-questions)), frame-level graph control by the host, and koicc-style lowering of `carp_yield()`.
+
+### 3.5 M5: koivg's draw step as a carp pipeline
+
+*From user* (2026-12-27), on M3: "So this is just to get something rendering?" M3's draw stage does flatten, tile, sort and strips for a whole draw in one step. M5 splits it at koivg's largest buffer, the tiles: `geom` (flatten and tile walk) sends tile records by row band to `band` stages (sort, strips, blend, encode). Flattening runs koivg's code unchanged and stops when its line window fills through `carp_yield`, context save/restore on the instance's DRAM stack ([R14](../research/r14-draw-stage-split.md)). Design: [milestone5.md](milestone5.md).
 
 ## 4. Decisions this plan starts from
 
@@ -188,6 +193,7 @@ None at this level. Each milestone document has its own.
 | R11 | [r11-koivg-cpu-backend.md](../research/r11-koivg-cpu-backend.md) | koivg's CPU backend and its mapping onto a carp graph; draw order without a sort (M3) |
 | R12 | [r12-scale-out.md](../research/r12-scale-out.md) | Hardware for several cells; context save/restore |
 | R13 | [r13-multi-cell.md](../research/r13-multi-cell.md) | carp across cells in simulation: addressing, bridge queues, an x86 host (M4) |
+| R14 | [r14-draw-stage-split.md](../research/r14-draw-stage-split.md) | Splitting koivg's draw step into stages; carp_yield for flattening (M5) |
 
 ## Appendix B. Measurements so far
 

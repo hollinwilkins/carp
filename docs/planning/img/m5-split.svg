@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="330" viewBox="0 0 1000 330">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#555"/></marker></defs>
+<rect width="1000" height="330" fill="#ffffff"/>
+<rect x="20" y="15" width="300" height="300" rx="10" fill="none" stroke="#b5b5b5" stroke-width="1.2" stroke-dasharray="4 4"/>
+<text x="30" y="33" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">geom[G]: every G-th path</text>
+<rect x="40" y="60" width="260" height="70" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="170.0" y="83.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">flatten (koivg, unchanged)</text>
+<text x="170.0" y="100.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">on the DRAM stack; carp_yield</text>
+<text x="170.0" y="117.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">when the line window fills</text>
+<rect x="40" y="190" width="260" height="70" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="170.0" y="213.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">tile walk</text>
+<text x="170.0" y="230.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">a window's lines to tiles,</text>
+<text x="170.0" y="247.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">binned by row band</text>
+<path d="M 170.0 130 L 170.0 190" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="170.0" y="154.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" fill="#333" text-anchor="middle">≤ L lines</text>
+<rect x="560" y="15" width="420" height="300" rx="10" fill="none" stroke="#b5b5b5" stroke-width="1.2" stroke-dasharray="4 4"/>
+<text x="570" y="33" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">band[F]: tile rows r mod F = b</text>
+<rect x="580" y="50" width="380" height="55" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="770.0" y="74.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">collect draw d's tiles</text>
+<text x="770.0" y="91.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">ordered merge by owner(d)</text>
+<rect x="580" y="125" width="380" height="55" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="770.0" y="149.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">sort, cells, strips</text>
+<text x="770.0" y="166.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">koivg's kvg__cpu_draw_strips</text>
+<rect x="580" y="200" width="380" height="45" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="770.0" y="227.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">blend into the band's rows</text>
+<rect x="580" y="260" width="380" height="40" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="770.0" y="285.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">encode RGBA8</text>
+<path d="M 770.0 105 L 770.0 125" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 770.0 180 L 770.0 200" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 770.0 245 L 770.0 260" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 300 225 L 430 225 L 430 78 L 580 78" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="445.0" y="68.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" fill="#333" text-anchor="middle">tile records (6 words), G × F queues</text>
+</svg>
