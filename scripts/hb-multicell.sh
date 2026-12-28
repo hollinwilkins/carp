@@ -74,6 +74,12 @@ do_run() {
     # Memory: the HBM machines keep the whole simulated 8 GB part in RAM
     # (about 8.4 GB resident for pod_X2Y2_ruche_X4Y2_hbm). Refuse to start
     # unless HB_MIN_FREE_GB (default 10) is available, so the run never swaps.
+    # One simulation at a time: each takes about 8 GB and every core
+    # (HB_PARALLEL=1 allows more).
+    if [[ "${HB_PARALLEL:-0}" != 1 ]] && pgrep -x simsc >/dev/null; then
+        echo "hb-multicell: a simulation is already running (HB_PARALLEL=1 to start another)" >&2
+        exit 1
+    fi
     local need_kb=$(( ${HB_MIN_FREE_GB:-10} * 1024 * 1024 ))
     local avail_kb; avail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
     if (( avail_kb < need_kb )); then
