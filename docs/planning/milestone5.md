@@ -1,6 +1,6 @@
 # Milestone 5: koivg's draw step as a carp pipeline
 
-Status: **P1–P4 done** (2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **done** (2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -41,22 +41,29 @@ Done when:
 | P2 the line sink hook; `geom` and `band` on x86, bit-exact | Done (dbae5ba) | `tools/kvg/extract.py`, `tests/kvg2/` |
 | P3 on the board: M3's scene set, streaming and bulk | Done for shapes-16-256, shapes-256-256 and shapes-1024-512 ([bringup.md B19, B21, B22](../bringup.md)) | `tests/kvg2/`, `scripts/kvg-sweep.sh` |
 | P4 across cells in the simulator | Done: G2 F3 on 4 cells, byte-identical, PNG identical ([B23](../bringup.md)) | `carpcc --hb` |
-| P5 write-up | Planned | `docs/` |
+| P5 write-up | Done (this section; B18–B23) | `docs/` |
 
 - **P1.** `carp_yield()` and the resume path on the tiles, x86 (a no-op for `carp_run_host`: see 4.2) and BlackParrot. Test: a stage whose step loops emitting numbers and yields every *k*, checked against a sequential reference on the board, with 1–4 workers, so a resumed step runs on a different tile.
 - **P2.** The tile program is a new file, `tests/kvg2/kvg2.c`, so M3's stays as the baseline. Bit-exact on x86 against `kvg-tool`'s reference first.
 - **P3.** The M3 sweep's configurations with *G* and *F* in place of *D* and *F*.
 - **P4.** geom in cell 0, bands in cells 1–3.
 
-**Results so far** (details in [bringup.md](../bringup.md) B18–B19):
-- P1: `tests/yield` passes on x86, BlackParrot's `carp_run_host` and the board with 1–4 workers: 228 yields, resumed on whichever tile claims the stage. *Decision (Claude):* BlackParrot's stacks come from a static pool of 16 × 32 KB, because its malloc heap is too small for even 64 KB (`carp/host/carp_deep.c`).
-- P1 side effect: the runtime's new assembly moved libc in the tile I-cache and slowed kvg by ~10% (B18). *Decision (Claude):* the assembly lives in `.text.carp_deep`, after libc; layouts are compared only between builds of one runtime.
-- P2: `tests/kvg2` is byte-identical to koivg's CPU backend on x86 for shapes-16/64/256/1024 at *L* = 1, 4 and 32. At *L* = 1 the flattener is suspended and resumed after every line (39,628 times on shapes-1024-512).
-- P3 (shapes-16-256): byte-identical on the board in all 19 sweep configs. Two findings changed the comparison with M3:
-  - The frame was mostly **encode** (linear float to sRGB RGBA8): ~72% of kvg2's cycles at *G* = *F* = 1 before the fixes.
-  - GCC 9.2 calls newlib's `fminf`/`fmaxf` (each two `__fpclassifyf` calls). *Decision (Claude):* `kvg_dev.h` maps them to `fmin.s`/`fmax.s` on RISC-V, for M3 and M5 alike (M3 is 28% faster, still byte-identical).
-  - *Decision (Claude):* kvg2's encode reuses the previous pixel's sRGB transfer when its color is bit-identical (`KVG2_MEMO`, bit-exact). M3 keeps koivg's per-pixel call, as the baseline.
-  - With the same `fminf`/`fmaxf`, the split alone runs at 0.90–1.33× M3's speed: faster where M3's single draw stage was the bottleneck (*D* = 1), slightly slower at *F* = 1, since one band then does all the strips. With the memo, kvg2 is 1.6–2.2× faster than M3.
+**Results** (details in [bringup.md](../bringup.md) B18–B23):
+- **Done-when 1, met:** geom → band is byte-identical to koivg's CPU backend on x86 (shapes-16/64/256/1024), on the board (every config of shapes-16-256, shapes-256-256 and shapes-1024-512), and across four cells in the simulator (PNG identical, B23).
+- **Done-when 2, met:** flattening runs koivg's `kvg__cpu_flatten_path` unchanged. Only the store in `kvg__line_put` is routed to the window, by `extract.py`'s hook in the extracted copy; `koivg.h` is untouched. The flattener stops and resumes through `carp_yield`, down to every line (*L* = 1).
+- **Done-when 3, met:** memory per stage, against the GPU's buffers (shapes-1024-512):
+
+  | Data | GPU (used) | M3 | kvg2 |
+  |---|---|---|---|
+  | lines | 953 KB | a path's lines in the draw's 2 MB scratch | a 32-line window, 768 B |
+  | tiles | 1,990 KB | a draw's tiles in that scratch | ≤ 399 per window in geom (4.8 KB); 1–16 KB of queues; one group's records per band (≤ 18 KB) |
+  | strips and alphas | 2,725 KB | one draw's, in the scratch, then 4 KB of queues | one draw's per band, in its temp (≤ 30 KB) |
+
+- **Time:** the split by itself is not faster in general. With the same code generation it ties M3 at each one's best config, wins up to 1.93× where M3 had one draw stage, and loses down to 0.68× with one band (B21). The sort and strips were the expensive part of M3's draw stage, not flattening; kvg2 spreads them over the bands.
+- **What made both faster:** GCC 9.2 calls newlib's `fminf`/`fmaxf` (B19). As `fmin.s`/`fmax.s`, M3 is 28–34% faster. On small scenes the frame was mostly the sRGB encode; kvg2's encode memo, bit-exact, makes it up to 2.2× faster than M3 on shapes-16-256.
+- **carp_yield costs about 8–9K cycles per yield**, mostly the extra step (B22). *Decision (Claude):* *L* = 32 by default: under 1% cost, 3.3 KB of geom memory.
+- Side findings: the tile I-cache makes code placement a ±10% effect (B18). The tiles also run stale programs across board runs unless the bitstream is reloaded, so `hb-board.sh` now reloads whenever the NBF changes (B18).
+- *Decision (Claude):* P1's BlackParrot stacks come from a static pool of 16 × 32 KB, because its malloc heap is too small for even 64 KB (`carp/host/carp_deep.c`).
 
 ## 4. Design
 
