@@ -1164,3 +1164,29 @@ also has the encode memo. All 19 configs of both are byte-identical.
   carries more data than the strip edge, and it is the GPU's biggest buffer
   too ([R14](research/r14-draw-stage-split.md#memory-against-the-gpus-buffers)).
   Streaming bounds it at 1–16 KB.
+
+**B22. kvg2's line window, and the cost of a yield** (2026-12-27,
+shapes-256-256: 311 draws, 7,003 lines; `-DKVG2_L=`; logs
+`build/kvg2/sweep/shapes-256-256.L*.log`). All byte-identical.
+
+| *L* | Yields | Steps (G1 F1 w1) | G1 F1 w1 | G2 F2 w4 | G1 F3 w4 | G3 F1 w4 | Geom tile buffer, peak |
+|---|---|---|---|---|---|---|---|
+| 1 | 6,747 | 13,625 | 449.5M | 225.6M | 167.7M | 412.9M | 23 tiles |
+| 4 | 1,585 | 4,163 | 409.5M | 209.7M | 151.2M | 387.5M | 46 |
+| 32 | 87 | 2,762 | 396.4M | 198.3M | 143.0M | 362.9M | 208 |
+| 128 | 0 | 2,684 | 395.4M | 187.3M | 135.8M | 351.6M | 356 |
+
+- **A yield costs about 8–9K cycles**, from the one-worker column:
+  - L = 1 against L = 128: 54.1M more cycles for 6,747 yields;
+  - L = 4: 14.1M more for 1,585 yields.
+
+  Each yield includes the step it ends and the step that resumes. That is
+  carp's scheduling (claiming the stage, checking room), geom's per-step
+  setup (it rebuilds the batch descriptor from the scene in DRAM), and
+  `carp_deep_call`'s 54 register saves and loads to DRAM. The context
+  switch itself is the small part.
+- At *L* = 32 the yields cost under 1% (87 of them). geom then needs a
+  768-byte window and a tile buffer of about 208 tiles (2.5 KB).
+- *L* = 128 still yields at times on larger scenes (709 yields at *L* = 32
+  on shapes-1024-512). The window bounds geom's memory however long a path
+  is: an unbounded flatten (M3) needs a whole path's lines.

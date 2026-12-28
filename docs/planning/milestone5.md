@@ -1,6 +1,6 @@
 # Milestone 5: koivg's draw step as a carp pipeline
 
-Status: **P1–P2 done, P3 in progress** (2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **P1–P3 done; P4 (cells) next** (2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -39,7 +39,7 @@ Done when:
 |---|---|---|
 | P1 `carp_yield` in the runtime, with a test | Done (cee2177, bb2f430) | `carp/device/`, `tests/yield/` |
 | P2 the line sink hook; `geom` and `band` on x86, bit-exact | Done (dbae5ba) | `tools/kvg/extract.py`, `tests/kvg2/` |
-| P3 on the board: M3's scene set, streaming and bulk | In progress: shapes-16-256 done ([bringup.md B19](../bringup.md)) | `tests/kvg2/`, `scripts/kvg-sweep.sh` |
+| P3 on the board: M3's scene set, streaming and bulk | Done for shapes-16-256, shapes-256-256 and shapes-1024-512 ([bringup.md B19, B21, B22](../bringup.md)) | `tests/kvg2/`, `scripts/kvg-sweep.sh` |
 | P4 across cells in the simulator | Planned | `carpcc --hb` |
 | P5 write-up | Planned | `docs/` |
 
@@ -83,10 +83,10 @@ The same checks as M3 ([milestone3.md 4.6](milestone3.md#46-checking-the-image))
 
 | ID | Investigation | Phase | Research link |
 |---|---|---|---|
-| M5-I1 | Window size *L*: steps, yields and time against geom memory | P3 | R14-Q1 |
-| M5-I2 | Band scratch high-water mark per scene | P3 | R14-Q2 |
+| M5-I1 | Window size *L*: steps, yields and time against geom memory. Done: *L* = 32 costs <1% against no yields, with 3.3 KB of window and tiles ([B22](../bringup.md)) | P3 | R14-Q1 |
+| M5-I2 | Band scratch high-water mark per scene. shapes-16-256: 1,757 record words and 11.9 KB temp; shapes-1024-512: 4,592 words and 30 KB at F = 1 ([B19](../bringup.md), [B21](../bringup.md)) | P3 | R14-Q2 |
 | M5-I3 | Flatten and tile walk as separate stages, with counted markers | after P3 | R14-Q3 |
-| M5-I4 | Cost of a yield and resume, in cycles | P1 | — |
+| M5-I4 | Cost of a yield and resume, in cycles. About 8–9K cycles, mostly the extra step, not the switch ([B22](../bringup.md)) | P1 | — |
 | M5-I5 | kvg ~10% slower after P1: tile I-cache placement of libc (B18). Resolved: `.text.carp_deep` | P1 | — |
 | M5-I6 | Encode dominates small scenes: `powf` per channel, libc clamps (B19). Partly resolved: `fmin.s`/`fmax.s`, encode memo | P3 | — |
 
