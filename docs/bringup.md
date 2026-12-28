@@ -1187,6 +1187,6 @@ shapes-256-256: 311 draws, 7,003 lines; `-DKVG2_L=`; logs
   switch itself is the small part.
 - At *L* = 32 the yields cost under 1% (87 of them). geom then needs a
   768-byte window and a tile buffer of about 208 tiles (2.5 KB).
-- *L* = 128 still yields at times on larger scenes (709 yields at *L* = 32
-  on shapes-1024-512). The window bounds geom's memory however long a path
-  is: an unbounded flatten (M3) needs a whole path's lines.
+- Longer paths yield more: shapes-1024-512 yields 709 times at *L* = 32.
+  The window bounds geom's memory however long a path is, where M3's
+  flatten needs room for a whole path's lines.
