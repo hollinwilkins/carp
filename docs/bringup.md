@@ -1122,3 +1122,45 @@ the RTX 2080 SUPER, one frame, its bump counts after the rerun policy):
   has the same float target (16 bytes a pixel, 1–4 MB) and image.
 - On shapes-16-256, kvg2's geom counted 502 lines and 1,634 tiles, the GPU's
   own `lines` and `tiles` bump counts.
+
+**B21. kvg2 against M3 on the geometry-heavy scene** (2026-12-27,
+shapes-1024-512: 1,308 draws, 40,652 lines, 169,790 tiles; logs in
+`build/kvg2/sweep/`). Both are built with B19's `fmin.s`/`fmax.s`; kvg2
+also has the encode memo. All 19 configs of both are byte-identical.
+
+| Config (G or D, F, workers) | M3 (B20) | M3, fmin/fmax | kvg2 | M3 / kvg2 |
+|---|---|---|---|---|
+| 2, 2, w1 | 4,509 | 3,073 | 3,061 | 1.00 |
+| 2, 2, w4 | 2,319 | 1,414 | 1,563 | 0.90 |
+| 2, 2, w4 bulk | 2,317 | 1,568 | 1,599 | 0.98 |
+| 1, 1 | 4,316 | 2,832 | 2,842 | 1.00 |
+| 1, 2 | 3,392 | 2,022 | 1,556 | 1.30 |
+| 1, 3 | 3,201 | 1,862 | 1,135 | 1.64 |
+| 1, 4 | 3,331 | 2,011 | 1,040 | 1.93 |
+| 2, 1 | 3,166 | 2,142 | 2,844 | 0.75 |
+| 3, 1 | 2,764 | 1,924 | 2,847 | 0.68 |
+| 2, 4 | 2,097 | 1,311 | 971 | 1.35 |
+| 4, 2 | 1,810 | 1,174 | 1,564 | 0.75 |
+| 3, 3 | 1,751 | 1,107 | 1,143 | 0.97 |
+| 4, 4 | 1,433 | 953 | 956 | 1.00 |
+
+(millions of cycles, 4 workers unless noted)
+
+- **kvg2's time depends on F, not G, here too.** 1,024 shapes didn't make
+  geom the bottleneck: flatten and the tile walk are cheap. M3's draw stage
+  was expensive because of the sort and strips. kvg2 moved those to the
+  bands, which split them by rows.
+- So kvg2 wins where M3 had one draw stage (D = 1: up to 1.93×). It loses
+  where it has one band (F = 1: down to 0.68×), and ties at the best config
+  of each (4, 4: 956M against 953M).
+- The memo saves little here: at w1, kvg2 equals M3. Many small shapes
+  leave few runs of equal pixels.
+- Memory: geom holds a 32-line window (768 B), and its tile buffer peaks at
+  399 tiles (4.8 KB). The queues hold 255 words each at most: 1–16 KB in
+  total, depending on G × F. A band's records peak at 4,592 words (18 KB),
+  and its temp at 30 KB (F = 1). The GPU used 5.7 MB on this scene.
+- **Bulk needs more queue memory for kvg2 than for M3**: 1.19M words
+  (4.8 MB) of tile records against M3's 2.1 MB of strips. The tile edge
+  carries more data than the strip edge, and it is the GPU's biggest buffer
+  too ([R14](research/r14-draw-stage-split.md#memory-against-the-gpus-buffers)).
+  Streaming bounds it at 1–16 KB.
