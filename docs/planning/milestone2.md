@@ -1,6 +1,6 @@
 # Milestone 2: carp, the graph API and its compiler plugin
 
-Status: designed (2026-12-27), not started. Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **complete** (2026-12-27): every phase runs on the board; results in [bringup.md B13–B14](../bringup.md#b13b14-carp-api-plugin-and-single-source-g1-m2-2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -49,11 +49,11 @@ In order. Each phase ends with something that runs on the board.
 
 | Phase | Status | Where |
 |---|---|---|
-| P1 the API and both runtimes, split by hand | Not started | `carp/include/carp.h`, `carp/host/bp/`, `carp/device/`, `tests/g1_api/` |
-| P2 the plugin and the driver | Not started | `carp/plugin/`, `carp/driver/carpcc` |
-| P3 the plugin's checks | Not started | `carp/plugin/`, `tests/plugin/` |
-| P4 running a graph on BlackParrot | Not started | `carp/host/bp/carp_emu.c` |
-| P5 G1 as one source file | Not started | `tests/g1_carp/` |
+| P1 the API and both runtimes, split by hand | Done | `carp/include/carp.h`, `carp/include/carp_desc.h`, `carp/host/bp/carp_host.c`, `carp/device/carp_main.c`, `tests/g1_api/` |
+| P2 the plugin and the driver | Done | `carp/plugin/`, `carp/driver/carpcc` |
+| P3 the plugin's checks | Done | `carp/plugin/`, `tests/plugin/` (8 tests), `carp/driver/carp-stack.py` |
+| P4 running a graph on BlackParrot | Done | `carp/host/bp/carp_emu.c` |
+| P5 G1 as one source file | Done | `tests/g1_carp/g1_carp.c` |
 
 ### 3.1 P1: the API and both runtimes, split by hand
 
@@ -66,7 +66,7 @@ Test: G1 written against the API as two files, a tile file and a BlackParrot fil
 
 ### 3.2 P2: the plugin and the driver
 
-- `carp/plugin/`: a Clang plugin (CMake, against koicc's LLVM 21.1.8). It finds `__stage__` functions, computes the device functions, and writes `foo.carp.dev.c` and `foo.carp.host.c` ([4.1](#41-from-one-file-to-two-programs)).
+- `carp/plugin/`: a Clang plugin (a Makefile, against koicc's LLVM 21.1.8; *changed in P2:* not CMake, because it is one file and needs no configuration). It finds `__stage__` functions, computes the device functions, and writes `foo.carp.dev.c` and `foo.carp.host.c` ([4.1](#41-from-one-file-to-two-programs)).
 - `carp/driver/carpcc`: runs the plugin, the tile build and the BlackParrot build, in that order.
 - `scripts/hb-board.sh` runs a `carpcc` program the way it runs `tests/` programs.
 
@@ -115,7 +115,7 @@ One header, `carp.h`, used by both sides. Device-side functions are M1's ([miles
 typedef struct { int32_t next, end; } src_t;             // a State: portable layout only
 __stage__ carp_status src_step(src_t *s, carp_io *io) {  // runs on tiles (and on BlackParrot in P4)
     while (s->next < s->end && carp_room(io, 0)) carp_emit(io, 0, s->next++);
-    return s->next < s->end ? CARP_MORE : CARP_DONE;
+    return s->next < s->end ? CARP_CONTINUE : CARP_DONE;
 }
 
 int main(void) {                                         // BlackParrot
@@ -165,7 +165,7 @@ The overview lists queues, reserve/commit, yield, spill and resident tiles as pa
 |---|---|---|
 | Queues, reserve/commit | Yes: `carp_output`'s bound is the reserve, and commit is M1's | — |
 | Resident tiles | Yes: `opts.workers`; with 1 worker G1 has 9 stages on 1 tile | Required (*from user*) |
-| Yield | As M1: a step returns `CARP_MORE` and keeps its place in its State. No `carp_yield()` inside a step. | `carp_yield()` lowering is M4 (*from user*) |
+| Yield | As M1: a step returns `CARP_CONTINUE` and keeps its place in its State. No `carp_yield()` inside a step. | `carp_yield()` lowering is M4 (*from user*) |
 | Spill | Not in M2. All queues are in DRAM, so a queue never needs to spill. Queues small enough to stay in the vcaches (G1 streaming: under 1 KB each) never reach DRAM, which is "on chip when possible" at vcache level. | Tile-memory queues with DRAM spill come with M3's sort/join stages, which need them (M1-Q2) |
 | Item types other than 32-bit words | No; a stage packs larger items into several words | G1 and M1's queues use words. M3 decides on item types with koivg's data. |
 
@@ -185,17 +185,22 @@ The overview lists queues, reserve/commit, yield, spill and resident tiles as pa
 
 ## 5. Investigations
 
-| ID | Investigation | Phase | Research link |
-|---|---|---|---|
-| M2-I1 | Launch and descriptor costs through the API vs M1's `g1_bp` | P1 | R10 |
-| M2-I2 | Plugin pass time and tile/BlackParrot build time for G1 | P2 | R10 |
-| M2-I3 | Stage-switch cost added by `carp_device_main`'s descriptor (should be none: same worker loop) | P1, P5 | M1 B10 |
-| M2-I4 | BlackParrot-only run time for G1, as a reference point | P4 | — |
+| ID | Investigation | Phase | Research link | Result (bringup.md B13–B14) |
+|---|---|---|---|---|
+| M2-I1 | Launch and descriptor costs through the API vs M1's `g1_bp` | P1 | R10 | Same end-to-end time as `g1_bp` within 1%, once code layout was fixed (below) |
+| M2-I2 | Plugin pass time and tile/BlackParrot build time for G1 | P2 | R10 | Plugin 0.07 s, tile build 0.55 s, BlackParrot build 0.4 s |
+| M2-I3 | Stage-switch cost added by `carp_device_main`'s descriptor | P1, P5 | M1 B10 | None: the same worker loop. `g1_carp` streaming w=4 runs at 107 cycles per sub-item, against M1's 110 |
+| M2-I4 | BlackParrot-only run time for G1, as a reference point | P4 | — | 549 cycles per sub-item: 1 tile is 1.25× faster than BlackParrot, and 4 tiles are 5.1× faster |
+
+**Found during M2** (*from Claude*):
+- **Code layout in the 4 KB I-cache matters by about 9%.** In `g1_api`, `carp_main.o` linked between the worker and the stages pushed `g1_step_acc` to wrap around onto `carp_worker`. The fix is link order: worker, stage code, then cold code. `carpcc` always links that way. G1's hot code is about 4.1 KB, so it barely fits; koivg's stages (M3) won't. I-cache pressure is the first thing to measure in M3.
+- **`size_t` hides from a canonical-type check.** On RV32 it is `unsigned int`. The layout check looks at typedef names (`size_t`, `intptr_t`, …) before canonicalizing.
+- **`carp_stage_new` is variadic,** so a compound-literal State such as `&(src_t){ 0, N }` passes through the macro.
 
 ## 6. Open questions
 
 None open. Claude's answers to the questions found while designing:
 
 - **M2-Q1** Does the plugin also need the standalone-tool form? *From Claude:* no, the plugin is enough for this project (R10-Q3).
-- **M2-Q2** Should M2 check per-stage stack depth against 4 KB? *From Claude:* only if cheap in P3 (R10-Q2). Otherwise it moves to M3, where koivg's stages are larger.
+- **M2-Q2** Should M2 check per-stage stack depth against 4 KB? *From Claude:* only if cheap in P3 (R10-Q2). *Done in P3:* `carpcc` prints each stage's stack depth (plugin call graph plus GCC's `-fstack-usage`) against the DMEM left after data. G1 leaves at least 1.47 KB free.
 - **M2-Q3** Should the driver be C++ like `koicc`? *From Claude:* a shell script. It only runs four commands, and it can become C++ if it grows.

@@ -1,6 +1,6 @@
 # carp plan: overview
 
-Status: M1 complete (2026-12-27, [milestone1.md](milestone1.md)). M2 is next. M3–M4 are outlined here and are designed at their check-ins.
+Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milestone2.md](milestone2.md)). M3 is next. M3–M4 are outlined here and are designed at their check-ins.
 
 **Provenance and status labels used in this plan**
 

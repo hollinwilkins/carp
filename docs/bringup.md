@@ -805,3 +805,53 @@ every ~256 cycles.
 - The ARM-hosted G1 after the `g1_run.c` refactor and the 512 MiB fix:
   452/230/152/109 and 453/243/220/199, unchanged.
 
+### B13–B14. carp API, plugin and single-source G1 (M2, 2026-12-27)
+
+Design: [milestone2.md](planning/milestone2.md). Research: [R10](research/r10-single-source.md).
+
+**BlackParrot reads and writes DRAM coherently with the tiles through the
+vcache window** (`carp_bp_dram_ptr`, `bp_me_manycore_mmio.sv:149-155`; the
+EVA → vcache/EPA mapping is `bsg_manycore_dram_hash_function.sv` with IPOLY
+off). In `bp_mmio`, tile 0 wrote 256 words that BlackParrot read back with 0
+mismatches, and BlackParrot wrote 256 that tile 0 checked with 0 mismatches.
+Costs: **59 cycles per word to load, 24 to store.** In the same run, the
+back-to-back tile-store test gave 39.9 cycles per store against 18.9 in B11:
+BlackParrot's MMIO store cost varies between runs (not investigated).
+
+**B13. G1 through the API** (`tests/g1_api`, hand-split; `tests/g1_carp`,
+one source file built by `carpcc`). Cycles per sub-item end to end, as
+measured by BlackParrot (B12's method):
+
+| Phase | M1 `g1_bp` | `g1_api`, first link order | `g1_api`, fixed link order | `g1_carp` (one file) |
+|---|---|---|---|---|
+| stream w=1 | 453.1 | 494.4 | 451.4 | 437.5 |
+| stream w=2 | 231.2 | 250.5 | 231.1 | 224.3 |
+| stream w=3 | 152.5 | 165.7 | 151.8 | 147.2 |
+| stream w=4 | 110.4 | 120.5 | 110.9 | **107.2** |
+| bulk w=1 | 594.0 | 632.6 | 592.3 | 578.4 |
+| bulk w=4 | 340.9 | 348.7 | 341.0 | 334.8 |
+| BlackParrot alone (`carp_run_host`) | — | — | — | 548.8 |
+
+Every run gave 0 errors against the sequential reference, with the same
+queue high-water marks as M1.
+
+**The 9% in the second column was the I-cache.** With `carp_main.o` linked
+between `worker.o` and the stage code, `g1_step_acc` sat at 0x1180–0x1448,
+which wraps modulo 4 KB onto `has_work` and `carp_worker` (0x128–0x77c). The
+worker loop and a stage then evicted each other on every step. Moving the cold
+code last fixed it. The worker plus G1's four steps take about 4.1 KB of code
+(`carp_worker` 1,432 bytes; steps 112, 924, 696 and 712 bytes; the steps are
+large because `carp_mpmc_try_pop` is inlined with its 4-wide pipelined loads).
+`carpcc` links the worker, then the stages, then cold code.
+
+**B14. Build costs and checks.**
+- `carpcc tests/g1_carp/g1_carp.c`: plugin pass 0.07 s, tile build 0.55 s,
+  BlackParrot build 0.4 s.
+- The plugin's 8 check tests pass (`tests/plugin/run.sh`).
+- Stack report (`build/carp/g1_carp/stack.txt`):
+  - DMEM data and bss end at 1,664 bytes (the worker's stage cache and
+    output buffer are most of it);
+  - runtime frames below a step are 832 bytes;
+  - stages use 0 (`g1_src`), 64, 80 and 128 bytes;
+  - so at least 1,472 bytes of the 4 KB are free.
+
