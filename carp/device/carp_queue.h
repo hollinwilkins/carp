@@ -1,0 +1,158 @@
+// carp queues (docs/research/r5-queues.md). Header-only so every call inlines.
+// Items are 32-bit words. Counters are free-running ints compared by
+// subtraction; capacities are powers of two.
+//
+//   Q1 ring  : one producer, one consumer; the buffer lives in the
+//              consumer's tile memory. Producer: remote stores, then the
+//              tail. Consumer: local loads, sleeps on its tail word.
+//   Q3 mpmc  : many producers and consumers; slots in DRAM. amoadd credits
+//              (with refund) bound the producers, amoadd tickets claim slots,
+//              a per-slot sequence word marks a slot filled.
+//   Q4 count : amoadd work counter over an index range.
+// Q2 (lanes) is several Q1 rings plus a doorbell word; see bench/manycore/q_lanes.
+#ifndef CARP_QUEUE_H
+#define CARP_QUEUE_H
+
+#include "prim.h"
+
+/* ------------------------------------------------------------ Q1 ring */
+
+// In the consumer's memory. Declare one per queue as a global (the same
+// address on every tile, since all tiles run one program image).
+#define CARP_RING_DECLARE(name, cap) \
+    struct { volatile int tail; volatile int data[(cap)]; } name
+
+typedef struct {
+    volatile int *rtail;      // consumer's tail word, remote
+    volatile int *rdata;      // consumer's data[0], remote
+    volatile int *head;       // this tile's copy of the consumer's head (consumer writes it)
+    int tail, cap, fence;
+} carp_ring_prod;
+
+typedef struct {
+    volatile int *tail;       // local
+    volatile int *data;       // local
+    volatile int *rhead;      // producer's head copy, remote
+    int head, cap, published, publish_every;
+} carp_ring_cons;
+
+// ring: the CARP_RING_DECLARE'd global; head_word: a global int in the
+// producer's memory; (cx, cy) the consumer tile, (px, py) the producer.
+#define carp_ring_prod_init(p, ring, cap_, cx, cy, head_word, fence_) do { \
+    (p)->rtail = carp_tile_ptr((cx), (cy), &(ring).tail);                  \
+    (p)->rdata = carp_tile_ptr((cx), (cy), &(ring).data[0]);               \
+    (p)->head = &(head_word); (p)->tail = 0; (p)->cap = (cap_);            \
+    (p)->fence = (fence_); } while (0)
+#define carp_ring_cons_init(c, ring, cap_, px, py, head_word, every) do {  \
+    (c)->tail = &(ring).tail; (c)->data = &(ring).data[0];                 \
+    (c)->rhead = carp_tile_ptr((px), (py), &(head_word));                  \
+    (c)->head = 0; (c)->cap = (cap_); (c)->published = 0;                  \
+    (c)->publish_every = (every); } while (0)
+
+static inline int carp_ring_space(const carp_ring_prod *p) {
+    return p->cap - (p->tail - *p->head);
+}
+// Pushes k items; the caller has checked carp_ring_space() >= k.
+static inline void carp_ring_push(carp_ring_prod *p, const int *items, int k) {
+    int m = p->cap - 1;
+    for (int j = 0; j < k; j++) p->rdata[(p->tail + j) & m] = items[j];
+    if (p->fence) carp_fence();
+    p->tail += k;
+    *p->rtail = p->tail;
+}
+// Waits (sleeping) for space, then pushes.
+static inline void carp_ring_push_wait(carp_ring_prod *p, const int *items, int k) {
+    int h;
+    while ((h = *p->head), p->cap - (p->tail - h) < k) carp_wait_change(p->head, h);
+    carp_ring_push(p, items, k);
+}
+static inline int carp_ring_avail(const carp_ring_cons *c) { return *c->tail - c->head; }
+static inline int carp_ring_peek(const carp_ring_cons *c, int j) {
+    return c->data[(c->head + j) & (c->cap - 1)];
+}
+// Consumes n items (after reading them with carp_ring_peek).
+static inline void carp_ring_pop(carp_ring_cons *c, int n) {
+    c->head += n;
+    if (c->head - c->published >= c->publish_every) {
+        *c->rhead = c->head;
+        c->published = c->head;
+    }
+}
+static inline void carp_ring_flush(carp_ring_cons *c) {
+    if (c->published != c->head) { *c->rhead = c->head; c->published = c->head; }
+}
+// Sleeps until at least one item is there; returns how many.
+static inline int carp_ring_wait(carp_ring_cons *c) {
+    int t;
+    while ((t = *c->tail) == c->head) {
+        carp_ring_flush(c);             // the producer may be waiting for space
+        carp_wait_change(c->tail, t);
+    }
+    return t - c->head;
+}
+
+/* ------------------------------------------------------------ Q3 mpmc */
+
+// In DRAM: the counters each on their own line (their own bank, too, when
+// the struct starts on a 128-byte boundary), then cap slots of
+// {seq, value}. Slot i is filled for ticket t when seq == t + 1.
+typedef struct {
+    volatile int credits;  int _p0[7];
+    volatile int tail;     int _p1[7];
+    volatile int ready;    int _p2[7];
+    volatile int head;     int _p3[7];
+    int cap;               int _p4[7];
+    volatile int slot[];   // 2 * cap words
+} carp_mpmc;
+
+static inline unsigned carp_mpmc_bytes(int cap) { return sizeof(carp_mpmc) + 8u * cap; }
+
+// One tile initializes, then fences before anyone uses it.
+static inline void carp_mpmc_init(carp_mpmc *q, int cap) {
+    q->credits = cap; q->tail = 0; q->ready = 0; q->head = 0; q->cap = cap;
+    for (int i = 0; i < 2 * cap; i++) q->slot[i] = 0;   // seq 0: never filled
+    carp_fence();
+}
+
+// Tries to push k items. Returns k, or 0 if there wasn't room (nothing done).
+static inline int carp_mpmc_try_push(carp_mpmc *q, const int *items, int k) {
+    if (carp_amoadd(&q->credits, -k) < k) { carp_amoadd(&q->credits, k); return 0; }
+    int t = carp_amoadd(&q->tail, k);
+    int m = q->cap - 1;
+    for (int j = 0; j < k; j++) q->slot[2 * ((t + j) & m) + 1] = items[j];
+    carp_fence();
+    for (int j = 0; j < k; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
+    carp_fence();
+    carp_amoadd(&q->ready, k);
+    return k;
+}
+
+// Tries to pop up to k items into out. Returns how many (0 if none ready).
+static inline int carp_mpmc_try_pop(carp_mpmc *q, int *out, int k) {
+    int r = carp_amoadd(&q->ready, -k);
+    int got = r < k ? (r > 0 ? r : 0) : k;
+    if (got < k) carp_amoadd(&q->ready, k - got);
+    if (got == 0) return 0;
+    int t = carp_amoadd(&q->head, got);
+    int m = q->cap - 1;
+    for (int j = 0; j < got; j++) {
+        volatile int *s = &q->slot[2 * ((t + j) & m)];
+        while (s[0] != t + j + 1) { }   // a producer is mid-commit: bounded wait
+        out[j] = s[1];
+    }
+    carp_amoadd(&q->credits, got);
+    return got;
+}
+
+/* ------------------------------------------------------------ Q4 counter */
+
+// Claims [*begin, *end) of up to k indices below n; returns 0 when done.
+static inline int carp_count_claim(volatile int *next, int k, int n, int *begin, int *end) {
+    int b = carp_amoadd(next, k);
+    if (b >= n) return 0;
+    *begin = b;
+    *end = b + k < n ? b + k : n;
+    return 1;
+}
+
+#endif

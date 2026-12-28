@@ -1,0 +1,8 @@
+0	k=1, no fence
+1	k=4, no fence
+2	k=16, no fence
+3	k=64, no fence
+4	k=1, fence
+5	k=4, fence
+6	k=16, fence
+7	k=64, fence
