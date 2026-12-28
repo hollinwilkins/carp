@@ -109,9 +109,17 @@ do_run() {
     # (bringup.md B18). Reload the bitstream whenever the NBF (both programs)
     # changes, and after a failed run. The board remembers the last NBF's
     # checksum.
-    local bpsum
+    # Other projects share the board and load their own apps (pico-f8,
+    # allo-explore): the PL may not hold hammerblade at all. The active app
+    # is the one whose slot->handle column reads 0->N.
+    local bpsum active
     bpsum="$(md5sum < "$EX/verilator/$nbf" | cut -d' ' -f1)"
-    if [[ "$(ssh "$BOARD" "cat ~/hb/last_bp.md5 2>/dev/null")" != "$bpsum" ]]; then
+    active="$(ssh "$BOARD" "sudo xmutil listapps" | awk '$NF ~ /^0->/ { print $1 }')"
+    if [[ "$active" != "$APP" ]]; then
+        echo "== the PL holds '${active:-nothing}', not $APP: loading $APP"
+        do_load >/dev/null
+        ssh "$BOARD" "echo $bpsum > ~/hb/last_bp.md5"
+    elif [[ "$(ssh "$BOARD" "cat ~/hb/last_bp.md5 2>/dev/null")" != "$bpsum" ]]; then
         echo "== NBF changed: reloading the bitstream"
         do_load >/dev/null
         ssh "$BOARD" "echo $bpsum > ~/hb/last_bp.md5"
