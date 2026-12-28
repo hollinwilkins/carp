@@ -19,6 +19,9 @@ static buffer bufs[64];
 static int n_bufs;
 static uint32_t buf_next = 0x88000000u;
 
+int carp_cells(void) { return 1; }
+carp_dptr carp_alloc_in(int cell, uint32_t bytes) { (void)cell; return carp_alloc(bytes); }
+
 carp_dptr carp_alloc(uint32_t bytes) {
     uint32_t d = (buf_next + 127u) & ~127u;
     if (n_bufs == 64 || d + bytes > 0x8c000000u) { carp__puts("carp_alloc: out of buffer space\n"); carp__abort(); }

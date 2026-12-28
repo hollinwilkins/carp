@@ -63,6 +63,11 @@ void carp_output(carp_stage *s, carp_queue *q, int bound) {
 
 void carp_batch(carp_stage *s, int n) { s->batch = n; }
 
+void carp_place(carp_stage *s, int cell) {
+    if (cell < 0 || cell >= carp_cells()) { carp__fail(s->g, "carp_place: no such cell"); return; }
+    s->cell = cell;
+}
+
 // Downstream first: reverse topological order. Returns 0 on a cycle.
 int carp__order_stages(carp_graph *g, int *order) {
     int indeg[CARP_MAX_STAGES] = {0}, n = 0, topo[CARP_MAX_STAGES];

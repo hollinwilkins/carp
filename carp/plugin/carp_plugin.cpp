@@ -337,7 +337,11 @@ private:
     for (auto *S : stages) OS << " (carp_step_fn)" << S->getName() << ",";
     if (stages.empty()) OS << " 0";
     OS << " };\nconst int carp__n_kinds = " << stages.size() << ";\n";
-    OS << "int main(void) { return carp_device_main(carp__kinds, carp__n_kinds); }\n";
+    // Under cuda-lite (carpcc --hb) the runtime owns main; carp_cuda.c's
+    // carp_kernel reads the table instead.
+    OS << "#ifndef CARP_NO_MAIN\n"
+          "int main(void) { return carp_device_main(carp__kinds, carp__n_kinds); }\n"
+          "#endif\n";
   }
 
   void writeHost(ASTContext &Ctx, const std::vector<const FunctionDecl *> &stages) {

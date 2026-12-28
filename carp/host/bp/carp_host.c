@@ -36,6 +36,9 @@ static buffer bufs[64];
 static int n_bufs;
 static uint32_t buf_next = BUF_BASE;
 
+int carp_cells(void) { return 1; }
+carp_dptr carp_alloc_in(int cell, uint32_t bytes) { (void)cell; return carp_alloc(bytes); }
+
 carp_dptr carp_alloc(uint32_t bytes) {
     uint32_t d = (buf_next + 127u) & ~127u;
     if (n_bufs == 64 || d + bytes > BUF_END) {
@@ -128,7 +131,7 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
     for (int q = 0; q < g->n_queues; q++) {
         carp_queue *cq = &g->queues[q];
         cq->eva = alloc(carp_mpmc_bytes_rv32(cq->cap), 128);
-        d.q[q] = (carp_desc_queue){ cq->eva, (uint32_t)cq->cap, (uint32_t)cq->producers, 0 };
+        d.q[q] = (carp_desc_queue){ cq->eva, (uint32_t)cq->cap, (uint32_t)cq->producers, 1 };
     }
     for (int i = 0; i < g->n_stages; i++) {
         carp_stage *s = &g->stages[order[i]];

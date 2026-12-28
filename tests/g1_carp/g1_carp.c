@@ -8,7 +8,15 @@
 // sequential reference.
 #include "carp.h"
 
-#define N_IDS 4096
+#ifndef N_IDS
+#define N_IDS 4096    // fewer for the slow multi-cell simulator (-DN_IDS=256)
+#endif
+#ifndef G1_SPREAD
+#define G1_SPREAD 0   // 1: accumulators in cells 1.. (milestone4.md P2); the bin queues cross cells
+#endif
+#ifndef G1_PHASES
+#define G1_PHASES 0x1ff   // bit ph: run phase ph (0-3 stream w=1-4, 4-7 bulk, 8 host)
+#endif
 #define SINKS 4
 #define BUCKETS 16
 #define MMAX 8        // an id expands into 0..7 sub-items
@@ -90,6 +98,7 @@ static void build(carp_graph *g, int bulk, carp_queue **q_out, carp_stage **acc)
         acc[k] = carp_stage_new(g, g1_acc, &(acc_t){ 0 }, sizeof(acc_t));
         carp_input(acc[k], q_bin[k]);
         carp_batch(acc[k], 16);
+        if (G1_SPREAD && carp_cells() > 1) carp_place(acc[k], 1 + k % (carp_cells() - 1));
     }
     q_out[0] = q_src; q_out[1] = q_exp; q_out[2] = q_bin[0];
 }
@@ -115,6 +124,7 @@ int main(void) {
             total++;
         }
     for (int ph = 0; ph < 9; ph++) {
+        if (!(G1_PHASES & (1 << ph))) continue;
         int bulk = ph >= 4 && ph < 8, w = ph % 4 + 1, host = ph == 8;
         carp_graph *g = carp_graph_new();
         carp_queue *q[3];

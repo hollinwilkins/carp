@@ -92,6 +92,10 @@ __host__ carp_stage *carp_stage_new_(carp_graph *g, carp_any_fn fn, const void *
 __host__ void carp_input(carp_stage *s, carp_queue *q);
 __host__ void carp_output(carp_stage *s, carp_queue *q, int bound);
 __host__ void carp_batch(carp_stage *s, int n);
+// Cells (milestone4.md 4.2): 1 on the board and x86, where placement is ignored.
+__host__ int carp_cells(void);
+__host__ void carp_place(carp_stage *s, int cell);              // default cell 0
+__host__ carp_dptr carp_alloc_in(int cell, uint32_t bytes);     // in that cell's DRAM
 __host__ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts);
 __host__ carp_run_stats carp_run_host(carp_graph *g);
 __host__ void carp_state_read(carp_stage *s, void *dst, uint32_t bytes);

@@ -27,6 +27,7 @@ struct carp_stage {
     carp_queue *in[CARP_STAGE_IO], *out[CARP_STAGE_IO];
     int bound[CARP_STAGE_IO];
     int batch;
+    int cell;                    // carp_place: the cell whose workers run it
     uint32_t *host_state;        // carp_run_host's State
 };
 
