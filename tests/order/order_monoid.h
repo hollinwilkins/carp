@@ -3,7 +3,7 @@
 // declarations doesn't survive that).
 #ifndef ORDER_MONOID_H
 #define ORDER_MONOID_H
-#include "carp_order.h"
+#include "carp.h"
 
 static inline uint32_t mix(uint32_t x) {
     x *= 0x9E3779B1u; x ^= x >> 15; x *= 0x85EBCA6Bu; x ^= x >> 13;

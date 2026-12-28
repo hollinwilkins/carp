@@ -34,7 +34,7 @@
 //
 // KVG2_ORDER=1 (docs/research/r15-ordered-queues.md): geoms take draw groups
 // from a ticket counter instead of path mod G, write each band's records
-// into chunks of that band's pool (carp_order.h), and send descriptors to
+// into chunks of that band's pool (carp.h, ordered queues), and send descriptors to
 // order[b], which joins the tickets back into draw order and streams the
 // records, with the same end-of-group markers, to band b:
 //
@@ -48,7 +48,6 @@
 // order, and sends the end-of-group marker after a group's last block.
 #define KVG_DEV_LINE_PUT 1
 #include "carp.h"
-#include "carp_order.h"
 #include "kvg_dev.h"
 #include "kvg_scene.h"
 #include "png.h"

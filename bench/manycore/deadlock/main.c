@@ -11,8 +11,7 @@
 // three workers all claim A, fill the queue and wait forever, and B never
 // runs (result 2 = B's count when stuck, 3 = 0xdead).
 #include "bench.h"
-#include "carp_runtime.h"
-#include "carp_sync.h"
+#include "carp.h"
 
 #ifndef N_ITEMS
 #define N_ITEMS 2880

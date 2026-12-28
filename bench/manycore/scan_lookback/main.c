@@ -10,7 +10,7 @@
 // Phase w-1: w = 1..4 workers (the other tiles idle). Tile (0,0) checks
 // every output against a sequential scan; result w-1: errors (0 = good).
 #include "bench.h"
-#include "carp_sync.h"
+#include "carp.h"
 
 #ifndef N_ITEMS
 #define N_ITEMS 65536

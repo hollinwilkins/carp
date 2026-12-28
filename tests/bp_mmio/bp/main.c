@@ -5,7 +5,7 @@
 // 3. Ping-pong with each tile: store ping = i, poll pong until it is i.
 // 4. Fan-out: ping all four tiles, then wait for all four pongs.
 // CARP_MBOX (the tile's carp_mbox, from its ELF) comes from mbox.h.
-#include "carp_bp.h"
+#include "carp.h"
 #include "mbox.h"
 
 #define N 200

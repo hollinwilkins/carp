@@ -10,7 +10,7 @@ fail=0
 for f in "$REPO"/tests/plugin/*.c; do
     if "$LLVM/bin/clang" --target=riscv32-unknown-elf -march=rv32imaf -mabi=ilp32f -fsyntax-only \
         -D__CARP_DEVICE__ -Dbsg_tiles_X=2 -Dbsg_tiles_Y=2 -Dbsg_global_X=2 -Dbsg_global_Y=2 \
-        -DIO_X_INDEX=2 -DIO_Y_INDEX=0 -I"$REPO/carp/include" -I"$REPO/carp/device" \
+        -DIO_X_INDEX=2 -DIO_Y_INDEX=0 -I"$REPO/carp" \
         -I"$M/bsg_manycore_lib" -I"$M/spmd/common" \
         -fplugin="$REPO/build/plugin/carp-plugin.so" -Xclang -plugin -Xclang carp \
         -Xclang -verify "$f"; then

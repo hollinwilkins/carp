@@ -4,8 +4,7 @@
 // the consumers' sums (together N(N/2-1)/2 * 2 ... checked by the parser's
 // reader; see the test below: sum of both = 2 * (N/2)(N/2-1)/2).
 #include "bench.h"
-#include "carp_queue.h"
-#include "carp_sync.h"
+#include "carp.h"
 
 #ifndef N_ITEMS
 #define N_ITEMS 65536

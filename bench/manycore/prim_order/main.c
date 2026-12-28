@@ -11,7 +11,7 @@
 //   phase 2: phase 1 with a fence between value and flag (the safe protocol)
 // Results 0x1400+4p: stale reads in phase p.
 #include "bench.h"
-#include "prim.h"
+#include "carp.h"
 
 #ifndef N_ITERS
 #define N_ITERS 100000

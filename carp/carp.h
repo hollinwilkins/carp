@@ -1,0 +1,3079 @@
+/*
+ * carp.h - carp, in one file.
+ *
+ * carp runs graphs of stages joined by bounded queues on a HammerBlade
+ * manycore (docs/planning/overview.md). A program is one C file: its stage
+ * functions run on the tiles, and its main() runs on a host (BlackParrot
+ * on the board, x86 on the workstation or over cuda-lite) and builds and
+ * runs the graph.
+ *
+ * Include this header in every carp program. carpcc (carp/driver/carpcc)
+ * reads each program twice:
+ *   - by the device pass (__CARP_DEVICE__ under Clang, for the tiles), where
+ *     the keywords are annotations the carp plugin (carp/plugin) checks, and
+ *     where host-only code is blanked out;
+ *   - by the host pass, where the keywords are plain C.
+ *
+ * Keywords:
+ *   __stage__   a stage function: carp_status f(State *s, carp_io *io)
+ *   __device__  a mutable global with one copy per tile (per worker thread
+ *               on x86)
+ *   __host__    host only (the plugin rejects calls from device code)
+ *
+ * This one file is the whole of carp's C side: the public API (stages,
+ * queues, the graph, ordered queues), the tiles' primitives and queues,
+ * and, after CARP_IMPLEMENTATION, the runtime for every platform. Programs
+ * just include it. carpcc compiles the implementation itself, once per
+ * target, from carp/carp.c, and links it, so programs never define
+ * CARP_IMPLEMENTATION.
+ *
+ * Platforms (chosen from the target; carpcc defines CARP_PLATFORM_HB):
+ *   tiles                RV32 (__riscv_xlen == 32): the worker loop, the
+ *                        tiles' main and carp_deep_call/carp_yield
+ *   CARP_PLATFORM_BP     RV64: BlackParrot drives the board's tiles
+ *   CARP_PLATFORM_X86    x86-64 or AArch64: carp_run is the CPU runtime
+ *                        (the tiles' worker loop and queues on threads),
+ *                        carp_run_host one thread
+ *   CARP_PLATFORM_HB     x86 over cuda-lite: several cells in simulation
+ *
+ * Other macros:
+ *   CARP_CUDA            tiles: the run is a cuda-lite kernel (carp_kernel),
+ *                        with bridges between cells
+ *   CARP_STATS           queues keep a high-water mark
+ *   CARP_IMPL_WORKER, CARP_IMPL_BRIDGE, CARP_IMPL_MAIN
+ *                        tiles: compile only those parts of the
+ *                        implementation (default: all). carpcc builds them
+ *                        as separate objects so the link order keeps the
+ *                        worker loop and the stages apart in the 4 KB
+ *                        I-cache (bringup.md B18)
+ *
+ * Contents:
+ *   public:          platform, keywords, descriptor, tile primitives, queues,
+ *                    the step API (tiles, host), shared words, the host API,
+ *                    ordered queues, BlackParrot helpers
+ *   implementation:  tiles (worker, bridges, main); host (graph,
+ *                    carp_run_host, deep calls); BlackParrot; x86 (buffers,
+ *                    the CPU runtime); cuda-lite (several cells)
+ */
+#ifndef CARP_H
+#define CARP_H
+
+/* ================================================================
+ * Platform
+ * ================================================================ */
+#if defined(__riscv_xlen) && __riscv_xlen == 32
+#  define CARP__TILE 1
+#elif defined(CARP_PLATFORM_HB)
+#elif defined(__riscv_xlen) && __riscv_xlen == 64
+#  ifndef CARP_PLATFORM_BP
+#    define CARP_PLATFORM_BP 1
+#  endif
+#elif defined(__x86_64__) || defined(__aarch64__)
+#  ifndef CARP_PLATFORM_X86
+#    define CARP_PLATFORM_X86 1
+#  endif
+#endif
+// x86's runtime runs the tiles' queues on threads (the CPU runtime): their
+// primitives become compiler atomics (CARP_CPU, below)
+#if defined(CARP_IMPLEMENTATION) && defined(CARP_PLATFORM_X86)
+#  ifndef _GNU_SOURCE
+#    define _GNU_SOURCE 1          // pthread_timedjoin_np
+#  endif
+#  define CARP_CPU 1
+#  ifndef CARP_STATS
+#    define CARP_STATS 1
+#  endif
+#endif
+
+#include <stdint.h>
+
+/* ================================================================
+ * Keywords
+ * In the plugin pass (__CARP_DEVICE__ under Clang) they become
+ * annotations the plugin reads; otherwise they disappear.
+ * ================================================================ */
+#if defined(__CARP_DEVICE__) && defined(__clang__)
+#define __stage__  __attribute__((annotate("carp_stage")))
+#define __host__   __attribute__((annotate("carp_host")))
+#define __device__ __attribute__((annotate("carp_device")))
+#elif defined(__x86_64__) || defined(__aarch64__)
+// x86: carp_run's CPU runtime runs each worker on its own thread, so a
+// __device__ global (one copy per tile on the board) is one per thread.
+#define __stage__
+#define __host__
+#define __device__ _Thread_local
+#else
+#define __stage__
+#define __host__
+#define __device__
+#endif
+
+/* ================================================================
+ * The graph descriptor (docs/planning/milestone2.md, 4.3)
+ * ================================================================ */
+// The graph descriptor BlackParrot writes into DRAM and the tiles read
+// (docs/planning/milestone2.md, 4.3). Only uint32_t fields, so RV64
+// (BlackParrot) and RV32 (tiles) lay it out the same way.
+
+#define CARP_DESC_MAGIC 0xca4b0003u
+#define CARP_MAX_STAGES 12          // the worker's local stage cache (the worker loop)
+#define CARP_MAX_QUEUES 32
+#define CARP_STAGE_IO 4             // inputs or outputs per stage (the worker loop's CARP_LOCAL_IO)
+#define CARP_TILES 4
+#define CARP_BRIDGE_WORDS 256      // carp_kernel's DMEM arena for bridge rings between cells (milestone4.md 4.3)
+#define CARP_OUT_BUF_WORDS 128      // the worker's output buffer: a stage's bounds must fit (CARP_BUF_WORDS)
+
+// Sizes of device structs the host allocates (checked on the device side
+// with _Static_assert in the tiles' main).
+#define CARP_RT_STAGE_BYTES 192u    // carp_rt_stage
+#define CARP_MPMC_HEADER_BYTES 224u // carp_mpmc before slot[]
+#define CARP_MPMC_HWM_OFFSET 160u   // carp_mpmc.hwm
+#define carp_mpmc_bytes_rv32(cap) (CARP_MPMC_HEADER_BYTES + 8u * (uint32_t)(cap))
+
+typedef struct {
+    uint32_t eva;          // carp_mpmc in DRAM
+    uint32_t cap;
+    uint32_t producers;    // stages that output to it
+    uint32_t init;         // 1: tile 0's setup initializes it; 0: the host did
+                           // (a bridge between cells, in a tile's DMEM)
+} carp_desc_queue;
+
+typedef struct {
+    uint32_t kind;         // index into the tiles' carp__kinds[]
+    uint32_t state;        // State in DRAM
+    uint32_t n_in, n_out;
+    uint32_t in[CARP_STAGE_IO], out[CARP_STAGE_IO];   // queue indices
+    uint32_t bound[CARP_STAGE_IO];
+    uint32_t batch;
+    uint32_t _pad[2];
+} carp_desc_stage;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t n_stages, n_queues;
+    uint32_t bulk, workers;
+    uint32_t rt_stages;    // carp_rt_stage[n_stages] (tile 0 fills it)
+    uint32_t done_count;   // a DRAM word on its own line
+    uint32_t steps;        // steps run, summed by the workers
+    uint32_t error;        // carp_kernel (cuda-lite): 0, or CARP_ERR_*
+    carp_desc_queue q[CARP_MAX_QUEUES];
+    carp_desc_stage s[CARP_MAX_STAGES];   // downstream first
+} carp_desc;
+
+// Bridges between cells (the tiles' bridges, below): stage kinds the host inserts, and
+// their States.
+#define CARP_KIND_SEND 0x8000u
+#define CARP_KIND_RECV 0x8001u
+#define CARP_RING_WORDS 112        // a ring's data words (header: 8 words)
+#define CARP_BRIDGE_MAX_BATCH 64   // q_p's capacity: a frame is at most this many items
+typedef struct { uint32_t ring, size, tail, head; } carp_send_state;   // ring: global address
+typedef struct { uint32_t ring, size, head, _pad; } carp_recv_state;
+
+// The tiles' mailbox (carp_mbox, in each tile's memory):
+#define CARP_MB_GO     0   // sequence number; BlackParrot writes it last; < 0 stops
+#define CARP_MB_DESC   1   // carp_desc address
+#define CARP_MB_DONE   2   // tile 0: the sequence number when the run is over
+#define CARP_MB_ERROR  3   // tile 0: 0, or an error code
+#define CARP_MB_WORDS  8
+
+#define CARP_ERR_MAGIC 1
+#define CARP_ERR_KIND  2
+
+typedef uint32_t carp_dptr;    // a manycore address (DRAM or tile memory)
+#define CARP_DEEP_CTX_BYTES 216u
+#define CARP_DEEP_SUSPENDED 0x5a5ec0deu
+
+// A step's status (both sides): CARP_CONTINUE, run me again; CARP_DONE, I'm
+// finished (after flushing on io->final); CARP_BLOCKED, I made no progress
+// (popped nothing, emitted nothing): the worker keeps scanning instead of
+// counting it as a step (milestone3.md 4.5). A stage that waits for one
+// input in particular, as an ordered merge does, returns CARP_BLOCKED.
+typedef enum { CARP_CONTINUE = 0, CARP_DONE = 1, CARP_BLOCKED = 2 } carp_status;
+
+#if defined(CARP__TILE) || defined(CARP_CPU)
+/* ================================================================
+ * Tile primitives (docs/research/r3-tile-execution-model.md)
+ * ================================================================ */
+// Tile primitives for the carp device runtime (docs/research/r3-tile-execution-model.md).
+// All have a "memory" clobber so the compiler keeps them in program order
+// with ordinary loads and stores.
+
+#ifndef CARP_CPU
+#include "bsg_manycore.h"
+#endif
+
+// DRAM addresses have bit 31 set. A 32-byte line goes to vcache
+// (addr >> 5) & 3: 0 north x0, 1 north x1, 2 south x0, 3 south x1
+// (bsg_manycore_dram_hash_function.sv, IPOLY off).
+#define CARP_LINE_BYTES 32u
+#define CARP_NUM_BANKS 4u
+#define carp_bank_of(addr) ((((uintptr_t)(addr)) >> 5) & 3u)
+
+// Scratch DRAM that no program image uses: the top half of the manycore's
+// 16 MB data region (0x81000000-0x82000000); BlackParrot starts at 0x82000000.
+#define CARP_HEAP_BASE 0x81800000u
+#define CARP_HEAP_BYTES 0x00800000u
+
+#ifdef CARP_CPU
+// The CPU runtime (x86, below) runs these queues on
+// pthreads: the same operations as compiler atomics, every one sequentially
+// consistent (the tiles' amo* and fence are no weaker in what carp relies on).
+static inline int carp_amoadd(volatile int *p, int v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+static inline int carp_amoswap(volatile int *p, int v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+static inline int carp_amoor(volatile int *p, int v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
+static inline void carp_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static inline int carp_wait_change(volatile int *p, int old) {
+    int v;
+    while ((v = *p) == old) { }
+    return v;
+}
+#else
+static inline int carp_amoadd(volatile int *p, int v) {
+    int r;
+    __asm__ __volatile__("amoadd.w %0, %2, 0(%1)" : "=r"(r) : "r"(p), "r"(v) : "memory");
+    return r;
+}
+static inline int carp_amoswap(volatile int *p, int v) {
+    int r;
+    __asm__ __volatile__("amoswap.w %0, %2, 0(%1)" : "=r"(r) : "r"(p), "r"(v) : "memory");
+    return r;
+}
+static inline int carp_amoor(volatile int *p, int v) {
+    int r;
+    __asm__ __volatile__("amoor.w %0, %2, 0(%1)" : "=r"(r) : "r"(p), "r"(v) : "memory");
+    return r;
+}
+// Waits until every outstanding remote request is acknowledged (vanilla_core.sv:1416).
+static inline void carp_fence(void) { __asm__ __volatile__("fence" ::: "memory"); }
+
+// Sleep until *p (in this tile's own memory) != old; returns the new value.
+// lr.w sets a reservation; lr.w.aq stalls until a remote store breaks it
+// (bsg_cuda_lite_runtime.h:81-86 uses the same pair).
+static inline int carp_wait_change(volatile int *p, int old) {
+    int v;
+    for (;;) {
+        __asm__ __volatile__("lr.w %0, 0(%1)" : "=r"(v) : "r"(p) : "memory");
+        if (v != old) return v;
+        __asm__ __volatile__("lr.w.aq %0, 0(%1)" : "=r"(v) : "r"(p) : "memory");
+        if (v != old) return v;
+    }
+}
+
+#endif  // CARP_CPU
+
+// A pointer to word `local` in tile (x, y)'s memory, from any tile.
+#define carp_tile_ptr(x, y, local) ((volatile int *)bsg_remote_ptr((x), (y), (local)))
+
+/* ================================================================
+ * Queues (docs/research/r5-queues.md)
+ * ================================================================ */
+// carp queues (docs/research/r5-queues.md). Header-only so every call inlines.
+// Items are 32-bit words. Counters are free-running ints compared by
+// subtraction; capacities are powers of two.
+//
+//   Q1 ring  : one producer, one consumer; the buffer lives in the
+//              consumer's tile memory. Producer: remote stores, then the
+//              tail. Consumer: local loads, sleeps on its tail word.
+//   Q3 mpmc  : many producers and consumers; slots in DRAM. amoadd credits
+//              (with refund) bound the producers, amoadd tickets claim slots,
+//              a per-slot sequence word marks a slot filled.
+//   Q4 count : amoadd work counter over an index range.
+// Q2 (lanes) is several Q1 rings plus a doorbell word; see bench/manycore/q_lanes.
+
+
+/* ------------------------------------------------------------ Q1 ring */
+
+// In the consumer's memory. Declare one per queue as a global (the same
+// address on every tile, since all tiles run one program image).
+#define CARP_RING_DECLARE(name, cap) \
+    struct { volatile int tail; volatile int data[(cap)]; } name
+
+typedef struct {
+    volatile int *rtail;      // consumer's tail word, remote
+    volatile int *rdata;      // consumer's data[0], remote
+    volatile int *head;       // this tile's copy of the consumer's head (consumer writes it)
+    int tail, cap, fence;
+} carp_ring_prod;
+
+typedef struct {
+    volatile int *tail;       // local
+    volatile int *data;       // local
+    volatile int *rhead;      // producer's head copy, remote
+    int head, cap, published, publish_every;
+} carp_ring_cons;
+
+// ring: the CARP_RING_DECLARE'd global; head_word: a global int in the
+// producer's memory; (cx, cy) the consumer tile, (px, py) the producer.
+#define carp_ring_prod_init(p, ring, cap_, cx, cy, head_word, fence_) do { \
+    (p)->rtail = carp_tile_ptr((cx), (cy), &(ring).tail);                  \
+    (p)->rdata = carp_tile_ptr((cx), (cy), &(ring).data[0]);               \
+    (p)->head = &(head_word); (p)->tail = 0; (p)->cap = (cap_);            \
+    (p)->fence = (fence_); } while (0)
+#define carp_ring_cons_init(c, ring, cap_, px, py, head_word, every) do {  \
+    (c)->tail = &(ring).tail; (c)->data = &(ring).data[0];                 \
+    (c)->rhead = carp_tile_ptr((px), (py), &(head_word));                  \
+    (c)->head = 0; (c)->cap = (cap_); (c)->published = 0;                  \
+    (c)->publish_every = (every); } while (0)
+
+static inline int carp_ring_space(const carp_ring_prod *p) {
+    return p->cap - (p->tail - *p->head);
+}
+// Pushes k items; the caller has checked carp_ring_space() >= k.
+static inline void carp_ring_push(carp_ring_prod *p, const int *items, int k) {
+    int m = p->cap - 1;
+    for (int j = 0; j < k; j++) p->rdata[(p->tail + j) & m] = items[j];
+    if (p->fence) carp_fence();
+    p->tail += k;
+    *p->rtail = p->tail;
+}
+// Waits (sleeping) for space, then pushes.
+static inline void carp_ring_push_wait(carp_ring_prod *p, const int *items, int k) {
+    int h;
+    while ((h = *p->head), p->cap - (p->tail - h) < k) carp_wait_change(p->head, h);
+    carp_ring_push(p, items, k);
+}
+static inline int carp_ring_avail(const carp_ring_cons *c) { return *c->tail - c->head; }
+static inline int carp_ring_peek(const carp_ring_cons *c, int j) {
+    return c->data[(c->head + j) & (c->cap - 1)];
+}
+// Consumes n items (after reading them with carp_ring_peek).
+static inline void carp_ring_pop(carp_ring_cons *c, int n) {
+    c->head += n;
+    if (c->head - c->published >= c->publish_every) {
+        *c->rhead = c->head;
+        c->published = c->head;
+    }
+}
+static inline void carp_ring_flush(carp_ring_cons *c) {
+    if (c->published != c->head) { *c->rhead = c->head; c->published = c->head; }
+}
+// Sleeps until at least one item is there; returns how many.
+static inline int carp_ring_wait(carp_ring_cons *c) {
+    int t;
+    while ((t = *c->tail) == c->head) {
+        carp_ring_flush(c);             // the producer may be waiting for space
+        carp_wait_change(c->tail, t);
+    }
+    return t - c->head;
+}
+
+/* ------------------------------------------------------------ Q3 mpmc */
+
+// In DRAM: the counters each on their own line (their own bank, too, when
+// the struct starts on a 128-byte boundary), then cap slots of
+// {seq, value}. Slot t & (cap - 1) is free for ticket t when seq == t and
+// filled for it when seq == t + 1; the consumer of t sets seq = t + cap
+// after reading it. Credits alone bound how many items are in flight, not
+// which slots: without the free mark, a consumer slow between taking
+// ticket t and reading it lets the other consumers refund cap credits and a
+// producer overwrite slot t with ticket t + cap (found on the CPU runtime,
+// bringup.md B27). A producer with a reservation waits for that mark only
+// as long as the consumer of t - cap takes to read: that ticket is taken.
+typedef struct {
+    volatile int credits;  int _p0[7];
+    volatile int tail;     int _p1[7];
+    volatile int ready;    int _p2[7];
+    volatile int head;     int _p3[7];
+    volatile int open;     int _p5[7];   // producer instances still running
+    volatile int hwm;      int _p6[7];   // most slots reserved or filled at once (approximate)
+    int cap;               int _p4[7];
+    volatile int slot[];   // 2 * cap words
+} carp_mpmc;
+
+static inline unsigned carp_mpmc_bytes(int cap) { return sizeof(carp_mpmc) + 8u * cap; }
+
+// One tile initializes, then fences before anyone uses it.
+static inline void carp_mpmc_init(carp_mpmc *q, int cap) {
+    q->credits = cap; q->tail = 0; q->ready = 0; q->head = 0; q->cap = cap; q->open = 0; q->hwm = 0;
+    for (int i = 0; i < cap; i++) { q->slot[2 * i] = i; q->slot[2 * i + 1] = 0; }   // free for ticket i
+    carp_fence();
+}
+
+// Waits until slots t..t+n-1 are free (seq == ticket). The four loads of a
+// group go out before any is compared, so their round trips overlap.
+static inline void carp_mpmc_wait_free(carp_mpmc *q, int t, int n, int m) {
+    int j = 0;
+    for (; j + 4 <= n; j += 4) {
+        volatile int *s0 = &q->slot[2 * ((t + j) & m)], *s1 = &q->slot[2 * ((t + j + 1) & m)];
+        volatile int *s2 = &q->slot[2 * ((t + j + 2) & m)], *s3 = &q->slot[2 * ((t + j + 3) & m)];
+        int q0 = s0[0], q1 = s1[0], q2 = s2[0], q3 = s3[0];
+        if ((q0 ^ (t + j)) | (q1 ^ (t + j + 1)) | (q2 ^ (t + j + 2)) | (q3 ^ (t + j + 3)))
+            while (s0[0] != t + j || s1[0] != t + j + 1 || s2[0] != t + j + 2 || s3[0] != t + j + 3) { }
+    }
+    for (; j < n; j++) { volatile int *s = &q->slot[2 * ((t + j) & m)]; while (s[0] != t + j) { } }
+}
+// Marks slots t..t+n-1 free for the next round, after their values are
+// read. On the tiles a load whose data has come back has been performed, and
+// the caller has stored every value to out[] already (which waits for it), so
+// a compiler barrier keeps the marks after the reads; no fence. The CPU's
+// memory model needs the fence (it is free on x86).
+static inline void carp_mpmc_free(carp_mpmc *q, int t, int n, int m) {
+#ifdef CARP_CPU
+    carp_fence();
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+    for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m)] = t + j + q->cap;
+}
+
+// Tries to push k items. Returns k, or 0 if there wasn't room (nothing done).
+static inline int carp_mpmc_try_push(carp_mpmc *q, const int *items, int k) {
+    if (carp_amoadd(&q->credits, -k) < k) { carp_amoadd(&q->credits, k); return 0; }
+    int t = carp_amoadd(&q->tail, k);
+    int m = q->cap - 1;
+    carp_mpmc_wait_free(q, t, k, m);
+    for (int j = 0; j < k; j++) q->slot[2 * ((t + j) & m) + 1] = items[j];
+    carp_fence();
+    for (int j = 0; j < k; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
+    carp_fence();
+    carp_amoadd(&q->ready, k);
+    return k;
+}
+
+// Tries to pop up to k items into out. Returns how many (0 if none ready).
+// Loads go out four at a time so their round trips overlap.
+static inline int carp_mpmc_try_pop(carp_mpmc *q, int *out, int k) {
+    int r = carp_amoadd(&q->ready, -k);
+    int got = r < k ? (r > 0 ? r : 0) : k;
+    if (got < k) carp_amoadd(&q->ready, k - got);
+    if (got == 0) return 0;
+    int t = carp_amoadd(&q->head, got);
+    int m = q->cap - 1, j = 0;
+    for (; j + 4 <= got; j += 4) {
+        volatile int *s0 = &q->slot[2 * ((t + j) & m)], *s1 = &q->slot[2 * ((t + j + 1) & m)];
+        volatile int *s2 = &q->slot[2 * ((t + j + 2) & m)], *s3 = &q->slot[2 * ((t + j + 3) & m)];
+        int q0 = s0[0], q1 = s1[0], q2 = s2[0], q3 = s3[0];
+        int v0 = s0[1], v1 = s1[1], v2 = s2[1], v3 = s3[1];
+        if (q0 != t + j + 1 || q1 != t + j + 2 || q2 != t + j + 3 || q3 != t + j + 4) {
+            // a producer is mid-commit: bounded wait, then read again
+            while (s0[0] != t + j + 1 || s1[0] != t + j + 2 || s2[0] != t + j + 3 || s3[0] != t + j + 4) { }
+            v0 = s0[1]; v1 = s1[1]; v2 = s2[1]; v3 = s3[1];
+        }
+        out[j] = v0; out[j + 1] = v1; out[j + 2] = v2; out[j + 3] = v3;
+    }
+    for (; j < got; j++) {
+        volatile int *s = &q->slot[2 * ((t + j) & m)];
+        while (s[0] != t + j + 1) { }
+        out[j] = s[1];
+    }
+    carp_mpmc_free(q, t, got, m);
+    carp_amoadd(&q->credits, got);
+    return got;
+}
+
+// Reserve before run (docs/research/r4-forward-progress.md, rule 2): take b
+// credits, or none. A reservation guarantees the commit below never waits.
+static inline int carp_mpmc_reserve(carp_mpmc *q, int b) {
+    if (b == 0) return 1;
+    int c = carp_amoadd(&q->credits, -b);
+    if (c < b) { carp_amoadd(&q->credits, b); return 0; }
+#ifdef CARP_STATS
+    int used = q->cap - (c - b);              // racy max: a statistic only
+    if (used > q->hwm) q->hwm = used;
+#endif
+    return 1;
+}
+static inline void carp_mpmc_unreserve(carp_mpmc *q, int b) {
+    if (b) carp_amoadd(&q->credits, b);
+}
+// Commits n <= b items under a reservation of b, and returns the rest.
+static inline void carp_mpmc_commit(carp_mpmc *q, const int *items, int n, int b, int cap) {
+    if (n > 0) {
+        int t = carp_amoadd(&q->tail, n);
+        int m = cap - 1;
+        carp_mpmc_wait_free(q, t, n, m);
+        for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m) + 1] = items[j];
+        carp_fence();
+        for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
+        carp_fence();
+        carp_amoadd(&q->ready, n);
+    }
+    if (b > n) carp_amoadd(&q->credits, b - n);
+}
+
+/* ------------------------------------------------------------ Q4 counter */
+
+// Claims [*begin, *end) of up to k indices below n; returns 0 when done.
+static inline int carp_count_claim(volatile int *next, int k, int n, int *begin, int *end) {
+    int b = carp_amoadd(next, k);
+    if (b >= n) return 0;
+    *begin = b;
+    *end = b + k < n ? b + k : n;
+    return 1;
+}
+#endif
+
+#ifdef CARP__TILE
+/* ================================================================
+ * The step API on the tiles, and the worker (milestone1.md, section 4)
+ * ================================================================ */
+// carp device runtime, M1 (docs/planning/milestone1.md, section 4).
+//
+// A graph is an array of stage instances in DRAM, sorted downstream first.
+// Every worker tile runs carp_worker(): it claims a stage instance
+// (amoswap on its claim word), checks that it can run (input, or a source
+// with work, or closed inputs to flush) and reserves `bound[o]` slots on each
+// output queue, runs one step, commits what the step emitted, and goes back
+// to the most downstream stage. A step never waits on other stages
+// (docs/research/r4-forward-progress.md, rules 1-3).
+
+
+#define CARP_MAX_IO 8
+#define CARP_BUF_WORDS 128          // tile-memory buffer shared by a step's outputs: sum of bounds
+#define CARP_WORKER_MAX_STAGES 12   // stages the worker caches in tile memory
+#define CARP_LOCAL_IO 4             // inputs or outputs per stage it caches
+
+
+typedef struct carp_io {
+    int n_in, n_out;
+    carp_mpmc *in[CARP_MAX_IO];
+    int final;                       // every input is closed and empty: flush
+    int pending;                     // set by the step: it holds buffered work and
+                                     // can run again without new input
+    carp_mpmc *out[CARP_MAX_IO];
+    int bound[CARP_MAX_IO];          // reserved slots per output this step
+    int count[CARP_MAX_IO];          // emitted so far this step
+    int *buf[CARP_MAX_IO];           // local buffers, bound[o] words each
+    int cap[CARP_MAX_IO];            // output capacities (cached)
+    int in_cap[CARP_MAX_IO];
+} carp_io;
+
+typedef carp_status (*carp_step_fn)(void *state, carp_io *io);
+
+typedef struct carp_rt_stage {
+    volatile int claim;  int _p0[7];  // 0 free, 1 a worker has it
+    volatile int done;   int _p1[7];
+    volatile int pending;             // the last step left buffered work
+    carp_step_fn step;
+    void *state;                      // in DRAM; used in place
+    int n_in, n_out;
+    carp_mpmc *in[CARP_MAX_IO];
+    carp_mpmc *out[CARP_MAX_IO];
+    int bound[CARP_MAX_IO];
+    int batch;                        // preferred input batch: a first scan only runs the
+                                      // stage with this many ready (0 or 1: any); a second
+                                      // scan takes any input, so no work is ever left idle
+    int _pad[2];
+} carp_rt_stage;
+
+typedef struct {
+    int n;                            // stage instances
+    carp_rt_stage *stages;               // n, in DRAM, downstream first
+    volatile int *done_count;         // DRAM word: instances finished
+    int bulk;                         // 1: a stage runs only when all its inputs
+                                      // are closed (one stage at a time, as on a GPU)
+} carp_rt_graph;
+
+// Pops up to max items from input i (never waits). Returns how many.
+static inline int carp_pop(carp_io *io, int i, int *out, int max) {
+    return carp_mpmc_try_pop(io->in[i], out, max);
+}
+// Emits one item on output o; the step must stay within bound[o].
+static inline void carp_emit(carp_io *io, int o, int v) {
+    io->buf[o][io->count[o]++] = v;
+}
+static inline int carp_room(const carp_io *io, int o) { return io->bound[o] - io->count[o]; }
+
+// Sets up a queue: capacity, number of producer instances.
+static inline void carp_queue_init(carp_mpmc *q, int cap, int producers) {
+    carp_mpmc_init(q, cap);
+    q->open = producers;
+    carp_fence();
+}
+
+// Runs the graph on this tile until every instance is done. Returns the
+// number of steps this worker ran.
+int carp_worker(carp_rt_graph *g);
+
+// Simple synchronization for carp benchmarks and tests: a counting barrier
+// on a DRAM word (amoadd, then poll). Not used by the scheduler itself.
+
+
+// All n participants call it with the same counter; *round is each
+// participant's own count of barriers passed (start at 0).
+static inline void carp_barrier(volatile int *counter, int n, int *round) {
+    *round += 1;
+    carp_amoadd(counter, 1);
+    while (*counter < n * *round) { }
+}
+
+// The tiles' main loop (the implementation's main part); the plugin's
+// generated main() calls it with the stage table.
+int carp_device_main(carp_step_fn const *kinds, int n_kinds);
+// A carp_alloc'd address as a pointer.
+static inline void *carp_ptr(carp_dptr d) { return (void *)(uintptr_t)d; }
+// Runs fn(arg) on the stack [stack, stack + bytes), a carp_alloc'd buffer,
+// instead of the tile's (which shares 4 KB DMEM with the runtime). For
+// device code too deep for DMEM; its locals then live in DRAM, behind the
+// vcache. A stage instance runs on one tile at a time, so one stack per
+// instance is enough. carpcc reports fn's depth (carp-stack.py).
+// Returns 0 when fn returns, 1 when fn called carp_yield(); the next
+// carp_deep_call on the same stack then resumes fn (milestone5.md 4.2).
+// The stack's first CARP_DEEP_CTX_BYTES are a context; a new stack's first
+// word must not be CARP_DEEP_SUSPENDED (zero it).
+int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes);
+void carp_yield(void);
+#else
+/* ================================================================
+ * The step API on a host (carp_run_host, and x86's CPU runtime)
+ * The first two fields of carp_io mean the same as on the tiles.
+ * ================================================================ */
+typedef struct carp_io {
+    int final;      // every input is closed and empty: flush
+    int pending;    // set by the step: it holds buffered work
+    struct carp_hio *h;
+} carp_io;
+int carp_pop(carp_io *io, int i, int *out, int max);
+void carp_emit(carp_io *io, int o, int v);
+int carp_room(const carp_io *io, int o);
+// A carp_alloc'd address as a pointer: its host copy.
+void *carp_ptr(carp_dptr d);
+// fn(arg) on its own host stack; carp_yield suspends it (as on the tiles).
+int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes);
+void carp_yield(void);
+#endif
+
+/* ================================================================
+ * Shared words
+ * Words in carp_alloc'd memory that several stage instances share (ticket
+ * counters, chunk pools: ordered queues below). On the tiles an amoadd at
+ * the word's vcache and a fence; compiler atomics on x86 (carp_run runs
+ * several threads there), plain operations on BlackParrot (carp_run_host,
+ * one thread).
+ * ================================================================ */
+#if defined(CARP__TILE)
+static inline int32_t carp_atomic_add(volatile int32_t *p, int32_t v) { return carp_amoadd((volatile int *)p, v); }
+static inline void carp_mem_fence(void) { carp_fence(); }
+#elif defined(__x86_64__) || defined(__aarch64__)
+static inline int32_t carp_atomic_add(volatile int32_t *p, int32_t v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+static inline void carp_mem_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+#else
+static inline int32_t carp_atomic_add(volatile int32_t *p, int32_t v) { int32_t o = *p; *p = o + v; return o; }
+static inline void carp_mem_fence(void) { }
+#endif
+
+/* ================================================================
+ * The host API
+ * Declared on both sides so the plugin pass can parse host code; defined
+ * by each host platform's implementation.
+ * ================================================================ */
+typedef struct carp_graph carp_graph;
+typedef struct carp_stage carp_stage;
+typedef struct carp_queue carp_queue;
+typedef void (*carp_any_fn)(void);
+
+typedef struct {
+    int workers;    // tiles running the worker loop, 1..4 (threads on x86)
+    int bulk;       // 1: a stage runs only when all its inputs are closed
+} carp_run_opts;
+
+typedef struct {
+    uint64_t cycles;       // manycore cycles from launch to done (nanoseconds on x86)
+    uint32_t steps;        // steps run on all tiles
+    uint32_t error;        // 0, or CARP_ERR_*
+} carp_run_stats;
+
+__host__ carp_graph *carp_graph_new(void);
+__host__ carp_queue *carp_queue_new(carp_graph *g, int cap);
+__host__ carp_stage *carp_stage_new_(carp_graph *g, carp_any_fn fn, const void *state, uint32_t bytes);
+// variadic so a compound literal State, (T){ a, b }, can be passed directly
+#define carp_stage_new(g, fn, ...) carp_stage_new_((g), (carp_any_fn)(fn), __VA_ARGS__)
+__host__ void carp_input(carp_stage *s, carp_queue *q);
+__host__ void carp_output(carp_stage *s, carp_queue *q, int bound);
+__host__ void carp_batch(carp_stage *s, int n);
+// Cells (milestone4.md 4.2): 1 on the board and x86, where placement is ignored.
+__host__ int carp_cells(void);
+__host__ void carp_place(carp_stage *s, int cell);              // default cell 0
+__host__ carp_dptr carp_alloc_in(int cell, uint32_t bytes);     // in that cell's DRAM
+__host__ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts);
+__host__ carp_run_stats carp_run_host(carp_graph *g);
+__host__ void carp_state_read(carp_stage *s, void *dst, uint32_t bytes);
+// Device memory for data the stages share (scenes, targets, scratch): DRAM
+// on the board, host memory for carp_run_host. A State holds the carp_dptr;
+// a stage turns it into a pointer with carp_ptr. Never freed. carp_write and
+// carp_read copy to and from it (on the board, through the vcache window).
+__host__ carp_dptr carp_alloc(uint32_t bytes);
+__host__ void carp_write(carp_dptr d, const void *src, uint32_t bytes);
+__host__ void carp_read(void *dst, carp_dptr d, uint32_t bytes);
+__host__ uint32_t carp_queue_hwm(carp_queue *q);
+__host__ void carp_stop(void);       // tiles leave their loop (end of program)
+
+// Host conveniences, so a program needs only carp.h.
+__host__ void carp_print(const char *s);
+__host__ void carp_print_u(uint64_t v);
+__host__ void carp_print_fix(uint64_t v, uint64_t d);   // v / d, two decimals
+__host__ uint64_t carp_cycles(void);
+__host__ void carp_exit(int code) __attribute__((noreturn));   // stops the tiles too
+
+// Stage numbering, generated by the plugin (foo.carp.host.c / .dev.c).
+typedef struct { carp_any_fn fn; const char *name; uint32_t state_bytes; } carp_kind_info;
+extern const carp_kind_info carp__host_kinds[];
+extern const int carp__n_kinds;
+
+/* ================================================================
+ * Ordered queues: out-of-order work and in-order joins
+ * (docs/research/r15-ordered-queues.md)
+ * ================================================================ */
+// Tickets are an item's place in an order: 0, 1, 2, ... Producers take them
+// from a counter (carp_ticket_take) and work on them in any order. A join
+// releases what they made in ticket order. Two joins:
+//
+//   carp_cjoin  concatenation: each ticket makes a sequence of words, written
+//               into chunks of a carp_pool; the join's owner reads the
+//               oldest ticket's chunks as they come (the head streams).
+//   CARP_MJOIN  a monoid: each ticket makes a value; the join keeps the
+//               disjoint runs of tickets it has, each with the in-order
+//               combination of its values. A ticket merges with its
+//               neighbours' runs: at most two combines. Released in order as
+//               an exclusive scan, or read as the head run's total.
+//
+// A join has one owner: the stage instance that inserts into it and reads
+// from it (an instance runs on one tile at a time, so it needs no atomics).
+// Producers send it descriptors through an ordinary carp queue. A join
+// holds tickets h .. h + W - 1, h the oldest it hasn't released; a producer
+// may write ticket s only once s < h + W (carp_join_admits).
+//
+// The pool's rule keeps it from deadlocking (R15 "Bounds and forward
+// progress"): a chunk for a ticket younger than the head is taken only if
+// more than `keep` chunks are free, so the head's producer always finds one.
+// Every layout here is 32-bit words, so BlackParrot (RV64), the tiles and
+// x86 agree on it.
+
+/* ------------------------------------------------------------ tickets */
+
+// The next ticket from a counter word (in the producers' cell's DRAM).
+static inline uint32_t carp_ticket_take(carp_dptr counter) {
+    return (uint32_t)carp_atomic_add((volatile int32_t *)carp_ptr(counter), 1);
+}
+
+/* ------------------------------------------------------------ chunk pool */
+
+// cap chunks of `words` data words each. avail and take are shared (amoadd);
+// put is the freeing owner's. The ring holds the free chunks' indices.
+typedef struct {
+    volatile int32_t avail;  int32_t _p0[7];
+    volatile int32_t take;   int32_t _p1[7];
+    int32_t put;             int32_t _p2[7];
+    uint32_t cap, words;     int32_t _p3[6];
+    volatile int32_t ring[];               // cap, then the chunks
+} carp_pool;
+
+_Static_assert(sizeof(carp_pool) == 128, "carp_pool_setup writes a 32-word header");
+
+// A chunk: [0] words used, [1] next chunk in its ticket's list (-1: none),
+// then the data.
+#define CARP_CHUNK_HEAD 2u
+static inline uint32_t carp_pool_bytes(uint32_t cap, uint32_t words) {
+    return (uint32_t)sizeof(carp_pool) + 4u * cap + 4u * cap * (CARP_CHUNK_HEAD + words);
+}
+static inline uint32_t *carp_chunk(carp_pool *p, int32_t c) {
+    return (uint32_t *)(p->ring + p->cap) + (uint32_t)c * (CARP_CHUNK_HEAD + p->words);
+}
+// A free chunk, or -1. keep: chunks that must stay free (0 for the head
+// ticket's producer, the reserve for the others).
+static inline int32_t carp_pool_take(carp_pool *p, uint32_t keep) {
+    const int32_t r = carp_atomic_add(&p->avail, -1);
+    if (r <= (int32_t)keep) { carp_atomic_add(&p->avail, 1); return -1; }
+    const int32_t t = carp_atomic_add(&p->take, 1);
+    return p->ring[(uint32_t)t & (p->cap - 1u)];
+}
+// The owner gives a chunk back (it is the only one that does).
+static inline void carp_pool_give(carp_pool *p, int32_t c) {
+    p->ring[(uint32_t)p->put & (p->cap - 1u)] = c;
+    p->put++;
+    carp_mem_fence();                      // the ring entry before the credit
+    carp_atomic_add(&p->avail, 1);
+}
+
+/* ------------------------------------------------------------ join header */
+
+// Every join starts with this. h is published for producers (carp_join_admits).
+typedef struct {
+    volatile int32_t h;      int32_t _p0[7];
+    uint32_t W, off, error;   int32_t _p1[5];
+} carp_join_head;
+
+_Static_assert(sizeof(carp_join_head) == 64, "carp_join_head");
+
+static inline int carp_join_admits(const carp_join_head *j, uint32_t s) { return s - (uint32_t)j->h < j->W; }
+static inline uint32_t carp_join_h(const carp_join_head *j) { return (uint32_t)j->h; }
+
+/* ------------------------------------------------------------ concatenation */
+
+typedef struct { int32_t first, last; uint32_t closed, word; } carp_cslot;
+typedef struct { carp_join_head hd; carp_cslot slot[]; } carp_cjoin;
+
+static inline uint32_t carp_cjoin_bytes(uint32_t wn) { return (uint32_t)sizeof(carp_cjoin) + wn * (uint32_t)sizeof(carp_cslot); }
+static inline carp_cslot *carp_cjoin_slot(carp_cjoin *j, uint32_t s) { return &j->slot[s & (j->hd.W - 1u)]; }
+
+// Descriptors producers send the owner: {ticket, chunk} or {ticket, CLOSE | word}.
+#define CARP_CJOIN_CLOSE 0x80000000u
+static inline void carp_cjoin_insert(carp_cjoin *j, carp_pool *p, uint32_t s, uint32_t d) {
+    if (s - (uint32_t)j->hd.h >= j->hd.W) { j->hd.error |= 1u; return; }   // outside the window
+    carp_cslot *sl = carp_cjoin_slot(j, s);
+    if (d & CARP_CJOIN_CLOSE) { sl->closed = 1; sl->word = d & ~CARP_CJOIN_CLOSE; return; }
+    const int32_t c = (int32_t)d;
+    carp_chunk(p, c)[1] = (uint32_t)-1;
+    if (sl->first < 0) sl->first = c; else carp_chunk(p, sl->last)[1] = (uint32_t)c;
+    sl->last = c;
+}
+// The head ticket's next words: a pointer and a count (0: none yet).
+static inline const uint32_t *carp_cjoin_peek(carp_cjoin *j, carp_pool *p, uint32_t *n) {
+    carp_cslot *sl = carp_cjoin_slot(j, (uint32_t)j->hd.h);
+    if (sl->first < 0) { *n = 0; return 0; }
+    const uint32_t *c = carp_chunk(p, sl->first);
+    *n = c[0] - j->hd.off;
+    return c + CARP_CHUNK_HEAD + j->hd.off;
+}
+// k of those words read; a chunk read to its end goes back to the pool.
+static inline void carp_cjoin_consume(carp_cjoin *j, carp_pool *p, uint32_t k) {
+    carp_cslot *sl = carp_cjoin_slot(j, (uint32_t)j->hd.h);
+    const uint32_t *c = carp_chunk(p, sl->first);
+    j->hd.off += k;
+    if (j->hd.off < c[0]) return;
+    const int32_t next = (int32_t)c[1], done = sl->first;
+    j->hd.off = 0;
+    sl->first = next;
+    if (next < 0) sl->last = -1;
+    carp_pool_give(p, done);
+}
+// 1 if the head ticket is closed and read to its end; *word: its close word.
+static inline int carp_cjoin_head_done(carp_cjoin *j, uint32_t *word) {
+    carp_cslot *sl = carp_cjoin_slot(j, (uint32_t)j->hd.h);
+    if (sl->first >= 0 || !sl->closed) return 0;
+    *word = sl->word;
+    return 1;
+}
+// Releases the head ticket (after carp_cjoin_head_done).
+static inline void carp_cjoin_release(carp_cjoin *j) {
+    carp_cslot *sl = carp_cjoin_slot(j, (uint32_t)j->hd.h);
+    sl->first = sl->last = -1;
+    sl->closed = 0;
+    j->hd.h = j->hd.h + 1;
+}
+// Owner's first step: an empty join (h = 0 was written by the host).
+static inline void carp_cjoin_init(carp_cjoin *j, uint32_t wn) {
+    j->hd.W = wn; j->hd.off = 0; j->hd.error = 0;
+    for (uint32_t i = 0; i < wn; i++) j->slot[i] = (carp_cslot){ -1, -1, 0, 0 };
+}
+
+/* ------------------------------------------------------------ monoid join */
+
+// CARP_MJOIN_DEFINE(name, T, op): a join for values of type T (32-bit words
+// only) with associative T op(T a, T b) (a first). Each slot holds its own
+// value (for the scan) and, at a run's first slot, the run's last ticket and
+// value; at its last slot, its first ticket. The run that starts at h holds
+// acc op (its values), acc being every released ticket's values combined, so
+// popping the head never needs an inverse.
+#define CARP_MJOIN_DEFINE(name, T, op)                                                         \
+typedef struct { uint32_t done, start, end, _p; T own, run; } name##_slot;                    \
+typedef struct { carp_join_head hd; T acc; name##_slot slot[]; } name##_join;                  \
+static inline uint32_t name##_bytes(uint32_t wn) {                                              \
+    return (uint32_t)sizeof(name##_join) + wn * (uint32_t)sizeof(name##_slot);                  \
+}                                                                                              \
+static inline name##_slot *name##_at(name##_join *j, uint32_t s) { return &j->slot[s & (j->hd.W - 1u)]; } \
+static inline void name##_init(name##_join *j, uint32_t wn, T identity) {                       \
+    j->hd.W = wn; j->hd.off = 0; j->hd.error = 0; j->acc = identity;                            \
+    for (uint32_t i = 0; i < wn; i++) j->slot[i].done = 0;                                      \
+}                                                                                              \
+/* Ticket s's value: merged with the run ending at s - 1 and the run starting at s + 1. */    \
+static inline void name##_insert(name##_join *j, uint32_t s, T v) {                            \
+    const uint32_t h = (uint32_t)j->hd.h;                                                      \
+    if (s - h >= j->hd.W || name##_at(j, s)->done) { j->hd.error |= 1u; return; }              \
+    uint32_t a = s, b = s;                                                                     \
+    T run;                                                                                     \
+    if (s != h && name##_at(j, s - 1u)->done) {                                                \
+        a = name##_at(j, s - 1u)->start;                                                       \
+        run = op(name##_at(j, a)->run, v);                                                     \
+    } else if (s == h) {                                                                       \
+        run = op(j->acc, v);                                                                   \
+    } else {                                                                                   \
+        run = v;                                                                               \
+    }                                                                                          \
+    if (s + 1u - h < j->hd.W && name##_at(j, s + 1u)->done) {                                  \
+        b = name##_at(j, s + 1u)->end;                                                         \
+        run = op(run, name##_at(j, s + 1u)->run);                                              \
+    }                                                                                          \
+    name##_slot *x = name##_at(j, s);                                                          \
+    x->done = 1; x->own = v;                                                                   \
+    name##_at(j, a)->end = b; name##_at(j, a)->run = run;                                      \
+    name##_at(j, b)->start = a;                                                                \
+}                                                                                              \
+/* Tickets ready to release: the head run's length (0 if the head is missing). */             \
+static inline uint32_t name##_ready(name##_join *j) {                                          \
+    const uint32_t h = (uint32_t)j->hd.h;                                                      \
+    return name##_at(j, h)->done ? name##_at(j, h)->end - h + 1u : 0u;                         \
+}                                                                                              \
+/* The head run's value: every value up to its last ticket combined (needs _ready). */        \
+static inline T name##_head_total(name##_join *j) { return name##_at(j, (uint32_t)j->hd.h)->run; } \
+/* Releases the head ticket: returns its exclusive prefix (needs _ready). */                  \
+static inline T name##_pop(name##_join *j) {                                                   \
+    const uint32_t h = (uint32_t)j->hd.h;                                                      \
+    name##_slot *x = name##_at(j, h);                                                          \
+    const T prefix = j->acc;                                                                   \
+    j->acc = op(j->acc, x->own);                                                               \
+    if (x->end != h) {                         /* the rest of the run keeps acc op (its values) */ \
+        name##_slot *n = name##_at(j, h + 1u);                                                 \
+        n->end = x->end; n->run = x->run;                                                      \
+        name##_at(j, x->end)->start = h + 1u;                                                  \
+    }                                                                                          \
+    x->done = 0;                                                                               \
+    j->hd.h = j->hd.h + 1;                                                                     \
+    return prefix;                                                                             \
+}
+
+/* ------------------------------------------------------------ host setup */
+
+// Before a run: a pool with every chunk free (cap a power of two), and a
+// join's header: h = 0 and its window wn, a power of two (its owner
+// initializes the slots on its first step).
+__host__ static inline void carp_pool_setup(carp_dptr pool, uint32_t cap, uint32_t words) {
+    int32_t hd[32] = { 0 };
+    hd[0] = (int32_t)cap;                  // avail
+    hd[16] = (int32_t)cap;                 // put: the ring's first cap entries are filled
+    hd[24] = (int32_t)cap;
+    hd[25] = (int32_t)words;
+    carp_write(pool, hd, sizeof hd);
+    for (uint32_t i = 0; i < cap; i++) {
+        const int32_t c = (int32_t)i;
+        carp_write(pool + (uint32_t)sizeof hd + 4u * i, &c, 4);
+    }
+}
+__host__ static inline void carp_join_setup(carp_dptr join, uint32_t wn) {
+    int32_t hd[16] = { 0 };
+    hd[8] = (int32_t)wn;                   // W: producers read it before the owner's first step
+    carp_write(join, hd, sizeof hd);
+}
+
+#ifdef CARP_PLATFORM_BP
+/* ================================================================
+ * BlackParrot: reaching the tiles and their DRAM (milestone1.md, P6)
+ * ================================================================ */
+// carp host side on BlackParrot (docs/planning/milestone1.md, P6).
+//
+// BlackParrot reaches the tiles with uncached loads and stores. A physical
+// address with its top two bits 0b11 becomes a manycore packet to a compute
+// tile (bp_me_manycore_mmio.sv:231, 143-146):
+//   bits [2, 18)   word EPA in the tile (the tile's local byte address >> 2)
+//   bits [18, 25)  global x
+//   bits [25, 32)  global y
+// bp_pma.sv makes such addresses uncached. Only 32-bit accesses are useful:
+// one packet carries one word.
+//
+// Tiles cannot store into BlackParrot's bridge scratchpad: an incoming
+// packet's EPA keeps 12 address bits per device (bp_me_manycore_mmio.sv:
+// 316-319, 345-353), and the scratchpad is at bridge offset 0x1000
+// (bp_me_manycore_bridge.sv:46). So completion is signalled the other way:
+// a tile writes a word in its own memory, and BlackParrot polls it.
+
+#include "bp_utils.h"
+
+// Tile (0, 0)'s global coordinates (bsg_bladerunner_pkg.sv:57-58,
+// bsg_machine_origin_coord_{x,y}_gp).
+#ifndef CARP_BP_ORIGIN_X
+#define CARP_BP_ORIGIN_X 2
+#endif
+#ifndef CARP_BP_ORIGIN_Y
+#define CARP_BP_ORIGIN_Y 2
+#endif
+
+#define CARP_BP_MMIO_TILE (3ull << 38)
+
+// A pointer to the word at byte address `local` in tile (x, y)'s memory
+// (x, y relative to the tile group origin).
+static inline volatile uint32_t *carp_bp_tile_ptr(int x, int y, uint32_t local) {
+    uint64_t a = CARP_BP_MMIO_TILE
+               | ((uint64_t)(CARP_BP_ORIGIN_Y + y) << 25)
+               | ((uint64_t)(CARP_BP_ORIGIN_X + x) << 18)
+               | (local & 0x3fffcu);
+    return (volatile uint32_t *)(uintptr_t)a;
+}
+
+// A pointer to the word at manycore DRAM address `eva` (bit 31 set, e.g. the
+// carp heap at 0x81800000), through the vcache window: top bits 0b10, word
+// EPA in bits [2, 29), vcache x in [29, 36), and bit 36 selecting the south
+// vcache row (bp_me_manycore_mmio.sv:149-155). The EPA and vcache follow the
+// tiles' own hash with IPOLY off (bsg_manycore_dram_hash_function.sv): bit 5
+// picks the column, bit 6 north (0) or south (1), and the word EPA is
+// {eva[30:7], eva[4:2]}. Loads and stores go to the same vcache lines the
+// tiles use, so they are coherent with the tiles; BlackParrot's own caches
+// are not involved.
+static inline volatile uint32_t *carp_bp_dram_ptr(uint32_t eva) {
+    uint64_t epa = ((uint64_t)((eva >> 7) & 0xffffffu) << 3) | ((eva >> 2) & 7u);
+    uint64_t a = (2ull << 38)
+               | ((uint64_t)((eva >> 6) & 1u) << 36)
+               | ((uint64_t)(CARP_BP_ORIGIN_X + ((eva >> 5) & 1u)) << 29)
+               | (epa << 2);
+    return (volatile uint32_t *)(uintptr_t)a;
+}
+static inline void carp_bp_dram_write(uint32_t eva, const uint32_t *src, uint32_t words) {
+    for (uint32_t i = 0; i < words; i++) *carp_bp_dram_ptr(eva + 4 * i) = src[i];
+}
+static inline void carp_bp_dram_read(uint32_t eva, uint32_t *dst, uint32_t words) {
+    for (uint32_t i = 0; i < words; i++) dst[i] = *carp_bp_dram_ptr(eva + 4 * i);
+}
+
+static inline void carp_bp_store(int x, int y, uint32_t local, uint32_t v) {
+    *carp_bp_tile_ptr(x, y, local) = v;
+}
+static inline uint32_t carp_bp_load(int x, int y, uint32_t local) {
+    return *carp_bp_tile_ptr(x, y, local);
+}
+// BlackParrot and the manycore share one clock (bsg_hammerblade.sv: both
+// take clk_i), so cycle counts are manycore cycles.
+static inline uint64_t carp_bp_cycles(void) {
+    uint64_t c;
+    __asm__ __volatile__("rdcycle %0" : "=r"(c));
+    return c;
+}
+static inline void carp_bp_fence(void) { __asm__ __volatile__("fence" ::: "memory"); }
+
+// Poll a tile word until it equals `want`; returns the number of loads.
+static inline uint32_t carp_bp_wait_eq(int x, int y, uint32_t local, uint32_t want) {
+    uint32_t n = 1;
+    while (carp_bp_load(x, y, local) != want) n++;
+    return n;
+}
+
+// Printing without printf: through BlackParrot's putchar (host EPA 0x1000).
+static inline void carp_bp_puts(const char *s) { while (*s) bp_cprint(*s++); }
+static inline void carp_bp_putu(uint64_t v) {
+    char b[24]; int i = 0;
+    do { b[i++] = '0' + v % 10; v /= 10; } while (v);
+    while (i) bp_cprint(b[--i]);
+}
+static inline void carp_bp_putx(uint32_t v) {
+    carp_bp_puts("0x");
+    for (int s = 28; s >= 0; s -= 4) bp_hprint((v >> s) & 0xf);
+}
+// v / d with two decimals
+static inline void carp_bp_putfix(uint64_t v, uint64_t d) {
+    uint64_t c = (v * 100 + d / 2) / d;
+    carp_bp_putu(c / 100); bp_cprint('.');
+    bp_cprint('0' + (c / 10) % 10); bp_cprint('0' + c % 10);
+}
+#endif
+
+#endif /* CARP_H */
+
+#if defined(CARP_IMPLEMENTATION) && !defined(CARP__IMPLEMENTED)
+#define CARP__IMPLEMENTED
+
+#ifdef CARP__TILE
+#if !defined(CARP_IMPL_WORKER) && !defined(CARP_IMPL_BRIDGE) && !defined(CARP_IMPL_MAIN)
+#define CARP_IMPL_WORKER 1
+#define CARP_IMPL_BRIDGE 1
+#define CARP_IMPL_MAIN 1
+#endif
+
+#ifdef CARP_IMPL_WORKER
+/* ================================================================
+ * Tiles: the worker loop
+ * ================================================================ */
+// carp worker loop (see the step API above).
+//
+// Each worker copies the static part of every stage descriptor (step,
+// state, queues, bounds, capacities) into its own memory once, so a scan
+// only loads the words that change: a stage's done, claim and pending flags
+// and its queues' counters.
+#include "bsg_set_tile_x_y.h"   // bsg_x, bsg_y for bsg_fail()
+
+
+
+
+typedef struct {
+    carp_rt_stage *s;                   // the DRAM descriptor (flags live there)
+    carp_step_fn step;
+    void *state;
+    int n_in, n_out;
+    carp_mpmc *in[CARP_LOCAL_IO], *out[CARP_LOCAL_IO];
+    int bound[CARP_LOCAL_IO], cap[CARP_LOCAL_IO];
+    int batch;
+} local_stage;
+
+static local_stage ls[CARP_WORKER_MAX_STAGES];       // this tile's memory
+static int pool[CARP_BUF_WORDS];
+
+// Can stage l run now? Sets io->final. Plain loads; no claim needed.
+// want: the input count that counts as ready (1, or the stage's batch).
+static int has_work(carp_rt_graph *g, local_stage *l, carp_io *io, int want) {
+    io->final = 0;
+    if (l->n_in == 0 || l->s->pending) return 1;    // a source, or buffered work
+    int closed = 1, ready = 0;
+    for (int i = 0; i < l->n_in; i++) {
+        // open before ready: a producer commits (ready) before it closes
+        // (open), with a fence between (finish_stage)
+        if (l->in[i]->open) closed = 0;
+        int r = l->in[i]->ready;
+        if (r >= want || (r > 0 && closed)) ready = 1;
+    }
+    if (g->bulk) {
+        if (!closed) return 0;
+        io->final = !ready;
+        return 1;
+    }
+    if (ready) return 1;
+    if (closed) { io->final = 1; return 1; }
+    return 0;
+}
+
+static int has_room(local_stage *l) {
+    for (int o = 0; o < l->n_out; o++)
+        if (l->out[o]->credits < l->bound[o]) return 0;
+    return 1;
+}
+
+static void finish_stage(carp_rt_graph *g, local_stage *l) {
+    carp_fence();                               // commits land before closing
+    for (int o = 0; o < l->n_out; o++) carp_amoadd(&l->out[o]->open, -1);
+    l->s->done = 1;
+    carp_fence();
+    carp_amoadd(g->done_count, 1);
+}
+
+// Tries one step of l (already claimed). Returns 1 if a step ran and made
+// progress; a CARP_BLOCKED step counts as not run, so the scan goes on.
+static int try_step(carp_rt_graph *g, local_stage *l) {
+    carp_io io;
+    if (!has_work(g, l, &io, 1)) return 0;
+    io.n_in = l->n_in;
+    io.n_out = l->n_out;
+    for (int i = 0; i < l->n_in; i++) io.in[i] = l->in[i];
+    int o, used = 0;
+    for (o = 0; o < l->n_out; o++) {
+        io.out[o] = l->out[o];
+        io.bound[o] = l->bound[o];
+        io.count[o] = 0;
+        io.buf[o] = pool + used;
+        io.cap[o] = l->cap[o];
+        used += l->bound[o];
+        if (!carp_mpmc_reserve(io.out[o], io.bound[o])) break;
+    }
+    if (o < l->n_out) {                         // not enough room: undo, skip
+        while (o-- > 0) carp_mpmc_unreserve(io.out[o], io.bound[o]);
+        return 0;
+    }
+    io.pending = 0;
+    carp_status st = l->step(l->state, &io);
+    if (st == CARP_BLOCKED) {                   // no progress: give the room back
+        for (o = 0; o < l->n_out; o++) carp_mpmc_unreserve(io.out[o], io.bound[o]);
+        return 0;
+    }
+    l->s->pending = io.pending;
+    for (o = 0; o < l->n_out; o++)
+        carp_mpmc_commit(io.out[o], io.buf[o], io.count[o], io.bound[o], io.cap[o]);
+    if (st == CARP_DONE) finish_stage(g, l);
+    return 1;
+}
+
+int carp_worker(carp_rt_graph *g) {
+    if (g->n > CARP_WORKER_MAX_STAGES) bsg_fail();
+    for (int j = 0; j < g->n; j++) {
+        carp_rt_stage *s = &g->stages[j];
+        local_stage *l = &ls[j];
+        l->s = s; l->step = s->step; l->state = s->state;
+        l->n_in = s->n_in; l->n_out = s->n_out;
+        l->batch = s->batch > 1 ? s->batch : 1;
+        if (l->n_in > CARP_LOCAL_IO || l->n_out > CARP_LOCAL_IO) bsg_fail();
+        int used = 0;
+        for (int i = 0; i < l->n_in; i++) l->in[i] = s->in[i];
+        for (int o = 0; o < l->n_out; o++) {
+            l->out[o] = s->out[o]; l->bound[o] = s->bound[o]; l->cap[o] = s->out[o]->cap;
+            used += l->bound[o];
+        }
+        if (used > CARP_BUF_WORDS) bsg_fail();     // the stage's bounds are too big
+    }
+    int ran_total = 0;
+    while (*g->done_count < g->n) {
+        int ran = 0;
+        // pass 0 prefers full batches; pass 1 takes any work (work-conserving)
+        for (int pass = 0; pass < 2 && !ran; pass++)
+        for (int j = 0; j < g->n && !ran; j++) {
+            local_stage *l = &ls[j];
+            carp_rt_stage *s = l->s;
+            if (s->done || s->claim) continue;
+            carp_io probe;
+            if (!has_room(l) || !has_work(g, l, &probe, pass ? 1 : l->batch)) continue;
+            if (carp_amoswap(&s->claim, 1)) continue;               // another worker has it
+            if (!s->done) ran = try_step(g, l);
+            carp_fence();
+            s->claim = 0;
+        }
+        ran_total += ran;
+    }
+    return ran_total;
+}
+#endif /* CARP_IMPL_WORKER */
+
+#if defined(CARP_IMPL_BRIDGE) && defined(CARP_CUDA)
+/* ================================================================
+ * Tiles: bridges between cells (milestone4.md 4.3; cuda-lite only)
+ * ================================================================ */
+// Bridges between cells (docs/planning/milestone4.md 4.3), built only for
+// cuda-lite (carpcc --hb).
+//
+// A tile's memory takes remote loads and stores but no remote atomics: an
+// amoswap is a lock, and amoadd is an error (bsg_manycore_endpoint_standard.sv:
+// 232-273). carp's queues need amoadd, so a queue can't live in another
+// tile's DMEM, and a tile's DRAM addresses only reach its own cell. So the
+// host splits each queue whose producers and consumer are in different cells:
+//
+//   producers -> q_p (DRAM, cell p) -> send ==ring==> recv -> q (DRAM, cell C) -> consumer
+//
+// The ring is in the DMEM of a tile in cell C, named by global address.
+// send writes it with remote stores, recv reads it (also by global address:
+// its worker may be any tile of cell C). One send and one recv per ring, and
+// a worker claims a stage before stepping it, so the ring is single-producer,
+// single-consumer and needs no atomics.
+//
+// Records: a producer's commit lands in q_p at once (ready += n), and send
+// takes exactly `ready` items, so it only ever moves whole commits. It writes
+// them as one frame, a length word then the items. recv emits whole frames,
+// so the consumer of q sees the producer's commits unsplit, as without a
+// bridge (milestone3.md 4.3 relies on this).
+
+// Ring layout in DMEM (the cuda-lite host writes the header before the launch).
+#define R_TAIL   0      // words written, as a count (send stores it)
+#define R_CLOSED 2      // 1 when send is done (stored after the last tail)
+#define R_HEAD   4      // words consumed (recv stores it; send reads it)
+#define R_DATA   8
+
+static inline volatile int *ring_word(uint32_t ring, int i) { return (volatile int *)(ring + 4u * (uint32_t)i); }
+
+carp_status carp__send(carp_send_state *s, carp_io *io) {
+    carp_mpmc *in = io->in[0];
+    int r = in->ready;
+    if (r == 0) {
+        if (!io->final) return CARP_BLOCKED;
+        carp_fence();                                   // every frame lands first
+        *ring_word(s->ring, R_CLOSED) = 1;
+        carp_fence();
+        return CARP_DONE;
+    }
+    int size = (int)s->size, need = r + 1;
+    if (size - (int)(s->tail - s->head) < need) {
+        s->head = (uint32_t)*ring_word(s->ring, R_HEAD);   // a remote load: only when short
+        if (size - (int)(s->tail - s->head) < need) return CARP_BLOCKED;
+    }
+    uint32_t t = s->tail;
+    *ring_word(s->ring, R_DATA + (int)(t % s->size)) = r;
+    int buf[16];
+    for (int done = 0; done < r;) {
+        int k = carp_mpmc_try_pop(in, buf, r - done < 16 ? r - done : 16);
+        for (int j = 0; j < k; j++)
+            *ring_word(s->ring, R_DATA + (int)((t + 1 + done + j) % s->size)) = buf[j];
+        done += k;
+    }
+    carp_fence();                                       // the frame before the tail
+    s->tail = t + 1 + (uint32_t)r;
+    *ring_word(s->ring, R_TAIL) = (int)s->tail;
+    return CARP_CONTINUE;
+}
+
+carp_status carp__recv(carp_recv_state *s, carp_io *io) {
+    int closed = *ring_word(s->ring, R_CLOSED);        // before the tail: see carp__send
+    uint32_t t = (uint32_t)*ring_word(s->ring, R_TAIL), h = s->head;
+    if (t == h) return closed ? CARP_DONE : CARP_BLOCKED;
+    while (h != t) {
+        int n = *ring_word(s->ring, R_DATA + (int)(h % s->size));
+        if (n > carp_room(io, 0)) break;                // the next frame waits for a later step
+        for (int j = 0; j < n; j++)
+            carp_emit(io, 0, *ring_word(s->ring, R_DATA + (int)((h + 1 + (uint32_t)j) % s->size)));
+        h += 1 + (uint32_t)n;
+    }
+    if (h == s->head) return CARP_BLOCKED;
+    s->head = h;
+    *ring_word(s->ring, R_HEAD) = (int)h;
+    return CARP_CONTINUE;
+}
+#endif /* CARP_IMPL_BRIDGE */
+
+#ifdef CARP_IMPL_MAIN
+/* ================================================================
+ * Tiles: main, setup, carp_deep_call and carp_yield (milestone2.md 4.3)
+ * ================================================================ */
+// carp_device_main: the tiles' side of carp_run (docs/planning/milestone2.md, 4.3).
+// With CARP_CUDA, carp_kernel instead: the same run as a cuda-lite kernel
+// (bsg_replicant, docs/planning/milestone4.md 4.1).
+//
+// Every tile sleeps on carp_mbox[CARP_MB_GO]. BlackParrot writes the
+// descriptor address and then a new sequence number. Tile 0 turns the
+// descriptor into the worker's stage table (stage number -> carp__kinds[])
+// and sets up the queues; after a barrier, tiles below `workers` run
+// carp_worker; after a second barrier tile 0 reports the sequence number.
+#include "bsg_set_tile_x_y.h"
+
+_Static_assert(sizeof(carp_rt_stage) == CARP_RT_STAGE_BYTES, "carp.h descriptor: CARP_RT_STAGE_BYTES");
+_Static_assert(sizeof(carp_mpmc) == CARP_MPMC_HEADER_BYTES, "carp.h descriptor: CARP_MPMC_HEADER_BYTES");
+_Static_assert(__builtin_offsetof(carp_mpmc, hwm) == CARP_MPMC_HWM_OFFSET, "carp.h descriptor: CARP_MPMC_HWM_OFFSET");
+_Static_assert(CARP_LOCAL_IO >= CARP_STAGE_IO && CARP_WORKER_MAX_STAGES >= CARP_MAX_STAGES, "the worker caches less than carp_desc allows");
+
+_Static_assert(CARP_BUF_WORDS == CARP_OUT_BUF_WORDS, "carp.h descriptor: CARP_OUT_BUF_WORDS");
+
+// carp_deep_call(fn a0, arg a1, stack a2, bytes a3) (carp.h) runs fn(arg)
+// on a DRAM stack, and carp_yield() inside it suspends fn and returns 1 from
+// carp_deep_call; the next carp_deep_call on the same stack resumes fn,
+// on any tile (milestone5.md 4.2). The stack's first 216 bytes are its
+// context, the rest the stack proper:
+//   [0]        state: CARP_DEEP_SUSPENDED, or anything else (not suspended)
+//   [8, 112)   the caller's ra, sp, s0-s11, fs0-fs11 (saved at every call)
+//   [112, 216) fn's, saved by carp_yield
+// carp__deep_ctx is this tile's current context; deep calls don't nest.
+volatile uint32_t carp__deep_ctx;
+// In .text.carp_deep, which bsg_link.ld's *(.text.*) puts after every
+// object's and libc's .text: adding this code then moves nothing else in
+// the 4 KB I-cache (bringup.md B18: placed in .text it moved memcpy, ceilf,
+// fmaxf, fminf and slowed kvg by ~10%).
+__asm__(
+        ".pushsection .text.carp_deep,\"ax\",@progbits\n"
+        ".globl carp_deep_call\n"
+        ".type carp_deep_call, @function\n"
+        "carp_deep_call:\n"
+        "    la   t0, carp__deep_ctx\n"
+        "    sw   a2, 0(t0)\n"
+        "    sw   ra, 8(a2)\n"
+        "    sw   sp, 12(a2)\n"
+        "    sw   s0, 16(a2)\n"
+        "    sw   s1, 20(a2)\n"
+        "    sw   s2, 24(a2)\n"
+        "    sw   s3, 28(a2)\n"
+        "    sw   s4, 32(a2)\n"
+        "    sw   s5, 36(a2)\n"
+        "    sw   s6, 40(a2)\n"
+        "    sw   s7, 44(a2)\n"
+        "    sw   s8, 48(a2)\n"
+        "    sw   s9, 52(a2)\n"
+        "    sw   s10, 56(a2)\n"
+        "    sw   s11, 60(a2)\n"
+        "    fsw  fs0, 64(a2)\n"
+        "    fsw  fs1, 68(a2)\n"
+        "    fsw  fs2, 72(a2)\n"
+        "    fsw  fs3, 76(a2)\n"
+        "    fsw  fs4, 80(a2)\n"
+        "    fsw  fs5, 84(a2)\n"
+        "    fsw  fs6, 88(a2)\n"
+        "    fsw  fs7, 92(a2)\n"
+        "    fsw  fs8, 96(a2)\n"
+        "    fsw  fs9, 100(a2)\n"
+        "    fsw  fs10, 104(a2)\n"
+        "    fsw  fs11, 108(a2)\n"
+        "    lw   t1, 0(a2)\n"
+        "    li   t2, 0x5a5ec0de\n"
+        "    beq  t1, t2, 1f\n"
+        "    add  t3, a2, a3\n"
+        "    andi t3, t3, -16\n"
+        "    mv   sp, t3\n"
+        "    mv   t0, a0\n"
+        "    mv   a0, a1\n"
+        "    jalr t0\n"
+        "    la   t0, carp__deep_ctx\n"
+        "    lw   a2, 0(t0)\n"
+        "    sw   zero, 0(a2)\n"
+        "    li   a0, 0\n"
+        "    j    2f\n"
+        "1:\n"
+        "    lw   ra, 112(a2)\n"
+        "    lw   sp, 116(a2)\n"
+        "    lw   s0, 120(a2)\n"
+        "    lw   s1, 124(a2)\n"
+        "    lw   s2, 128(a2)\n"
+        "    lw   s3, 132(a2)\n"
+        "    lw   s4, 136(a2)\n"
+        "    lw   s5, 140(a2)\n"
+        "    lw   s6, 144(a2)\n"
+        "    lw   s7, 148(a2)\n"
+        "    lw   s8, 152(a2)\n"
+        "    lw   s9, 156(a2)\n"
+        "    lw   s10, 160(a2)\n"
+        "    lw   s11, 164(a2)\n"
+        "    flw  fs0, 168(a2)\n"
+        "    flw  fs1, 172(a2)\n"
+        "    flw  fs2, 176(a2)\n"
+        "    flw  fs3, 180(a2)\n"
+        "    flw  fs4, 184(a2)\n"
+        "    flw  fs5, 188(a2)\n"
+        "    flw  fs6, 192(a2)\n"
+        "    flw  fs7, 196(a2)\n"
+        "    flw  fs8, 200(a2)\n"
+        "    flw  fs9, 204(a2)\n"
+        "    flw  fs10, 208(a2)\n"
+        "    flw  fs11, 212(a2)\n"
+        "    sw   zero, 0(a2)\n"
+        "    li   a0, 0\n"
+        "    ret\n"
+        "2:\n"
+        "    lw   ra, 8(a2)\n"
+        "    lw   sp, 12(a2)\n"
+        "    lw   s0, 16(a2)\n"
+        "    lw   s1, 20(a2)\n"
+        "    lw   s2, 24(a2)\n"
+        "    lw   s3, 28(a2)\n"
+        "    lw   s4, 32(a2)\n"
+        "    lw   s5, 36(a2)\n"
+        "    lw   s6, 40(a2)\n"
+        "    lw   s7, 44(a2)\n"
+        "    lw   s8, 48(a2)\n"
+        "    lw   s9, 52(a2)\n"
+        "    lw   s10, 56(a2)\n"
+        "    lw   s11, 60(a2)\n"
+        "    flw  fs0, 64(a2)\n"
+        "    flw  fs1, 68(a2)\n"
+        "    flw  fs2, 72(a2)\n"
+        "    flw  fs3, 76(a2)\n"
+        "    flw  fs4, 80(a2)\n"
+        "    flw  fs5, 84(a2)\n"
+        "    flw  fs6, 88(a2)\n"
+        "    flw  fs7, 92(a2)\n"
+        "    flw  fs8, 96(a2)\n"
+        "    flw  fs9, 100(a2)\n"
+        "    flw  fs10, 104(a2)\n"
+        "    flw  fs11, 108(a2)\n"
+        "    ret\n"
+        ".size carp_deep_call, .-carp_deep_call\n"
+        ".globl carp_yield\n"
+        ".type carp_yield, @function\n"
+        "carp_yield:\n"
+        "    la   t0, carp__deep_ctx\n"
+        "    lw   a2, 0(t0)\n"
+        "    sw   ra, 112(a2)\n"
+        "    sw   sp, 116(a2)\n"
+        "    sw   s0, 120(a2)\n"
+        "    sw   s1, 124(a2)\n"
+        "    sw   s2, 128(a2)\n"
+        "    sw   s3, 132(a2)\n"
+        "    sw   s4, 136(a2)\n"
+        "    sw   s5, 140(a2)\n"
+        "    sw   s6, 144(a2)\n"
+        "    sw   s7, 148(a2)\n"
+        "    sw   s8, 152(a2)\n"
+        "    sw   s9, 156(a2)\n"
+        "    sw   s10, 160(a2)\n"
+        "    sw   s11, 164(a2)\n"
+        "    fsw  fs0, 168(a2)\n"
+        "    fsw  fs1, 172(a2)\n"
+        "    fsw  fs2, 176(a2)\n"
+        "    fsw  fs3, 180(a2)\n"
+        "    fsw  fs4, 184(a2)\n"
+        "    fsw  fs5, 188(a2)\n"
+        "    fsw  fs6, 192(a2)\n"
+        "    fsw  fs7, 196(a2)\n"
+        "    fsw  fs8, 200(a2)\n"
+        "    fsw  fs9, 204(a2)\n"
+        "    fsw  fs10, 208(a2)\n"
+        "    fsw  fs11, 212(a2)\n"
+        "    li   t1, 0x5a5ec0de\n"
+        "    sw   t1, 0(a2)\n"
+        "    li   a0, 1\n"
+        "    j    2b\n"
+        ".popsection\n"
+        );
+
+#ifndef CARP_CUDA
+volatile int carp_mbox[CARP_MB_WORDS];
+static volatile int bar __attribute__((section(".dram")));
+#endif
+
+#ifdef CARP_CUDA
+carp_status carp__send(carp_send_state *s, carp_io *io);   // the bridges
+carp_status carp__recv(carp_recv_state *s, carp_io *io);
+#endif
+
+// Tile 0: build the worker's stage table and initialize the queues.
+static int setup(carp_desc *d, carp_step_fn const *kinds, int n_kinds) {
+    if (d->magic != CARP_DESC_MAGIC) return CARP_ERR_MAGIC;
+    carp_rt_stage *rs = (carp_rt_stage *)d->rt_stages;
+    for (uint32_t q = 0; q < d->n_queues; q++)
+        if (d->q[q].init) carp_queue_init((carp_mpmc *)d->q[q].eva, d->q[q].cap, d->q[q].producers);
+    for (uint32_t i = 0; i < d->n_stages; i++) {
+        carp_desc_stage *ds = &d->s[i];
+        carp_step_fn step;
+#ifdef CARP_CUDA
+        if (ds->kind == CARP_KIND_SEND) step = (carp_step_fn)carp__send;
+        else if (ds->kind == CARP_KIND_RECV) step = (carp_step_fn)carp__recv;
+        else
+#endif
+        if (ds->kind >= (uint32_t)n_kinds) return CARP_ERR_KIND;
+        else step = kinds[ds->kind];
+        carp_rt_stage st = { .step = step, .state = (void *)ds->state,
+                             .n_in = ds->n_in, .n_out = ds->n_out, .batch = ds->batch };
+        for (uint32_t k = 0; k < ds->n_in; k++) st.in[k] = (carp_mpmc *)d->q[ds->in[k]].eva;
+        for (uint32_t k = 0; k < ds->n_out; k++) {
+            st.out[k] = (carp_mpmc *)d->q[ds->out[k]].eva;
+            st.bound[k] = ds->bound[k];
+        }
+        rs[i] = st;
+    }
+    *(volatile int *)d->done_count = 0;
+    d->steps = 0;
+    carp_fence();
+    return 0;
+}
+
+#ifdef CARP_CUDA
+#include "bsg_cuda_lite_barrier.h"
+
+// Bridge rings between cells (milestone4.md 4.3): the host
+// lays them out here, in this tile's DMEM; tiles reach them by global address.
+int carp_bridge_arena[CARP_BRIDGE_WORDS] __attribute__((used, aligned(32)));
+
+// One run on this cell's tile group. cuda-lite has set __bsg_x, __bsg_y
+// and __bsg_id; every tile of the group calls this with the same argument.
+int carp_kernel(uint32_t desc_eva) {
+    carp_desc *d = (carp_desc *)desc_eva;
+    extern carp_step_fn const carp__kinds[];
+    extern const int carp__n_kinds;
+    bsg_barrier_tile_group_init();
+    if (__bsg_id == 0) {
+        d->error = setup(d, carp__kinds, carp__n_kinds);
+        carp_fence();
+    }
+    bsg_barrier_tile_group_sync();
+    if (!d->error && __bsg_id < (int)d->workers) {
+        carp_rt_graph g = { d->n_stages, (carp_rt_stage *)d->rt_stages,
+                            (volatile int *)d->done_count, d->bulk };
+        int steps = carp_worker(&g);
+        carp_amoadd((volatile int *)&d->steps, steps);
+    }
+    carp_fence();
+    bsg_barrier_tile_group_sync();
+    return 0;
+}
+#else
+int carp_device_main(carp_step_fn const *kinds, int n_kinds) {
+    bsg_set_tile_x_y();
+    int id = __bsg_y * bsg_tiles_X + __bsg_x, ntiles = bsg_tiles_X * bsg_tiles_Y;
+    int round = 0, seq = 0;
+    for (int i = 0; i < CARP_MB_WORDS; i++) carp_mbox[i] = 0;
+    carp_fence();
+    // The ARM starts BlackParrot after one finish packet (ps.cpp,
+    // NUM_MC_FINISH); send it without bsg_finish()'s halt.
+    if (id == 0) bsg_remote_ptr_io_store(IO_X_INDEX, 0xEAD0, 0);
+    for (;;) {
+        seq = carp_wait_change(&carp_mbox[CARP_MB_GO], seq);
+        if (seq < 0) break;
+        carp_desc *d = (carp_desc *)carp_mbox[CARP_MB_DESC];
+        if (id == 0) carp_mbox[CARP_MB_ERROR] = setup(d, kinds, n_kinds);
+        carp_barrier(&bar, ntiles, &round);
+        // a bad descriptor: every tile sees the error and skips the run
+        int err = *carp_tile_ptr(0, 0, &carp_mbox[CARP_MB_ERROR]);
+        if (!err && id < (int)d->workers) {
+            carp_rt_graph g = { d->n_stages, (carp_rt_stage *)d->rt_stages,
+                                (volatile int *)d->done_count, d->bulk };
+            int steps = carp_worker(&g);
+            carp_amoadd((volatile int *)&d->steps, steps);
+        }
+        carp_barrier(&bar, ntiles, &round);
+        if (id == 0) {
+            carp_fence();
+            carp_mbox[CARP_MB_DONE] = seq;
+        }
+    }
+    bsg_wait_while(1);
+    return 0;
+}
+#endif
+#endif /* CARP_IMPL_MAIN */
+
+#else /* a host */
+
+/* ================================================================
+ * Host: graph objects, shared by every host platform
+ * ================================================================ */
+// Host-side graph objects, shared by graph building, carp_run_host and each
+// platform's runtime: BlackParrot (runs on the tiles), x86 (carp_run_host
+// and the multithreaded CPU runtime) and cuda-lite.
+
+struct carp_hq;    // carp_run_host's queue in BlackParrot's memory
+
+struct carp_queue {
+    carp_graph *g;
+    int idx;
+    int cap;
+    int producers, consumers;
+    uint32_t eva;
+    struct carp_hq *hq;          // carp_run_host's queue
+    uint32_t cpu_hwm;            // the CPU runtime's high-water mark
+};
+
+struct carp_stage {
+    carp_graph *g;
+    int idx;
+    int kind;
+    uint32_t state_bytes;
+    uint32_t *init;              // initial State, copied at carp_stage_new
+    uint32_t state_eva;
+    int n_in, n_out;
+    carp_queue *in[CARP_STAGE_IO], *out[CARP_STAGE_IO];
+    int bound[CARP_STAGE_IO];
+    int batch;
+    int cell;                    // carp_place: the cell whose workers run it
+    uint32_t *host_state;        // carp_run_host's State
+};
+
+struct carp_graph {
+    int n_stages, n_queues;
+    carp_stage stages[CARP_MAX_STAGES];
+    carp_queue queues[CARP_MAX_QUEUES];
+    int error;                   // a build error was reported
+    int ran_on_host;             // the last run was carp_run_host or the CPU runtime
+    int ran_cpu;                 // the last run was the CPU runtime (x86 carp_run)
+};
+
+// What a host step's carp_io points at. carp_run_host leaves buf and pop
+// NULL: emits go straight into its rings. The CPU runtime sets
+// them: emits go to a reserved buffer, pops to a carp_mpmc.
+struct carp_hio {
+    carp_stage *s;
+    int count[CARP_STAGE_IO];               // emitted this step, per output
+    int *buf[CARP_STAGE_IO];
+    int (*pop)(struct carp_hio *h, int i, int *out, int max);
+    void *rt;
+};
+
+int carp__order_stages(carp_graph *g, int *order);   // downstream first; 0 on a cycle
+int carp__check(carp_graph *g);
+void carp__fail(carp_graph *g, const char *msg);     // reports a build error
+
+// Supplied by each platform.
+void carp__puts(const char *s);
+void carp__abort(void) __attribute__((noreturn));
+
+// Buffers (carp_alloc): device address ranges, with a host copy for
+// carp_run_host. carp_host_ptr finds a device address's host copy.
+void *carp__host_ptr(carp_dptr d);
+carp_run_stats carp__run_host(carp_graph *g, int bulk);  // carp_run_host, optionally in bulk mode
+carp_run_stats carp__run_cpu(carp_graph *g, carp_run_opts opts);   // x86: the CPU runtime
+extern int carp__ran_on_host;                        // the last run was carp_run_host
+
+/* ================================================================
+ * Host: building, checking and ordering a graph (milestone2.md, 4.2)
+ * ================================================================ */
+// carp's graph objects on the host: building, checking and ordering a
+// graph (docs/planning/milestone2.md, 4.2). Portable: every host platform
+// uses it and supplies carp__puts and carp__abort.
+#include <stdlib.h>
+#include <string.h>
+
+void carp__fail(carp_graph *g, const char *msg) {
+    carp__puts("carp: error: "); carp__puts(msg); carp__puts("\n");
+    if (g) g->error = 1;
+}
+
+carp_graph *carp_graph_new(void) {
+    carp_graph *g = calloc(1, sizeof *g);
+    return g;
+}
+
+// cap is rounded up to a power of two: the queues index slots with cap - 1
+// as a mask (the queues, above).
+carp_queue *carp_queue_new(carp_graph *g, int cap) {
+    if (g->n_queues == CARP_MAX_QUEUES) { carp__fail(g, "too many queues"); return NULL; }
+    if (cap < 1 || cap > (1 << 24)) { carp__fail(g, "carp_queue_new: capacity out of range"); return NULL; }
+    int p2 = 1;
+    while (p2 < cap) p2 <<= 1;
+    cap = p2;
+    carp_queue *q = &g->queues[g->n_queues];
+    *q = (carp_queue){ .g = g, .idx = g->n_queues++, .cap = cap };
+    return q;
+}
+
+carp_stage *carp_stage_new_(carp_graph *g, carp_any_fn fn, const void *state, uint32_t bytes) {
+    if (g->n_stages == CARP_MAX_STAGES) { carp__fail(g, "too many stages"); return NULL; }
+    int kind = -1;
+    for (int k = 0; k < carp__n_kinds; k++)
+        if (carp__host_kinds[k].fn == fn) kind = k;
+    if (kind < 0) { carp__fail(g, "carp_stage_new: not a __stage__ function"); return NULL; }
+    // 0xffffffff: the stage's State is void *, so its size is unknown
+    if (carp__host_kinds[kind].state_bytes != 0xffffffffu && bytes != carp__host_kinds[kind].state_bytes) {
+        carp__puts("carp: stage "); carp__puts(carp__host_kinds[kind].name);
+        carp__fail(g, ": State size differs from the stage function's");
+    }
+    carp_stage *s = &g->stages[g->n_stages];
+    *s = (carp_stage){ .g = g, .idx = g->n_stages++, .kind = kind, .state_bytes = bytes };
+    uint32_t words = (bytes + 3) / 4;
+    s->init = calloc(words ? words : 1, 4);
+    if (state && bytes) memcpy(s->init, state, bytes);
+    return s;
+}
+
+void carp_input(carp_stage *s, carp_queue *q) {
+    if (s->n_in == CARP_STAGE_IO) { carp__fail(s->g, "too many inputs"); return; }
+    s->in[s->n_in++] = q;
+    q->consumers++;
+}
+
+void carp_output(carp_stage *s, carp_queue *q, int bound) {
+    if (s->n_out == CARP_STAGE_IO) { carp__fail(s->g, "too many outputs"); return; }
+    s->out[s->n_out] = q;
+    s->bound[s->n_out++] = bound;
+    q->producers++;
+}
+
+void carp_batch(carp_stage *s, int n) { s->batch = n; }
+
+void carp_place(carp_stage *s, int cell) {
+    if (cell < 0 || cell >= carp_cells()) { carp__fail(s->g, "carp_place: no such cell"); return; }
+    s->cell = cell;
+}
+
+// Downstream first: reverse topological order. Returns 0 on a cycle.
+int carp__order_stages(carp_graph *g, int *order) {
+    int indeg[CARP_MAX_STAGES] = {0}, n = 0, topo[CARP_MAX_STAGES];
+    for (int t = 0; t < g->n_stages; t++)
+        for (int i = 0; i < g->stages[t].n_in; i++)
+            for (int s = 0; s < g->n_stages; s++)
+                for (int o = 0; o < g->stages[s].n_out; o++)
+                    if (g->stages[s].out[o] == g->stages[t].in[i]) indeg[t]++;
+    int done[CARP_MAX_STAGES] = {0};
+    for (int round = 0; round < g->n_stages; round++) {
+        int pick = -1;
+        for (int s = 0; s < g->n_stages && pick < 0; s++)
+            if (!done[s] && indeg[s] == 0) pick = s;
+        if (pick < 0) return 0;
+        done[pick] = 1;
+        topo[n++] = pick;
+        carp_stage *p = &g->stages[pick];
+        for (int o = 0; o < p->n_out; o++)
+            for (int t = 0; t < g->n_stages; t++)
+                for (int i = 0; i < g->stages[t].n_in; i++)
+                    if (g->stages[t].in[i] == p->out[o]) indeg[t]--;
+    }
+    for (int i = 0; i < n; i++) order[i] = topo[n - 1 - i];
+    return 1;
+}
+
+int carp__check(carp_graph *g) {
+    if (g->error) return 0;
+    for (int s = 0; s < g->n_stages; s++) {
+        carp_stage *st = &g->stages[s];
+        int sum = 0;
+        for (int o = 0; o < st->n_out; o++) {
+            if (st->bound[o] < 1 || st->bound[o] > st->out[o]->cap) {
+                carp__puts("carp: stage "); carp__puts(carp__host_kinds[st->kind].name);
+                carp__fail(g, ": an output's bound is below 1 or above its queue's capacity (R4 reserve rule)");
+                return 0;
+            }
+            sum += st->bound[o];
+        }
+        if (sum > CARP_OUT_BUF_WORDS) {
+            carp__puts("carp: stage "); carp__puts(carp__host_kinds[st->kind].name);
+            carp__fail(g, ": the bounds of its outputs add up to more than the worker's output buffer");
+            return 0;
+        }
+    }
+    for (int q = 0; q < g->n_queues; q++)
+        if (g->queues[q].producers == 0 || g->queues[q].consumers == 0) {
+            carp__fail(g, "a queue has no producer or no consumer");
+            return 0;
+        }
+    return 1;
+}
+
+/* ================================================================
+ * Host: carp_run_host, one thread (milestone2.md, P4)
+ * ================================================================ */
+// carp_run_host: a graph on BlackParrot alone (docs/planning/milestone2.md,
+// P4). The stage bodies are the ones the host pass compiled from the same
+// source. The scheduler follows the tiles' rules (milestone1.md 4.1, R4):
+// it scans downstream first, runs a stage only when it has work and room for
+// `bound` items on every output, and never waits inside a step. With one
+// "worker" there are no claims or fences; queues are rings in BlackParrot's
+// memory. A step that returns CARP_BLOCKED made no progress (it popped and
+// emitted nothing), so the scan goes on to the next stage.
+#include <stdlib.h>
+#include <string.h>
+
+struct carp_hq {
+    int32_t *slot;
+    int cap, head, count;
+    int open;            // producers still running
+    uint32_t hwm;
+};
+
+uint32_t carp__hq_hwm(struct carp_hq *hq) { return hq ? hq->hwm : 0; }
+
+int carp_pop(carp_io *io, int i, int *out, int max) {
+    if (io->h->pop) return io->h->pop(io->h, i, out, max);
+    struct carp_hq *q = io->h->s->in[i]->hq;
+    int n = q->count < max ? q->count : max;
+    for (int k = 0; k < n; k++) out[k] = q->slot[(q->head + k) % q->cap];
+    q->head = (q->head + n) % q->cap;
+    q->count -= n;
+    return n;
+}
+
+void carp_emit(carp_io *io, int o, int v) {
+    carp_stage *s = io->h->s;
+    if (io->h->count[o] >= s->bound[o]) {
+        carp__puts("carp_run_host: a step emitted more than its bound on an output\n");
+        carp__abort();
+    }
+    if (io->h->buf[o]) { io->h->buf[o][io->h->count[o]++] = v; return; }
+    struct carp_hq *q = s->out[o]->hq;
+    q->slot[(q->head + q->count) % q->cap] = v;
+    q->count++;
+    if ((uint32_t)q->count > q->hwm) q->hwm = q->count;
+    io->h->count[o]++;
+}
+
+int carp_room(const carp_io *io, int o) { return io->h->s->bound[o] - io->h->count[o]; }
+
+// bulk: a stage with inputs runs only once they are all closed (the
+// tiles' bulk mode, one stage at a time as on a GPU).
+carp_run_stats carp__run_host(carp_graph *g, int bulk) {
+    carp_run_stats st = { 0 };
+    int order[CARP_MAX_STAGES], done[CARP_MAX_STAGES] = { 0 }, pending[CARP_MAX_STAGES] = { 0 };
+    if (!carp__check(g) || !carp__order_stages(g, order)) { st.error = (uint32_t)-1; return st; }
+    g->ran_on_host = 1;
+    g->ran_cpu = 0;
+    carp__ran_on_host = 1;
+    for (int q = 0; q < g->n_queues; q++) {
+        carp_queue *cq = &g->queues[q];
+        if (!cq->hq) cq->hq = calloc(1, sizeof *cq->hq);
+        free(cq->hq->slot);
+        *cq->hq = (struct carp_hq){ .slot = calloc(cq->cap, 4), .cap = cq->cap, .open = cq->producers };
+    }
+    for (int i = 0; i < g->n_stages; i++) {
+        carp_stage *s = &g->stages[i];
+        uint32_t words = (s->state_bytes + 3) / 4;
+        free(s->host_state);
+        s->host_state = calloc(words ? words : 1, 4);
+        memcpy(s->host_state, s->init, s->state_bytes);
+    }
+    uint64_t c0 = carp_cycles();
+    int remaining = g->n_stages;
+    while (remaining) {
+        int ran = 0;
+        for (int i = 0; i < g->n_stages && !ran; i++) {
+            int si = order[i];
+            carp_stage *s = &g->stages[si];
+            if (done[si]) continue;
+            int closed = 1, ready = 0;
+            for (int k = 0; k < s->n_in; k++) {
+                if (s->in[k]->hq->open) closed = 0;
+                if (s->in[k]->hq->count) ready = 1;
+            }
+            int final = closed && !ready;
+            if (s->n_in && !ready && !closed && !pending[si]) continue;
+            if (bulk && s->n_in && !closed && !pending[si]) continue;
+            int room = 1;
+            for (int o = 0; o < s->n_out; o++)
+                if (s->out[o]->hq->cap - s->out[o]->hq->count < s->bound[o]) room = 0;
+            if (!room) continue;
+            struct carp_hio h = { .s = s };
+            carp_io io = { .final = s->n_in ? final : 0, .pending = 0, .h = &h };
+            carp_status r = ((carp_status (*)(void *, carp_io *))carp__host_kinds[s->kind].fn)(s->host_state, &io);
+            if (r == CARP_BLOCKED) continue;     // no progress: try the next stage
+            pending[si] = io.pending;
+            st.steps++;
+            ran = 1;
+            if (r == CARP_DONE) {
+                done[si] = 1;
+                remaining--;
+                for (int o = 0; o < s->n_out; o++) s->out[o]->hq->open--;
+            }
+        }
+        if (!ran) {
+            carp__puts("carp_run_host: no stage can run (deadlock)\n");
+            st.error = (uint32_t)-2;
+            break;
+        }
+    }
+    st.cycles = carp_cycles() - c0;
+    return st;
+}
+
+carp_run_stats carp_run_host(carp_graph *g) { return carp__run_host(g, 0); }
+
+/* ================================================================
+ * Host: carp_deep_call and carp_yield (milestone5.md 4.2)
+ * ================================================================ */
+// carp_deep_call and carp_yield for stages run on the host (carp_run_host;
+// milestone5.md 4.2). The tiles' version is in the tiles' main, above.
+//
+// Each device stack (a carp_dptr) gets a host stack and a saved context the
+// first time it is used. fn runs on the host stack; carp_yield switches back
+// to carp_deep_call's caller, and the next carp_deep_call on the same device
+// stack switches back into fn. x86 uses ucontext; BlackParrot (RV64, lp64d)
+// saves the callee-saved registers itself, as the tiles do.
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__x86_64__)
+#define HOST_STACK (1u << 20)
+#else
+#define HOST_STACK (32u << 10)      // BlackParrot: from a static pool (its malloc heap is small)
+#define POOL_STACKS 16
+static char pool[POOL_STACKS][HOST_STACK] __attribute__((aligned(16)));
+#endif
+#define MAX_DEEP 64
+
+#if defined(__x86_64__)
+#include <ucontext.h>
+typedef struct { ucontext_t co, caller; } deep_ctx;
+#elif defined(__riscv) && __riscv_xlen == 64
+// ra, sp, s0-s11 (14 x 8 bytes), then fs0-fs11 (12 x 8 bytes)
+typedef struct { uint64_t co[26], caller[26]; } deep_ctx;
+#else
+#error "carp.h: carp_deep_call has no context switch for this host"
+#endif
+
+typedef struct {
+    carp_dptr stack;
+    void (*fn)(void *);
+    void *arg;
+    int suspended, finished;
+    char *host_stack;
+    deep_ctx ctx;
+} deep;
+
+static deep deeps[MAX_DEEP];
+static int n_deeps;
+#if defined(__x86_64__)
+// The CPU runtime (x86) runs stages on several threads, and a
+// stage that yielded on one thread may resume on another, as on the tiles:
+// the current context is per thread, and the table is locked.
+#include <pthread.h>
+static __thread deep *cur;
+static pthread_mutex_t deeps_lock = PTHREAD_MUTEX_INITIALIZER;
+// Not inlined: a context resumed on another thread must read that thread's cur.
+static __attribute__((noinline)) deep *current(void) { return cur; }
+#else
+static deep *cur;
+static deep *current(void) { return cur; }
+#endif
+
+static deep *deep_find_locked(carp_dptr stack) {
+    for (int i = 0; i < n_deeps; i++)
+        if (deeps[i].stack == stack) return &deeps[i];
+    if (n_deeps == MAX_DEEP) { carp__puts("carp_deep_call: too many stacks\n"); carp__abort(); }
+    deep *d = &deeps[n_deeps++];
+    memset(d, 0, sizeof *d);
+    d->stack = stack;
+#ifdef POOL_STACKS
+    d->host_stack = n_deeps <= POOL_STACKS ? pool[n_deeps - 1] : NULL;
+#else
+    d->host_stack = malloc(HOST_STACK);
+#endif
+    if (!d->host_stack) { carp__puts("carp_deep_call: no memory for a stack\n"); carp__abort(); }
+    return d;
+}
+
+static deep *deep_find(carp_dptr stack) {
+#if defined(__x86_64__)
+    pthread_mutex_lock(&deeps_lock);
+    deep *d = deep_find_locked(stack);
+    pthread_mutex_unlock(&deeps_lock);
+    return d;
+#else
+    return deep_find_locked(stack);
+#endif
+}
+
+#if defined(__x86_64__)
+
+static void trampoline(void) {
+    deep *d = current();
+    d->fn(d->arg);
+    d = current();              // fn may have yielded and resumed on another thread
+    d->finished = 1;
+    swapcontext(&d->ctx.co, &d->ctx.caller);
+}
+
+int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes) {
+    (void)bytes;
+    deep *d = deep_find(stack);
+    if (!d->suspended) {
+        d->fn = fn;
+        d->arg = arg;
+        d->finished = 0;
+        getcontext(&d->ctx.co);
+        d->ctx.co.uc_stack.ss_sp = d->host_stack;
+        d->ctx.co.uc_stack.ss_size = HOST_STACK;
+        d->ctx.co.uc_link = NULL;
+        makecontext(&d->ctx.co, trampoline, 0);
+    }
+    d->suspended = 0;
+    cur = d;
+    swapcontext(&d->ctx.caller, &d->ctx.co);
+    cur = NULL;
+    return d->finished ? 0 : 1;
+}
+
+void carp_yield(void) {
+    deep *d = current();
+    if (!d) { carp__puts("carp_yield: not inside carp_deep_call\n"); carp__abort(); }
+    d->suspended = 1;
+    swapcontext(&d->ctx.co, &d->ctx.caller);
+}
+
+#else  // RV64
+
+// carp__swap(save, load): saves the callee-saved state into save, loads it
+// from load, and returns into load's ra (with a0 = the a1 it was given there
+// is not needed: both sides return through their own calls).
+void carp__swap(uint64_t *save, const uint64_t *load);
+__asm__(".text\n.globl carp__swap\n.type carp__swap, @function\ncarp__swap:\n"
+        "    sd ra, 0(a0)\n    sd sp, 8(a0)\n"
+        "    sd s0, 16(a0)\n  sd s1, 24(a0)\n  sd s2, 32(a0)\n  sd s3, 40(a0)\n"
+        "    sd s4, 48(a0)\n  sd s5, 56(a0)\n  sd s6, 64(a0)\n  sd s7, 72(a0)\n"
+        "    sd s8, 80(a0)\n  sd s9, 88(a0)\n  sd s10, 96(a0)\n sd s11, 104(a0)\n"
+        "    fsd fs0, 112(a0)\n fsd fs1, 120(a0)\n fsd fs2, 128(a0)\n fsd fs3, 136(a0)\n"
+        "    fsd fs4, 144(a0)\n fsd fs5, 152(a0)\n fsd fs6, 160(a0)\n fsd fs7, 168(a0)\n"
+        "    fsd fs8, 176(a0)\n fsd fs9, 184(a0)\n fsd fs10, 192(a0)\n fsd fs11, 200(a0)\n"
+        "    ld ra, 0(a1)\n    ld sp, 8(a1)\n"
+        "    ld s0, 16(a1)\n  ld s1, 24(a1)\n  ld s2, 32(a1)\n  ld s3, 40(a1)\n"
+        "    ld s4, 48(a1)\n  ld s5, 56(a1)\n  ld s6, 64(a1)\n  ld s7, 72(a1)\n"
+        "    ld s8, 80(a1)\n  ld s9, 88(a1)\n  ld s10, 96(a1)\n ld s11, 104(a1)\n"
+        "    fld fs0, 112(a1)\n fld fs1, 120(a1)\n fld fs2, 128(a1)\n fld fs3, 136(a1)\n"
+        "    fld fs4, 144(a1)\n fld fs5, 152(a1)\n fld fs6, 160(a1)\n fld fs7, 168(a1)\n"
+        "    fld fs8, 176(a1)\n fld fs9, 184(a1)\n fld fs10, 192(a1)\n fld fs11, 200(a1)\n"
+        "    ret\n.size carp__swap, .-carp__swap\n");
+
+static void trampoline(void) {
+    cur->fn(cur->arg);
+    cur->finished = 1;
+    carp__swap(cur->ctx.co, cur->ctx.caller);
+}
+
+int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes) {
+    (void)bytes;
+    deep *d = deep_find(stack);
+    if (!d->suspended) {
+        d->fn = fn;
+        d->arg = arg;
+        d->finished = 0;
+        memset(d->ctx.co, 0, sizeof d->ctx.co);
+        d->ctx.co[0] = (uint64_t)(uintptr_t)trampoline;                          // ra
+        d->ctx.co[1] = ((uint64_t)(uintptr_t)(d->host_stack + HOST_STACK)) & ~15ull;   // sp
+    }
+    d->suspended = 0;
+    cur = d;
+    carp__swap(d->ctx.caller, d->ctx.co);
+    cur = NULL;
+    return d->finished ? 0 : 1;
+}
+
+void carp_yield(void) {
+    deep *d = cur;
+    if (!d) { carp__puts("carp_yield: not inside carp_deep_call\n"); carp__abort(); }
+    d->suspended = 1;
+    carp__swap(d->ctx.co, d->ctx.caller);
+}
+#endif
+
+#if defined(CARP_PLATFORM_BP)
+/* ================================================================
+ * BlackParrot: carp_run on the board's tiles (milestone2.md, 4.2-4.3)
+ * ================================================================ */
+// carp's host runtime on BlackParrot (docs/planning/milestone2.md, 4.2-4.3).
+//
+// A graph is built in BlackParrot's memory (graph building, above). carp_run checks it, orders the
+// stages downstream first, lays out the descriptor, the States and the
+// queues in the carp heap through the vcache window, and launches the tiles
+// through their mailboxes (the tiles' main). CARP_MBOX, the tiles'
+// mailbox address, comes from mbox.h, which the build generates from the
+// tile ELF.
+#include <stdlib.h>
+#include <string.h>
+#include "mbox.h"
+
+// The carp heap (manycore DRAM addresses; milestone3.md 4.5). BlackParrot's
+// own image starts at 0x82000000 and is a few MB; the vcache windows alias
+// past 0x90000000 (bringup.md 3.5).
+#define HEAP_BASE 0x84000000u   // each run's descriptor, States and queues
+#define HEAP_END  0x88000000u
+#define BUF_BASE  0x88000000u   // carp_alloc: program lifetime
+#define BUF_END   0x8c000000u
+#define MB(i) (CARP_MBOX + 4u * (i))
+
+static uint32_t run_seq;
+int carp__ran_on_host;
+
+void carp__puts(const char *s) { carp_bp_puts(s); }
+void carp__abort(void) { carp_stop(); bp_finish(1); __builtin_unreachable(); }
+static void fail(carp_graph *g, const char *msg) { carp__fail(g, msg); }
+
+/* ------------------------------------------------------------ buffers */
+
+typedef struct { uint32_t d, bytes; void *host; } buffer;
+static buffer bufs[64];
+static int n_bufs;
+static uint32_t buf_next = BUF_BASE;
+
+int carp_cells(void) { return 1; }
+carp_dptr carp_alloc_in(int cell, uint32_t bytes) { (void)cell; return carp_alloc(bytes); }
+
+carp_dptr carp_alloc(uint32_t bytes) {
+    uint32_t d = (buf_next + 127u) & ~127u;
+    if (n_bufs == 64 || d + bytes > BUF_END) {
+        carp_bp_puts("carp_alloc: out of buffer space (64 MB, 64 buffers)\n");
+        carp__abort();
+    }
+    buf_next = d + bytes;
+    bufs[n_bufs++] = (buffer){ d, bytes, NULL };
+    return d;
+}
+
+static buffer *find(carp_dptr d) {
+    for (int i = 0; i < n_bufs; i++)
+        if (d >= bufs[i].d && d - bufs[i].d < bufs[i].bytes) return &bufs[i];
+    return NULL;
+}
+
+// carp_run_host's copy, made on first use (BlackParrot's malloc heap is small).
+void *carp__host_ptr(carp_dptr d) {
+    buffer *b = find(d);
+    if (!b) { carp_bp_puts("carp_ptr: not a carp_alloc address\n"); carp__abort(); }
+    if (!b->host) {
+        b->host = malloc(b->bytes);
+        if (!b->host) { carp_bp_puts("carp_ptr: no BlackParrot memory for a host copy\n"); carp__abort(); }
+        carp_read(b->host, b->d, b->bytes);
+    }
+    return (uint8_t *)b->host + (d - b->d);
+}
+void *carp_ptr(carp_dptr d) { return carp__host_ptr(d); }
+
+// Words through the vcache window; a host copy, if there is one, is kept in step.
+void carp_write(carp_dptr d, const void *src, uint32_t bytes) {
+    buffer *b = find(d);
+    if (b && b->host) memcpy((uint8_t *)b->host + (d - b->d), src, bytes);
+    const uint8_t *p = src;
+    uint32_t w;
+    for (uint32_t i = 0; i < bytes; i += 4) {
+        w = 0;
+        memcpy(&w, p + i, bytes - i < 4 ? bytes - i : 4);
+        *carp_bp_dram_ptr(d + i) = w;
+    }
+}
+
+void carp_read(void *dst, carp_dptr d, uint32_t bytes) {
+    buffer *b = find(d);
+    if (carp__ran_on_host && b && b->host) { memcpy(dst, (uint8_t *)b->host + (d - b->d), bytes); return; }
+    uint8_t *p = dst;
+    for (uint32_t i = 0; i < bytes; i += 4) {
+        uint32_t w = *carp_bp_dram_ptr(d + i);
+        memcpy(p + i, &w, bytes - i < 4 ? bytes - i : 4);
+    }
+}
+
+static uint32_t heap;
+static uint32_t alloc(uint32_t bytes, uint32_t align) {
+    heap = (heap + align - 1) & ~(align - 1);
+    uint32_t p = heap;
+    heap += bytes;
+    return p;
+}
+
+static void window_write(uint32_t eva, const void *src, uint32_t bytes) {
+    carp_bp_dram_write(eva, (const uint32_t *)src, (bytes + 3) / 4);
+}
+
+carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
+    carp_run_stats st = { 0 };
+    int order[CARP_MAX_STAGES];
+    if (!carp__check(g) || !carp__order_stages(g, order)) {
+        if (!g->error) fail(g, "the graph has a cycle (R4: no progress guarantee)");
+        st.error = (uint32_t)-1;
+        return st;
+    }
+    if (opts.workers < 1 || opts.workers > CARP_TILES) opts.workers = CARP_TILES;
+    g->ran_on_host = 0;
+    carp__ran_on_host = 0;
+
+    // Layout: descriptor, worker stage table, done counter, queues, States.
+    static carp_desc d;
+    memset(&d, 0, sizeof d);
+    heap = HEAP_BASE;
+    uint32_t desc_eva = alloc(sizeof d, 128);
+    d.magic = CARP_DESC_MAGIC;
+    d.n_stages = g->n_stages;
+    d.n_queues = g->n_queues;
+    d.bulk = opts.bulk;
+    d.workers = opts.workers;
+    d.rt_stages = alloc(CARP_RT_STAGE_BYTES * g->n_stages, 128);
+    d.done_count = alloc(32, 32);
+    for (int q = 0; q < g->n_queues; q++) {
+        carp_queue *cq = &g->queues[q];
+        cq->eva = alloc(carp_mpmc_bytes_rv32(cq->cap), 128);
+        d.q[q] = (carp_desc_queue){ cq->eva, (uint32_t)cq->cap, (uint32_t)cq->producers, 1 };
+    }
+    for (int i = 0; i < g->n_stages; i++) {
+        carp_stage *s = &g->stages[order[i]];
+        s->state_eva = alloc(s->state_bytes ? s->state_bytes : 4, 128);
+        carp_desc_stage *ds = &d.s[i];
+        ds->kind = s->kind;
+        ds->state = s->state_eva;
+        ds->n_in = s->n_in;
+        ds->n_out = s->n_out;
+        for (int k = 0; k < s->n_in; k++) ds->in[k] = s->in[k]->idx;
+        for (int k = 0; k < s->n_out; k++) { ds->out[k] = s->out[k]->idx; ds->bound[k] = s->bound[k]; }
+        ds->batch = s->batch;
+        window_write(s->state_eva, s->init, s->state_bytes);
+    }
+    if (heap > HEAP_END) { fail(g, "the graph doesn't fit in the carp heap (64 MB)"); st.error = (uint32_t)-1; return st; }
+    window_write(desc_eva, &d, sizeof d);
+    carp_bp_fence();
+
+    // Launch: descriptor address to every tile, then the sequence number.
+    uint32_t seq = ++run_seq;
+    uint64_t c0 = carp_bp_cycles();
+    for (int t = 0; t < CARP_TILES; t++) carp_bp_store(t & 1, t >> 1, MB(CARP_MB_DESC), desc_eva);
+    for (int t = 0; t < CARP_TILES; t++) carp_bp_store(t & 1, t >> 1, MB(CARP_MB_GO), seq);
+    while (carp_bp_load(0, 0, MB(CARP_MB_DONE)) != seq) {
+        uint64_t t = carp_bp_cycles();
+        while (carp_bp_cycles() - t < 256) { }
+    }
+    st.cycles = carp_bp_cycles() - c0;
+    st.error = carp_bp_load(0, 0, MB(CARP_MB_ERROR));
+    st.steps = *carp_bp_dram_ptr(desc_eva + __builtin_offsetof(carp_desc, steps));
+    return st;
+}
+
+void carp_state_read(carp_stage *s, void *dst, uint32_t bytes) {
+    if (s->g->ran_on_host) { memcpy(dst, s->host_state, bytes); return; }
+    uint32_t words = (bytes + 3) / 4, tmp;
+    uint8_t *d = dst;
+    for (uint32_t i = 0; i < words; i++) {
+        tmp = *carp_bp_dram_ptr(s->state_eva + 4 * i);
+        uint32_t n = bytes - 4 * i < 4 ? bytes - 4 * i : 4;
+        memcpy(d + 4 * i, &tmp, n);
+    }
+}
+
+uint32_t carp__hq_hwm(struct carp_hq *hq);
+uint32_t carp_queue_hwm(carp_queue *q) {
+    if (q->g->ran_on_host) return carp__hq_hwm(q->hq);
+    return *carp_bp_dram_ptr(q->eva + CARP_MPMC_HWM_OFFSET);
+}
+
+void carp_stop(void) {
+    for (int t = 0; t < CARP_TILES; t++) carp_bp_store(t & 1, t >> 1, MB(CARP_MB_GO), (uint32_t)-1);
+}
+
+void carp_print(const char *s) { carp_bp_puts(s); }
+void carp_print_u(uint64_t v) { carp_bp_putu(v); }
+void carp_print_fix(uint64_t v, uint64_t d) { carp_bp_putfix(v, d ? d : 1); }
+uint64_t carp_cycles(void) { return carp_bp_cycles(); }
+void carp_exit(int code) {
+    carp_stop();
+    bp_finish(code ? 1 : 0);
+}
+
+#elif defined(CARP_PLATFORM_X86)
+/* ================================================================
+ * x86: buffers, printing, and carp_run (milestone3.md 3.2)
+ * ================================================================ */
+// carp's host runtime on x86 (docs/planning/milestone3.md 3.2): a carp
+// program built natively runs on the workstation, so stage code can be
+// checked (and debugged) before the board. carp_run is the CPU runtime
+// (below: opts.workers threads, the tiles' worker loop and queues);
+// carp_run_host the one-thread scheduler (above). Buffers are host
+// memory with made-up device addresses in the board's buffer range.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+int carp__ran_on_host;
+
+void carp__puts(const char *s) { fputs(s, stdout); }
+void carp__abort(void) { fflush(stdout); exit(1); }
+
+typedef struct { uint32_t d, bytes; uint8_t *host; } buffer;
+static buffer bufs[64];
+static int n_bufs;
+static uint32_t buf_next = 0x88000000u;
+
+int carp_cells(void) { return 1; }
+carp_dptr carp_alloc_in(int cell, uint32_t bytes) { (void)cell; return carp_alloc(bytes); }
+
+carp_dptr carp_alloc(uint32_t bytes) {
+    uint32_t d = (buf_next + 127u) & ~127u;
+    if (n_bufs == 64 || d + bytes > 0x8c000000u) { carp__puts("carp_alloc: out of buffer space\n"); carp__abort(); }
+    buf_next = d + bytes;
+    bufs[n_bufs++] = (buffer){ d, bytes, calloc(1, bytes ? bytes : 1) };
+    return d;
+}
+
+void *carp__host_ptr(carp_dptr d) {
+    for (int i = 0; i < n_bufs; i++)
+        if (d >= bufs[i].d && d - bufs[i].d < bufs[i].bytes) return bufs[i].host + (d - bufs[i].d);
+    fprintf(stdout, "carp_ptr: 0x%08x is not a carp_alloc address\n", d);
+    carp__abort();
+}
+void *carp_ptr(carp_dptr d) { return carp__host_ptr(d); }
+void carp_write(carp_dptr d, const void *src, uint32_t bytes) { if (bytes) memcpy(carp__host_ptr(d), src, bytes); }
+void carp_read(void *dst, carp_dptr d, uint32_t bytes) { if (bytes) memcpy(dst, carp__host_ptr(d), bytes); }
+
+// The CPU runtime (below): opts.workers threads; CARP_X86_SERIAL=1
+// for carp_run_host instead.
+carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
+    const char *serial = getenv("CARP_X86_SERIAL");
+    if (serial && *serial && *serial != '0') { g->ran_cpu = 0; return carp__run_host(g, opts.bulk); }
+    return carp__run_cpu(g, opts);
+}
+
+void carp_state_read(carp_stage *s, void *dst, uint32_t bytes) { memcpy(dst, s->host_state, bytes); }
+
+uint32_t carp__hq_hwm(struct carp_hq *hq);
+uint32_t carp_queue_hwm(carp_queue *q) { return q->g->ran_cpu ? q->cpu_hwm : carp__hq_hwm(q->hq); }
+
+void carp_stop(void) {}
+void carp_print(const char *s) { fputs(s, stdout); }
+void carp_print_u(uint64_t v) { printf("%llu", (unsigned long long)v); }
+void carp_print_fix(uint64_t v, uint64_t d) {
+    if (!d) d = 1;
+    const uint64_t c = (v * 100 + d / 2) / d;    // as carp_bp_putfix
+    printf("%llu.%02llu", (unsigned long long)(c / 100), (unsigned long long)(c % 100));
+}
+uint64_t carp_cycles(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;   // nanoseconds on x86
+}
+void carp_exit(int code) { fflush(stdout); exit(code ? 1 : 0); }
+
+/* ================================================================
+ * x86: the CPU runtime (bringup.md B27)
+ * ================================================================ */
+// carp's CPU runtime: carp_run on x86 runs a graph on `workers` threads, the
+// way the tiles do (the worker loop), so stage code meets the races it
+// meets on the board before it gets there. carp_run_host stays the one-thread
+// scheduler, whose fixed order hides them (bringup.md B27).
+//
+// The queues are the tiles' own: the Q3 mpmc (Queues, above), built
+// with CARP_CPU, which turns its amoadd, amoswap and fence into compiler
+// atomics (the tile primitives). The worker loop follows the tiles' line
+// by line: scan the stages downstream first, claim one with an atomic swap, run a step only
+// with input (or pending set, or closed inputs to flush) and `bound` credits
+// reserved on every output, commit what it emitted, close the outputs when it
+// returns CARP_DONE. A CARP_BLOCKED step gives its credits back.
+//
+// What it adds for testing:
+//   - a watchdog: no step finishes for CARP_CPU_TIMEOUT seconds (default 5)
+//     and the run stops with error -2 and a dump of every stage and queue
+//     (a deadlock, such as a stage that holds work without setting pending);
+//   - CARP_CPU_WORKERS=N: N threads whatever the program asks for (1..64);
+//   - CARP_CPU_JITTER=1 (seed CARP_CPU_SEED): each scan starts at a random
+//     stage and workers yield the CPU at random between steps, so other
+//     interleavings come up;
+//   - CARP_X86_SERIAL=1: carp_run is carp_run_host, as before.
+// Stats: cycles are nanoseconds; steps counts steps that made progress.
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define MAX_THREADS 64
+
+typedef struct {
+    volatile int claim;    int _p0[15];   // own cache lines, as the tiles' own DRAM lines
+    volatile int done;     int _p1[15];
+    volatile int pending;  int _p2[15];
+    carp_stage *s;
+    carp_status (*step)(void *, carp_io *);
+    int n_in, n_out, batch;
+    carp_mpmc *in[CARP_STAGE_IO], *out[CARP_STAGE_IO];
+    int bound[CARP_STAGE_IO], cap[CARP_STAGE_IO];
+} cstage;
+
+typedef struct {
+    int n, bulk, jitter, buf_words;
+    cstage *st;                           // n, downstream first
+    carp_mpmc *q[CARP_MAX_QUEUES];
+    volatile int done_count;   int _p0[15];
+    volatile int steps;        int _p1[15];
+    volatile int stop;         int _p2[15];
+    uint64_t end_ns;                      // when the last stage finished
+} crt;
+
+// at: where the worker is, for the watchdog's report: -1 scanning, else
+// stage * 8 + AT_STEP, AT_POP (in carp_pop), AT_COMMIT.
+enum { AT_STEP = 1, AT_POP = 2, AT_COMMIT = 3 };
+typedef struct { crt *r; int id; uint64_t rng; pthread_t th; volatile int at; } cworker;
+static _Thread_local cworker *self;
+
+static uint64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static uint64_t rnd(uint64_t *s) {     // xorshift64*
+    *s ^= *s >> 12; *s ^= *s << 25; *s ^= *s >> 27;
+    return *s * 0x2545f4914f6cdd1dull;
+}
+
+static int cpu_pop(struct carp_hio *h, int i, int *out, int max) {
+    cstage *c = h->rt;
+    if (max <= 0) return 0;
+    const int at = self->at;
+    self->at = (at & ~7) | AT_POP;
+    const int n = carp_mpmc_try_pop(c->in[i], out, max);
+    self->at = at;
+    return n;
+}
+
+// the worker loop's has_work: can c run now? Sets *final.
+static int has_work(crt *r, cstage *c, int *final, int want) {
+    *final = 0;
+    if (c->n_in == 0 || c->pending) return 1;
+    int closed = 1, ready = 0;
+    for (int i = 0; i < c->n_in; i++) {
+        if (c->in[i]->open) closed = 0;       // open before ready (finish_stage's fence)
+        int k = c->in[i]->ready;
+        if (k >= want || (k > 0 && closed)) ready = 1;
+    }
+    if (r->bulk) {
+        if (!closed) return 0;
+        *final = !ready;
+        return 1;
+    }
+    if (ready) return 1;
+    if (closed) { *final = 1; return 1; }
+    return 0;
+}
+
+static int has_room(cstage *c) {
+    for (int o = 0; o < c->n_out; o++)
+        if (c->out[o]->credits < c->bound[o]) return 0;
+    return 1;
+}
+
+static void finish_stage(crt *r, cstage *c) {
+    carp_fence();
+    for (int o = 0; o < c->n_out; o++) carp_amoadd(&c->out[o]->open, -1);
+    c->done = 1;
+    carp_fence();
+    if (carp_amoadd(&r->done_count, 1) == r->n - 1) r->end_ns = now_ns();
+}
+
+static int try_step(crt *r, cstage *c, int *buf, cworker *w) {
+    int final;
+    if (!has_work(r, c, &final, 1)) return 0;
+    struct carp_hio h;
+    memset(&h, 0, sizeof h);
+    h.s = c->s; h.pop = cpu_pop; h.rt = c;
+    int o, used = 0;
+    for (o = 0; o < c->n_out; o++) {
+        h.buf[o] = buf + used;
+        used += c->bound[o];
+        if (!carp_mpmc_reserve(c->out[o], c->bound[o])) break;
+    }
+    if (o < c->n_out) {
+        while (o-- > 0) carp_mpmc_unreserve(c->out[o], c->bound[o]);
+        return 0;
+    }
+    if (r->jitter && (rnd(&w->rng) & 7) == 0) sched_yield();
+    carp_io io = { .final = final, .pending = 0, .h = &h };
+    w->at = (int)(c - r->st) * 8 + AT_STEP;
+    carp_status st = c->step(c->s->host_state, &io);
+    w->at = (int)(c - r->st) * 8 + AT_COMMIT;
+    if (st == CARP_BLOCKED) {
+        for (o = 0; o < c->n_out; o++) carp_mpmc_unreserve(c->out[o], c->bound[o]);
+        w->at = -1;
+        return 0;
+    }
+    c->pending = io.pending;
+    for (o = 0; o < c->n_out; o++)
+        carp_mpmc_commit(c->out[o], h.buf[o], h.count[o], c->bound[o], c->cap[o]);
+    if (st == CARP_DONE) finish_stage(r, c);
+    carp_amoadd(&r->steps, 1);
+    w->at = -1;
+    return 1;
+}
+
+static void *worker(void *arg) {
+    cworker *w = arg;
+    crt *r = w->r;
+    self = w;
+    w->at = -1;
+    int *buf = malloc(sizeof(int) * (size_t)(r->buf_words ? r->buf_words : 1));
+    int idle = 0;
+    while (r->done_count < r->n && !r->stop) {
+        int ran = 0;
+        const int start = r->jitter ? (int)(rnd(&w->rng) % (uint64_t)r->n) : 0;
+        for (int pass = 0; pass < 2 && !ran; pass++)
+        for (int k = 0; k < r->n && !ran; k++) {
+            cstage *c = &r->st[(start + k) % r->n];
+            if (c->done || c->claim) continue;
+            int final;
+            if (!has_room(c) || !has_work(r, c, &final, pass ? 1 : c->batch)) continue;
+            if (carp_amoswap(&c->claim, 1)) continue;
+            if (!c->done) ran = try_step(r, c, buf, w);
+            carp_fence();
+            c->claim = 0;
+        }
+        // Threads may outnumber cores: an idle scan gives the CPU away.
+        if (ran) idle = 0;
+        else if (++idle >= 16) { sched_yield(); idle = 0; }
+        if (r->jitter && ran && (rnd(&w->rng) & 15) == 0) sched_yield();
+    }
+    free(buf);
+    return NULL;
+}
+
+static int env_int(const char *name, int dflt) {
+    const char *v = getenv(name);
+    return v && *v ? atoi(v) : dflt;
+}
+
+static void dump(carp_graph *g, crt *r, cworker *w, int threads) {
+    printf("carp_run (CPU): no step finished for %d s (deadlock); %d of %d stages done\n",
+           env_int("CARP_CPU_TIMEOUT", 5), r->done_count, r->n);
+    for (int i = 0; i < r->n; i++) {
+        cstage *c = &r->st[i];
+        printf("  stage %d %-16s done=%d pending=%d in=[", c->s->idx,
+               carp__host_kinds[c->s->kind].name, c->done, c->pending);
+        for (int k = 0; k < c->n_in; k++) printf("%sq%d", k ? " " : "", c->s->in[k]->idx);
+        printf("] out=[");
+        for (int k = 0; k < c->n_out; k++) printf("%sq%d/%d", k ? " " : "", c->s->out[k]->idx, c->bound[k]);
+        printf("]\n");
+    }
+    for (int q = 0; q < g->n_queues; q++) {
+        carp_mpmc *m = r->q[q];
+        printf("  q%d cap=%d ready=%d credits=%d open=%d tail=%d head=%d\n", q, m->cap, m->ready,
+               m->credits, m->open, m->tail, m->head);
+    }
+    static const char *const where[] = { "", "in a step", "in carp_pop", "committing" };
+    for (int t = 0; t < threads; t++)
+        if (w[t].at >= 0)
+            printf("  worker %d: stage %d (%s), %s\n", t, r->st[w[t].at / 8].s->idx,
+                   carp__host_kinds[r->st[w[t].at / 8].s->kind].name, where[w[t].at & 7]);
+    fflush(stdout);
+}
+
+carp_run_stats carp__run_cpu(carp_graph *g, carp_run_opts opts) {
+    carp_run_stats st = { 0 };
+    int order[CARP_MAX_STAGES];
+    if (!carp__check(g) || !carp__order_stages(g, order)) {
+        if (!g->error) carp__fail(g, "the graph has a cycle (R4: no progress guarantee)");
+        st.error = (uint32_t)-1;
+        return st;
+    }
+    int threads = env_int("CARP_CPU_WORKERS", opts.workers);
+    if (threads < 1) threads = CARP_TILES;
+    if (threads > MAX_THREADS) threads = MAX_THREADS;
+    const int timeout = env_int("CARP_CPU_TIMEOUT", 5);
+
+    crt *r = aligned_alloc(64, sizeof *r);
+    memset(r, 0, sizeof *r);
+    r->n = g->n_stages;
+    r->bulk = opts.bulk;
+    r->jitter = env_int("CARP_CPU_JITTER", 0);
+    r->st = aligned_alloc(64, sizeof(cstage) * (size_t)(g->n_stages ? g->n_stages : 1));
+    memset(r->st, 0, sizeof(cstage) * (size_t)(g->n_stages ? g->n_stages : 1));
+    for (int q = 0; q < g->n_queues; q++) {
+        carp_queue *cq = &g->queues[q];
+        size_t bytes = (carp_mpmc_bytes(cq->cap) + 63u) & ~(size_t)63u;
+        r->q[q] = aligned_alloc(64, bytes);
+        carp_mpmc_init(r->q[q], cq->cap);
+        r->q[q]->open = cq->producers;
+    }
+    for (int i = 0; i < g->n_stages; i++) {
+        carp_stage *s = &g->stages[order[i]];
+        cstage *c = &r->st[i];
+        uint32_t words = (s->state_bytes + 3) / 4;
+        free(s->host_state);
+        s->host_state = calloc(words ? words : 1, 4);
+        memcpy(s->host_state, s->init, s->state_bytes);
+        c->s = s;
+        c->step = (carp_status (*)(void *, carp_io *))carp__host_kinds[s->kind].fn;
+        c->n_in = s->n_in; c->n_out = s->n_out;
+        c->batch = s->batch > 1 ? s->batch : 1;
+        int used = 0;
+        for (int k = 0; k < s->n_in; k++) c->in[k] = r->q[s->in[k]->idx];
+        for (int k = 0; k < s->n_out; k++) {
+            c->out[k] = r->q[s->out[k]->idx];
+            c->bound[k] = s->bound[k];
+            c->cap[k] = s->out[k]->cap;
+            used += s->bound[k];
+        }
+        if (used > r->buf_words) r->buf_words = used;
+    }
+    g->ran_on_host = 1;
+    g->ran_cpu = 1;
+    carp__ran_on_host = 1;
+    carp_fence();
+
+    cworker w[MAX_THREADS];
+    const uint64_t seed = (uint64_t)env_int("CARP_CPU_SEED", 1);
+    const uint64_t c0 = now_ns();
+    for (int t = 0; t < threads; t++) {
+        w[t] = (cworker){ .r = r, .id = t, .rng = (seed * 0x9e3779b97f4a7c15ull) ^ (uint64_t)(t + 1) * 0xbf58476d1ce4e5b9ull };
+        if (!w[t].rng) w[t].rng = 1;
+        pthread_create(&w[t].th, NULL, worker, &w[t]);
+    }
+    // Watchdog: wait for the run, or for steps to stop finishing.
+    int last = -1;
+    uint64_t since = now_ns();
+    while (r->done_count < r->n) {
+        struct timespec ts = { 0, 2000000 };       // 2 ms
+        nanosleep(&ts, NULL);
+        const int s = r->steps;
+        if (s != last) { last = s; since = now_ns(); continue; }
+        if (now_ns() - since > (uint64_t)timeout * 1000000000u) {
+            r->stop = 1;
+            st.error = (uint32_t)-2;
+            break;
+        }
+    }
+    // A stopped worker leaves at its next scan; one stuck inside a step or a
+    // queue operation never does: report it and give up on the process.
+    for (int t = 0; t < threads; t++) {
+        if (!st.error) { pthread_join(w[t].th, NULL); continue; }
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_sec += 2;
+        if (pthread_timedjoin_np(w[t].th, NULL, &dl)) {
+            dump(g, r, w, threads);
+            printf("carp_run (CPU): worker %d did not stop (stuck in a step or a queue operation)\n", t);
+            carp__abort();
+        }
+    }
+    st.cycles = (st.error || !r->end_ns ? now_ns() : r->end_ns) - c0;
+    st.steps = (uint32_t)r->steps;
+    if (st.error) dump(g, r, w, threads);
+    for (int q = 0; q < g->n_queues; q++) {
+        g->queues[q].cpu_hwm = (uint32_t)r->q[q]->hwm;
+        free(r->q[q]);
+    }
+    free(r->st);
+    free(r);
+    return st;
+}
+
+#elif defined(CARP_PLATFORM_HB)
+/* ================================================================
+ * cuda-lite: several cells in simulation (milestone4.md 4.1)
+ * ================================================================ */
+// carp's host runtime for bsg_replicant (docs/planning/milestone4.md 4.1):
+// an x86 program drives the simulated multi-cell manycore through cuda-lite.
+//
+// The program's own main() is compiled as carp__user_main (carpcc --hb adds
+// -Dmain=carp__user_main); cuda-lite's declare_program_main calls
+// carp_hb_main, which loads the tile program on every cell, runs the
+// program, and turns carp_exit into a return.
+//
+// Memory: each cell gets one arena in its own DRAM, at a different EVA range
+// in every cell, so a carp_dptr alone says which cell it is in. Cell c's
+// arena is the top CELL_BYTES of a (c + 1) * CELL_BYTES allocation.
+// The lower half of an arena is for carp_alloc, the upper half for runs.
+// Queues between cells are in tile memory instead (see bridges below).
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <bsg_manycore_regression.h>
+#include <bsg_manycore_cuda.h>
+#include <bsg_manycore_loader.h>
+
+#ifndef CARP_HB_TG_X
+#define CARP_HB_TG_X 4             // the cell's tile group: all of a 4x2 pod
+#endif
+#ifndef CARP_HB_TG_Y
+#define CARP_HB_TG_Y 2
+#endif
+#define CARP_HB_WORKERS (CARP_HB_TG_X * CARP_HB_TG_Y)
+#define CELL_BYTES (64u << 20)
+#define BUF_BYTES  (CELL_BYTES / 2)
+#define MAX_CELLS 16
+#define CARP_BRIDGE_BYTES (4u * CARP_BRIDGE_WORDS)
+
+int carp__ran_on_host;
+int carp__user_main(void);
+
+static hb_mc_device_t dev;
+static jmp_buf exit_jb;
+static int exit_code;
+
+void carp__puts(const char *s) { fputs(s, stdout); fflush(stdout); }
+void carp__abort(void) { exit_code = 1; longjmp(exit_jb, 1); }
+
+/* ------------------------------------------------------------ cells */
+
+typedef struct { uint32_t base, buf_next, run_next; } cell_t;
+static cell_t cells[MAX_CELLS];
+static int n_cells;
+
+static void hb_check(int r, const char *what) {
+    if (r != HB_MC_SUCCESS) {
+        fprintf(stdout, "carp/hb: %s failed: %s\n", what, hb_mc_strerror(r));
+        carp__abort();
+    }
+}
+
+static cell_t *cell(int c) {
+    if (c < 0 || c >= n_cells) { fprintf(stdout, "carp/hb: no cell %d\n", c); carp__abort(); }
+    cell_t *k = &cells[c];
+    if (!k->base) {
+        hb_mc_eva_t eva;
+        hb_check(hb_mc_device_pod_malloc(&dev, c, (uint32_t)(c + 1) * CELL_BYTES, &eva), "pod_malloc");
+        k->base = (uint32_t)eva + (uint32_t)c * CELL_BYTES;
+        k->buf_next = k->base;
+        k->run_next = k->base + BUF_BYTES;
+    }
+    return k;
+}
+
+// The cell whose arena holds d.
+static int cell_of(carp_dptr d) {
+    for (int c = 0; c < n_cells; c++)
+        if (cells[c].base && d - cells[c].base < CELL_BYTES) return c;
+    fprintf(stdout, "carp/hb: 0x%08x is in no cell's arena\n", d);
+    carp__abort();
+}
+
+int carp_cells(void) { return n_cells; }
+
+/* ------------------------------------------------------------ buffers */
+
+typedef struct { uint32_t d, bytes; void *host; } buffer;
+static buffer bufs[256];
+static int n_bufs;
+
+carp_dptr carp_alloc_in(int c, uint32_t bytes) {
+    cell_t *k = cell(c);
+    uint32_t d = (k->buf_next + 127u) & ~127u;
+    if (n_bufs == 256 || d + bytes > k->base + BUF_BYTES) {
+        carp__puts("carp_alloc: out of buffer space\n");
+        carp__abort();
+    }
+    k->buf_next = d + bytes;
+    bufs[n_bufs++] = (buffer){ d, bytes, NULL };
+    return d;
+}
+carp_dptr carp_alloc(uint32_t bytes) { return carp_alloc_in(0, bytes); }
+
+static buffer *find(carp_dptr d) {
+    for (int i = 0; i < n_bufs; i++)
+        if (d >= bufs[i].d && d - bufs[i].d < bufs[i].bytes) return &bufs[i];
+    return NULL;
+}
+
+static void dev_write(carp_dptr d, const void *src, uint32_t bytes) {
+    if (bytes) hb_check(hb_mc_device_pod_memcpy_to_device(&dev, cell_of(d), d, src, bytes), "memcpy_to_device");
+}
+static void dev_read(void *dst, carp_dptr d, uint32_t bytes) {
+    if (bytes) hb_check(hb_mc_device_pod_memcpy_to_host(&dev, cell_of(d), dst, d, bytes), "memcpy_to_host");
+}
+
+// carp_run_host's copy of a buffer, made on first use.
+void *carp__host_ptr(carp_dptr d) {
+    buffer *b = find(d);
+    if (!b) { carp__puts("carp_ptr: not a carp_alloc address\n"); carp__abort(); }
+    if (!b->host) {
+        b->host = malloc(b->bytes ? b->bytes : 1);
+        dev_read(b->host, b->d, b->bytes);
+    }
+    return (uint8_t *)b->host + (d - b->d);
+}
+void *carp_ptr(carp_dptr d) { return carp__host_ptr(d); }
+
+void carp_write(carp_dptr d, const void *src, uint32_t bytes) {
+    buffer *b = find(d);
+    if (b && b->host) memcpy((uint8_t *)b->host + (d - b->d), src, bytes);
+    dev_write(d, src, bytes);
+}
+
+void carp_read(void *dst, carp_dptr d, uint32_t bytes) {
+    buffer *b = find(d);
+    if (carp__ran_on_host && b && b->host) { memcpy(dst, (uint8_t *)b->host + (d - b->d), bytes); return; }
+    dev_read(dst, d, bytes);
+}
+
+/* ------------------------------------------------------------ bridges */
+
+// A queue whose producers and consumer are in different cells becomes a
+// bridge (the tiles' bridges): in each producer cell p, the producers
+// write a queue q_p in p's DRAM, and a send stage moves whole commits into a
+// ring in the DMEM of a tile in the consumer's cell C; a recv stage in C
+// moves them into q, in C's DRAM. Rings live in carp_bridge_arena
+// (the tiles' main) and are named by global address {01, y[7], x[7], byte[16]}
+// (bsg_manycore_arch.h:35-40), which reaches any tile from any cell.
+static uint32_t arena_local;            // carp_bridge_arena's DMEM address
+typedef struct { uint32_t next[64]; } arena_use;   // bytes used per tile
+static arena_use arena[MAX_CELLS];
+#define RING_BYTES (4u * (8u + CARP_RING_WORDS))
+
+static void tile_xy(int c, int t, int *gx, int *gy) {
+    const hb_mc_config_t *cfg = hb_mc_manycore_get_config(dev.mc);
+    hb_mc_coordinate_t og = hb_mc_config_pod_vcore_origin(cfg, dev.pods[c].pod_coord);
+    *gx = hb_mc_coordinate_get_x(og) + t % CARP_HB_TG_X;
+    *gy = hb_mc_coordinate_get_y(og) + t / CARP_HB_TG_X;
+}
+
+static uint32_t global_addr(int gx, int gy, uint32_t local) {
+    return (1u << 30) | ((uint32_t)gy << 23) | ((uint32_t)gx << 16) | (local & 0xffffu);
+}
+static hb_mc_npa_t global_npa(uint32_t a) {
+    return hb_mc_npa_from_x_y((a >> 16) & 0x7f, (a >> 23) & 0x7f, a & 0xffffu);
+}
+
+// A ring in some tile of cell c, round robin, its header zeroed; 0 if no tile has room.
+static uint32_t ring_new(int c) {
+    static int rr[MAX_CELLS];
+    for (int k = 0; k < CARP_HB_WORKERS; k++) {
+        int t = (rr[c] + k) % CARP_HB_WORKERS;
+        uint32_t off = arena[c].next[t];
+        if (off + RING_BYTES <= CARP_BRIDGE_BYTES) {
+            arena[c].next[t] = off + RING_BYTES;
+            rr[c] = (t + 1) % CARP_HB_WORKERS;
+            int gx, gy;
+            tile_xy(c, t, &gx, &gy);
+            uint32_t a = global_addr(gx, gy, arena_local + off);
+            uint32_t hdr[8] = { 0 };
+            hb_mc_npa_t npa = global_npa(a);
+            hb_check(hb_mc_manycore_write_mem(dev.mc, &npa, hdr, sizeof hdr), "ring header write");
+            return a;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------ runs */
+
+static uint32_t run_alloc(int c, uint32_t bytes, uint32_t align) {
+    cell_t *k = cell(c);
+    uint32_t p = (k->run_next + align - 1) & ~(align - 1);
+    if (p + bytes > k->base + CELL_BYTES) { carp__puts("carp_run: the graph doesn't fit in the run heap\n"); carp__abort(); }
+    k->run_next = p + bytes;
+    return p;
+}
+
+static carp_run_stats run_fail(carp_graph *g, const char *msg) {
+    carp__fail(g, msg);
+    return (carp_run_stats){ .error = (uint32_t)-1 };
+}
+
+// The queues and stage instances one run lays out: the graph's own, plus
+// each bridge's q_p queues and send/recv stages.
+typedef struct { uint32_t eva, cap, producers; int cell; } vqueue;
+typedef struct { carp_desc_stage d; uint32_t state_bytes; const void *init; carp_stage *src; } vstage;
+
+// Each cell that has stages gets a descriptor of its own stage instances
+// (downstream first: sends, the graph's stages in order, recvs) and the
+// whole queue table, of which it initializes the queues in its own DRAM.
+// All cells are launched at once.
+carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
+    carp_run_stats st = { 0 };
+    int order[CARP_MAX_STAGES];
+    if (!carp__check(g) || !carp__order_stages(g, order)) {
+        if (!g->error) carp__fail(g, "the graph has a cycle (R4: no progress guarantee)");
+        st.error = (uint32_t)-1;
+        return st;
+    }
+    if (opts.workers < 1 || opts.workers > CARP_HB_WORKERS) opts.workers = CARP_HB_WORKERS;
+    g->ran_on_host = 0;
+    carp__ran_on_host = 0;
+
+    // Each queue lives in its consumers' cell (or, with none, its first producer's).
+    int qcell[CARP_MAX_QUEUES], used[MAX_CELLS] = { 0 };
+    int pc[CARP_MAX_QUEUES][MAX_CELLS];
+    memset(pc, 0, sizeof pc);
+    for (int q = 0; q < g->n_queues; q++) qcell[q] = -1;
+    for (int i = 0; i < g->n_stages; i++) {
+        carp_stage *s = &g->stages[i];
+        if (s->cell >= n_cells) return run_fail(g, "carp_run: a stage is placed in a cell this machine lacks");
+        used[s->cell] = 1;
+        for (int j = 0; j < s->n_in; j++) {
+            int q = s->in[j]->idx;
+            if (qcell[q] >= 0 && qcell[q] != s->cell) return run_fail(g, "carp_run: a queue's consumers are in different cells");
+            qcell[q] = s->cell;
+        }
+    }
+    for (int i = 0; i < g->n_stages; i++) {
+        carp_stage *s = &g->stages[i];
+        for (int j = 0; j < s->n_out; j++) {
+            int q = s->out[j]->idx;
+            if (qcell[q] < 0) qcell[q] = s->cell;
+            pc[q][s->cell]++;
+            if (qcell[q] != s->cell && s->bound[j] > (int)CARP_BRIDGE_MAX_BATCH)
+                return run_fail(g, "carp_run: a bound on a queue between cells is over CARP_BRIDGE_MAX_BATCH");
+        }
+    }
+    for (int c = 0; c < n_cells; c++) {
+        if (!used[c]) continue;
+        cell_t *k = cell(c);
+        k->run_next = k->base + BUF_BYTES;      // each run reuses the run heap
+        memset(&arena[c], 0, sizeof arena[c]);
+    }
+
+    // The queue table: the graph's queues, then one q_p per (bridged queue, producer cell).
+    static vqueue vq[CARP_MAX_QUEUES];
+    static vstage vs[MAX_CELLS][CARP_MAX_STAGES];
+    static carp_send_state sends[CARP_MAX_QUEUES];
+    static carp_recv_state recvs[CARP_MAX_QUEUES];
+    int nvq = g->n_queues, nvs[MAX_CELLS] = { 0 }, nb = 0;
+    int remap[CARP_MAX_QUEUES][MAX_CELLS];
+    vstage recv_list[MAX_CELLS][CARP_MAX_STAGES];
+    int nrecv[MAX_CELLS] = { 0 };
+    for (int q = 0; q < g->n_queues; q++) {
+        carp_queue *cq = &g->queues[q];
+        int C = qcell[q] < 0 ? 0 : qcell[q], producers = pc[q][C];
+        for (int p = 0; p < n_cells; p++) {
+            remap[q][p] = q;
+            if (p == C || !pc[q][p]) continue;
+            if (opts.bulk) return run_fail(g, "carp_run: bulk mode can't run queues between cells");
+            if (cq->cap < (int)CARP_BRIDGE_MAX_BATCH) return run_fail(g, "carp_run: a queue between cells needs a capacity of at least CARP_BRIDGE_MAX_BATCH");
+            if (nvq == CARP_MAX_QUEUES) return run_fail(g, "carp_run: too many queues with the bridges' added");
+            if (nvs[p] == CARP_MAX_STAGES || nrecv[C] == CARP_MAX_STAGES) return run_fail(g, "carp_run: too many stages in a cell with the bridges' added");
+            uint32_t ring = ring_new(C);
+            if (!ring) return run_fail(g, "carp_run: no tile memory left for a bridge ring");
+            int qp = nvq++;
+            vq[qp] = (vqueue){ 0, CARP_BRIDGE_MAX_BATCH, (uint32_t)pc[q][p], p };
+            remap[q][p] = qp;
+            producers++;
+            sends[nb] = (carp_send_state){ ring, CARP_RING_WORDS, 0, 0 };
+            recvs[nb] = (carp_recv_state){ ring, CARP_RING_WORDS, 0, 0 };
+            vstage *sv = &vs[p][nvs[p]++];
+            *sv = (vstage){ .d = { .kind = CARP_KIND_SEND, .n_in = 1, .in = { (uint32_t)qp } },
+                            .state_bytes = sizeof sends[nb], .init = &sends[nb] };
+            vstage *rv = &recv_list[C][nrecv[C]++];
+            *rv = (vstage){ .d = { .kind = CARP_KIND_RECV, .n_out = 1, .out = { (uint32_t)q },
+                                   .bound = { CARP_BRIDGE_MAX_BATCH } },
+                            .state_bytes = sizeof recvs[nb], .init = &recvs[nb] };
+            nb++;
+            used[C] = used[p] = 1;
+        }
+        vq[q] = (vqueue){ 0, (uint32_t)cq->cap, (uint32_t)producers, C };
+    }
+    // The graph's stages, then the recvs, per cell.
+    for (int i = 0; i < g->n_stages; i++) {
+        carp_stage *s = &g->stages[order[i]];
+        int c = s->cell;
+        if (nvs[c] == CARP_MAX_STAGES) return run_fail(g, "carp_run: too many stages in a cell with the bridges' added");
+        vstage *v = &vs[c][nvs[c]++];
+        *v = (vstage){ .d = { .kind = (uint32_t)s->kind, .n_in = (uint32_t)s->n_in, .n_out = (uint32_t)s->n_out,
+                              .batch = (uint32_t)s->batch },
+                       .state_bytes = s->state_bytes, .init = s->init, .src = s };
+        for (int j = 0; j < s->n_in; j++) v->d.in[j] = (uint32_t)s->in[j]->idx;
+        for (int j = 0; j < s->n_out; j++) {
+            v->d.out[j] = (uint32_t)remap[s->out[j]->idx][c];
+            v->d.bound[j] = (uint32_t)s->bound[j];
+        }
+    }
+    for (int c = 0; c < n_cells; c++)
+        for (int k = 0; k < nrecv[c]; k++) {
+            if (nvs[c] == CARP_MAX_STAGES) return run_fail(g, "carp_run: too many stages in a cell with the bridges' added");
+            vs[c][nvs[c]++] = recv_list[c][k];
+        }
+
+    for (int q = 0; q < nvq; q++) vq[q].eva = run_alloc(vq[q].cell, carp_mpmc_bytes_rv32(vq[q].cap), 128);
+    for (int q = 0; q < g->n_queues; q++) g->queues[q].eva = vq[q].eva;
+
+    static carp_desc d[MAX_CELLS];
+    uint32_t desc_eva[MAX_CELLS];
+    hb_mc_pod_id_t podv[MAX_CELLS];
+    int npods = 0;
+    for (int c = 0; c < n_cells; c++) {
+        if (!used[c]) continue;
+        carp_desc *dc = &d[c];
+        memset(dc, 0, sizeof *dc);
+        desc_eva[c] = run_alloc(c, sizeof *dc, 128);
+        dc->magic = CARP_DESC_MAGIC;
+        dc->n_queues = (uint32_t)nvq;
+        dc->bulk = (uint32_t)opts.bulk;
+        dc->workers = (uint32_t)opts.workers;
+        dc->done_count = run_alloc(c, 32, 32);
+        for (int q = 0; q < nvq; q++)
+            dc->q[q] = (carp_desc_queue){ vq[q].eva, vq[q].cap, vq[q].producers, (uint32_t)(vq[q].cell == c) };
+        for (int i = 0; i < nvs[c]; i++) {
+            vstage *v = &vs[c][i];
+            uint32_t eva = run_alloc(c, v->state_bytes ? v->state_bytes : 4, 128);
+            if (v->src) v->src->state_eva = eva;
+            dev_write(eva, v->init, v->state_bytes);
+            dc->s[i] = v->d;
+            dc->s[i].state = eva;
+        }
+        dc->n_stages = (uint32_t)nvs[c];
+        dc->rt_stages = run_alloc(c, CARP_RT_STAGE_BYTES * (nvs[c] ? nvs[c] : 1), 128);
+        dev_write(desc_eva[c], dc, sizeof *dc);
+        hb_mc_dimension_t grid = { .x = 1, .y = 1 }, tg = { .x = CARP_HB_TG_X, .y = CARP_HB_TG_Y };
+        uint32_t argv[1] = { desc_eva[c] };
+        hb_check(hb_mc_device_pod_kernel_enqueue(&dev, c, grid, tg, "carp_kernel", 1, argv), "kernel_enqueue");
+        podv[npods++] = c;
+    }
+
+    uint64_t c0 = carp_cycles();
+    hb_check(hb_mc_device_podv_kernels_execute(&dev, podv, npods), "kernels_execute");
+    st.cycles = carp_cycles() - c0;
+
+    for (int i = 0; i < npods; i++) {
+        int c = podv[i];
+        dev_read(&d[c], desc_eva[c], sizeof d[c]);
+        if (d[c].error) st.error = d[c].error;
+        st.steps += d[c].steps;
+    }
+    return st;
+}
+
+void carp_state_read(carp_stage *s, void *dst, uint32_t bytes) {
+    if (s->g->ran_on_host) { memcpy(dst, s->host_state, bytes); return; }
+    dev_read(dst, s->state_eva, bytes);
+}
+
+uint32_t carp__hq_hwm(struct carp_hq *hq);
+uint32_t carp_queue_hwm(carp_queue *q) {
+    if (q->g->ran_on_host) return carp__hq_hwm(q->hq);
+    uint32_t v;
+    dev_read(&v, q->eva + CARP_MPMC_HWM_OFFSET, 4);
+    return v;
+}
+
+void carp_stop(void) {}
+void carp_print(const char *s) { carp__puts(s); }
+void carp_print_u(uint64_t v) { printf("%llu", (unsigned long long)v); fflush(stdout); }
+void carp_print_fix(uint64_t v, uint64_t d) {
+    if (!d) d = 1;
+    const uint64_t c = (v * 100 + d / 2) / d;    // as carp_bp_putfix
+    printf("%llu.%02llu", (unsigned long long)(c / 100), (unsigned long long)(c % 100));
+    fflush(stdout);
+}
+// Manycore clock cycles (the simulator's cycle counter).
+uint64_t carp_cycles(void) {
+    uint64_t t = 0;
+    hb_mc_manycore_get_cycle(dev.mc, &t);
+    return t;
+}
+void carp_exit(int code) { exit_code = code ? 1 : 0; longjmp(exit_jb, 1); }
+
+/* ------------------------------------------------------------ main */
+
+static int carp_hb_main(int argc, char **argv) {
+    struct arguments_path args = { NULL, NULL };
+    int r = argp_parse(&argp_path, argc, argv, 0, 0, &args);
+    if (r != HB_MC_SUCCESS) return r;
+    r = hb_mc_device_init(&dev, args.name, HB_MC_DEVICE_ID);
+    if (r != HB_MC_SUCCESS) return r;
+    n_cells = dev.num_pods < MAX_CELLS ? dev.num_pods : MAX_CELLS;
+    if (setjmp(exit_jb) == 0) {
+        hb_mc_pod_id_t pod;
+        hb_mc_device_foreach_pod_id(&dev, pod)
+            hb_check(hb_mc_device_pod_program_init(&dev, pod, args.path), "program_init");
+        unsigned char *bin;
+        size_t sz;
+        hb_mc_eva_t eva;
+        hb_check(hb_mc_loader_read_program_file(args.path, &bin, &sz), "read_program_file");
+        hb_check(hb_mc_loader_symbol_to_eva(bin, sz, "carp_bridge_arena", &eva), "symbol carp_bridge_arena");
+        arena_local = (uint32_t)eva;
+        free(bin);
+        exit_code = carp__user_main() ? 1 : 0;
+    }
+    hb_mc_pod_id_t pod;
+    hb_mc_device_foreach_pod_id(&dev, pod)
+        if (hb_mc_device_pod_program_finish(&dev, pod) != HB_MC_SUCCESS) exit_code = 1;
+    if (hb_mc_device_finish(&dev) != HB_MC_SUCCESS) exit_code = 1;
+    return exit_code ? HB_MC_FAIL : HB_MC_SUCCESS;
+}
+
+declare_program_main("carp", carp_hb_main);
+#else
+#error "carp.h: no host platform (CARP_PLATFORM_BP, _X86 or _HB)"
+#endif
+
+#endif /* a host */
+#endif /* CARP_IMPLEMENTATION */

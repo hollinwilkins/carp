@@ -14,7 +14,7 @@
 // right, phases 1-4 show two latencies (north row near tile (0,0)'s row,
 // south row farther) and x0 < x1 within a row.
 #include "bench.h"
-#include "prim.h"
+#include "carp.h"
 
 #ifndef N_ITERS
 #define N_ITERS 20000

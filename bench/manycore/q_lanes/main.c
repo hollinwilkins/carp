@@ -5,8 +5,7 @@
 // when all are empty. Phase 0: all three producers; phase 1: one producer
 // (for comparison). Result p: the consumer's sum.
 #include "bench.h"
-#include "carp_queue.h"
-#include "carp_sync.h"
+#include "carp.h"
 
 #ifndef N_ITEMS
 #define N_ITEMS 65536

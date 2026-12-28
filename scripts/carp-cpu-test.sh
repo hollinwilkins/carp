@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# carp's tests on the CPU runtime (carp/host/x86/carp_cpu.c, bringup.md B27):
+# carp's tests on the CPU runtime (carp.h, x86; bringup.md B27):
 # each test built for x86, run once as written (1-4 workers), then with
 # CARP_CPU_JITTER for several seeds and 2, 3 and 8 threads.
 #

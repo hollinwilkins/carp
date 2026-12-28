@@ -5,7 +5,6 @@
 // accumulators against a reference computed here.
 #include <string.h>
 #include "carp.h"
-#include "carp_bp.h"
 #include "g1.h"
 
 #define N_IDS 4096

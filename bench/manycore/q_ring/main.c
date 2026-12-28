@@ -4,8 +4,7 @@
 // consumer sums them (result 0x1400+4p must be N(N-1)/2 mod 2^32).
 // cycles/op = cycles per item, start at the producer, end at the consumer.
 #include "bench.h"
-#include "carp_queue.h"
-#include "carp_sync.h"
+#include "carp.h"
 
 #ifndef N_ITEMS
 #define N_ITEMS 65536

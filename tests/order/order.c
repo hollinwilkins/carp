@@ -1,4 +1,4 @@
-// carp_order.h's joins (docs/research/r15-ordered-queues.md, plan step 1).
+// carp.h's ordered joins (docs/research/r15-ordered-queues.md, plan step 1).
 //
 // Graph S (monoid join, exclusive scan):
 //   prod[NP] --(ticket, value)--> scan --(ticket, prefix)--> check
@@ -15,7 +15,6 @@
 // younger, so tickets finish out of order on any scheduler, one worker
 // included. check and ccheck compare with the sequential result.
 #include "carp.h"
-#include "carp_order.h"
 #include "order_monoid.h"
 
 #ifndef N_TICKETS

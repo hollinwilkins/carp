@@ -3,7 +3,7 @@
 // Phases 0-3: resume, S = 16, 64, 256, 1024. Phases 4-7: park, same sizes.
 // The copy loop is unrolled by 4 so the remote loads overlap. ops = copies.
 #include "bench.h"
-#include "prim.h"
+#include "carp.h"
 
 #ifndef N_ITERS
 #define N_ITERS 2000

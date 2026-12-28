@@ -8,7 +8,7 @@
 // 30 set makes the tile first count words at CARP_HEAP_BASE + 1024 that are
 // not ~i (BlackParrot wrote them) into carp_mbox[3].
 #include "bench.h"
-#include "prim.h"
+#include "carp.h"
 
 volatile int carp_mbox[8];
 

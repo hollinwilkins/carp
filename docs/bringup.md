@@ -1466,3 +1466,71 @@ Board, 4 workers, cycles (millions):
 - "starved" (pool takes refused) drops to 0 at 4×4 with blocks: smaller
   tickets keep each geom's chunk demand small, so younger geoms rarely run
   out of pool.
+
+## carp in one header (2026-12-28)
+
+#### B29. carp.h, laid out like koicc's koi.h (*from user*)
+
+The request: carp's runtime as a single-header source file, structured as
+koicc and koivg structure theirs. koicc's `koi.h` is the model: a long
+comment on usage and keywords, the public API inside the include guard,
+then the runtime after `#ifdef KOI_IMPLEMENTATION` in `/* ==== */` banner
+sections with a `#ifdef` per backend, and `runtime/koi.c` is just the define
+and the include.
+
+- **`carp/carp.h` is the whole C side** (about 3,080 lines). It replaces
+  `carp/include/` (carp.h, carp_desc.h, carp_order.h), `carp/device/`
+  (prim.h, carp_queue.h, carp_sync.h, carp_runtime.h, worker.c,
+  carp_main.c, carp_bridge.c) and `carp/host/` (carp_host_internal.h,
+  carp_graph.c, carp_emu.c, carp_deep.c, bp/carp_bp.h, bp/carp_host.c,
+  x86/carp_x86.c, x86/carp_cpu.c, hb/carp_hb.c). The code moved
+  unchanged, apart from what's listed below. `carp/carp.c` is
+  `#define CARP_IMPLEMENTATION` plus `#include "carp.h"`. The plugin and
+  carpcc stay separate tools.
+- **Layout.** The public part: Platform, Keywords, the descriptor, the tile
+  primitives and queues (tiles, and x86's implementation), the step API
+  (tiles or host), shared words, the host API, ordered queues, and the
+  BlackParrot helpers. The implementation: tiles (worker loop, bridges,
+  main), then the host (graph objects, building a graph, `carp_run_host`,
+  deep calls), then the platform: BlackParrot, x86 (buffers, then the CPU
+  runtime) or cuda-lite.
+- **Platforms come from the target.** RV32 means the tiles (`CARP__TILE`),
+  RV64 means `CARP_PLATFORM_BP`, and x86-64 or AArch64 means
+  `CARP_PLATFORM_X86`. carpcc's `--hb` build sets `CARP_PLATFORM_HB`,
+  since it's x86 too. x86's implementation defines `CARP_CPU`,
+  `CARP_STATS` and `_GNU_SOURCE` before any include, as carp_cpu.c did. A
+  program that includes carp.h still sees what it saw before: on a host,
+  no tile primitives or queues.
+- **The tiles' implementation is built as separate objects.** carp.c is
+  compiled with `CARP_IMPL_WORKER` into `carp_worker.o` and with
+  `CARP_IMPL_MAIN` into `carp_main.o`; under `--hb` it is also compiled
+  with `CARP_IMPL_BRIDGE`. The link order stays worker loop, then stages,
+  then cold code, which B18's I-cache layout depends on. With none of
+  these macros defined, carp.c builds every part. bench.mk has the two
+  rules (Makefile.builddefs' `%.o` recipe plus the define). `--hb` writes
+  one-line wrappers (`carp_worker.c` and the rest, plus `carp_host.c`)
+  because replicant's makefiles build each object from a `.c` of the same
+  name.
+- **Renamed:** carp_deep.c's static `find` and `find_locked` became
+  `deep_find` and `deep_find_locked`, because the BlackParrot and cuda-lite
+  hosts define their own `find` and everything is now one translation
+  unit. carp_runtime.h's copy of the `carp_status` enum is gone; it is
+  declared once for both sides. Comments that named another file now name
+  its section. Docs written before B29 still cite the old paths; the list
+  of replaced files above maps each one to its section.
+- **Checked:**
+  - Tile code is byte-identical (`.text` and `.text.dram`, objcopy and
+    cmp) for g1_carp, order, yield, kvg and kvg2 (ORDER=1, CURVES=16), for
+    every hand-written tile program (g1, g1_api, g1_bp, bp_mmio, deadlock
+    and the nine microbenchmarks), and for the `--hb` kernel. So the
+    I-cache layout and every board timing so far still hold.
+  - The tile symbol maps (`nm -n -S`) are identical.
+  - BlackParrot's ELF differs only in what one translation unit changes:
+    a few small functions are now inlined (`carp_cycles`, `carp__hq_hwm`,
+    `carp_cells`), and the deep-call statics appear because BlackParrot
+    now links them.
+  - The cuda-lite host objects need the same external symbols as before.
+  - `scripts/carp-cpu-test.sh` passes (SEEDS=2), and so does
+    `tests/plugin/run.sh`.
+  - Not run yet: a board smoke test of the new BlackParrot ELF. The KV260
+    was unreachable on 2026-12-28 ("No route to host").

@@ -4,7 +4,7 @@
 // poll tile 0's done word every ~256 cycles. Prints the cycles from the
 // first command store to seeing done, per phase and per sub-item, and
 // checks the tiles' error counts. CARP_MBOX comes from mbox.h.
-#include "carp_bp.h"
+#include "carp.h"
 #include "mbox.h"
 
 #define MB(i) (CARP_MBOX + 4 * (i))

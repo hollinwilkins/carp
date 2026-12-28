@@ -65,8 +65,8 @@ hb_prebuild_bp() {
     # shellcheck disable=SC2086
     "$bin/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d \
         --specs=dramfs.specs --specs=perch.specs -ffunction-sections -Wl,--gc-sections \
-        -I"$out/$bp" -I"$HB_REPO/carp/host/bp" -I"$HB_REPO/carp/host" -I"$HB_REPO/carp/include" -I"$src" $flags \
-        -o "$out/$bp.riscv" "$src"/*.c "$HB_REPO"/carp/host/*.c "$HB_REPO"/carp/host/bp/*.c 2>&1 | grep -v "RWX permissions" >&2 || true
+        -I"$out/$bp" -I"$HB_REPO/carp" -I"$src" $flags \
+        -o "$out/$bp.riscv" "$src"/*.c "$HB_REPO"/carp/carp.c 2>&1 | grep -v "RWX permissions" >&2 || true
     [[ -f "$out/$bp.riscv" ]] || { echo "bp build failed: $src" >&2; return 1; }
     echo "$out"
 }

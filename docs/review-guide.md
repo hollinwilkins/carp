@@ -19,15 +19,17 @@ The guide reads in order of risk: the parts where a bug costs the most come firs
 
 ## 1. Reading order
 
+carp's C side is one file, `carp/carp.h` (bringup.md B29). The tables below name its sections, which start with `/* ==== */` banners; the line counts are the sections'.
+
 ### 1.1 The runtime core: read every line (~1,000 lines)
 
-| File | Lines | What it is | What to check |
+| carp.h section | Lines | What it is | What to check |
 |---|---|---|---|
-| `carp/device/carp_queue.h` | 239 | Q1 ring, Q3 MPMC (credits, tickets, per-slot sequence words), Q4 counter | The Q3 protocol: the free mark and the producer wait added in cb764d5 (bringup.md B27). Every `fence`. That `ready` stays a correct count while consumers overshoot and refund. |
-| `carp/device/worker.c` | 134 | The scan, claim, step and commit loop | Claim and release (`amoswap`, fence, store 0). `has_work`'s "open before ready" ordering. The `pending` and `final` rules. Undoing reservations on `CARP_BLOCKED`. |
-| `carp/device/carp_runtime.h` | 83 | `carp_io`, the stage descriptor, the step API | Field layout against `carp_desc.h`'s `_Static_assert`s. |
-| `carp/device/carp_main.c` | 282 | Tile setup; `carp_deep_call`/`carp_yield` in RV32 assembly | The context layout (216 bytes) and the callee-saved set, fs0–fs11 included. Why it sits in `.text.carp_deep` (B18). |
-| `carp/include/carp_order.h` | 238 | Tickets, the chunk pool, the concatenation join, `CARP_MJOIN_DEFINE` | The pool's single-freer ring. The reserve (`keep`) and why the head ticket can always take a chunk. The monoid join's two combines per insert, with no inverse. |
+| Queues | 239 | Q1 ring, Q3 MPMC (credits, tickets, per-slot sequence words), Q4 counter | The Q3 protocol: the free mark and the producer wait added in cb764d5 (bringup.md B27). Every `fence`. That `ready` stays a correct count while consumers overshoot and refund. |
+| Tiles: the worker loop | 134 | The scan, claim, step and commit loop | Claim and release (`amoswap`, fence, store 0). `has_work`'s "open before ready" ordering. The `pending` and `final` rules. Undoing reservations on `CARP_BLOCKED`. |
+| The step API on the tiles | 83 | `carp_io`, the stage descriptor, the step API | Field layout against the descriptor's `_Static_assert`s (in the tiles' main). |
+| Tiles: main, setup, carp_deep_call and carp_yield | 282 | Tile setup; `carp_deep_call`/`carp_yield` in RV32 assembly | The context layout (216 bytes) and the callee-saved set, fs0–fs11 included. Why it sits in `.text.carp_deep` (B18). |
+| Ordered queues | 238 | Tickets, the chunk pool, the concatenation join, `CARP_MJOIN_DEFINE` | The pool's single-freer ring. The reserve (`keep`) and why the head ticket can always take a chunk. The monoid join's two combines per insert, with no inverse. |
 
 These are the pieces whose bugs don't show on four tiles. B27's Q3 bug was in this layer and survived M1 to M5.
 
@@ -37,22 +39,22 @@ These are the pieces whose bugs don't show on four tiles. B27's Q3 bug was in th
 |---|---|---|
 | `carp/plugin/carp_plugin.cpp` | 389 | The Clang plugin. It checks the device rules (no recursion, no function pointers, no unmarked mutable globals, no host calls), blanks host code for the tile file, and writes the stage tables and the call graph. |
 | `carp/driver/carpcc` | 175 | The build. It runs the plugin, the tile build (bench.mk), the BlackParrot build and the optional x86 and `--hb` builds. |
-| `carp/include/carp.h`, `carp_desc.h` | 222 | One header, two sides: `__riscv_xlen == 32` picks the tile branch. |
+| `carp/carp.h`: the top comment, Platform, Keywords, the descriptor, the host API | 222 | One header for every side: `__riscv_xlen == 32` picks the tiles, and the target or `CARP_PLATFORM_*` picks a host. |
 | `carp/driver/carp-stack.py` | 52 | Stack depth per stage and per deep call, from GCC's `-fstack-usage` and the plugin's call graph. |
 
 What to judge here: whether the single-source model holds up. Each stage body is compiled twice, once for the tiles and once for the host, against two different `carp_io` implementations. Keeping those two in step relies on the FP flags and on care.
 
 ### 1.3 Host runtimes: three of them (~1,400 lines)
 
-| File | Lines | Runs a graph on |
+| carp.h section | Lines | Runs a graph on |
 |---|---|---|
-| `carp/host/bp/carp_host.c` | 196 | The board. BlackParrot writes the descriptor, and the tiles run it through their mailboxes. |
-| `carp/host/hb/carp_hb.c` | 422 | Several cells in simulation. An x86 host over cuda-lite splits cross-cell queues into send, ring and recv (M4). |
-| `carp/host/x86/carp_cpu.c` | 313 | The workstation, on threads: worker.c's loop over the real Q3 code, with a watchdog and jitter (B27). |
-| `carp/host/carp_emu.c` | 113 | The workstation or BlackParrot, on one thread (`carp_run_host`). |
-| `carp/host/carp_graph.c`, `carp_deep.c`, `carp_x86.c` | 367 | Building and checking a graph; host deep calls (ucontext); x86 buffers. |
+| BlackParrot: carp_run on the board's tiles | 196 | The board. BlackParrot writes the descriptor, and the tiles run it through their mailboxes. |
+| cuda-lite: several cells in simulation | 422 | Several cells in simulation. An x86 host over cuda-lite splits cross-cell queues into send, ring and recv (M4). |
+| x86: the CPU runtime | 313 | The workstation, on threads: the tiles' worker loop over the real Q3 code, with a watchdog and jitter (B27). |
+| Host: carp_run_host, one thread | 113 | The workstation or BlackParrot, on one thread (`carp_run_host`). |
+| Host: graph objects, building a graph, deep calls; x86: buffers | 367 | Building and checking a graph; host deep calls (ucontext); x86 buffers. |
 
-Most likely to hold a latent bug: `carp_hb.c`'s bridge layout, together with `carp/device/carp_bridge.c` (78 lines). Multi-cell has only run in hours-long simulations, at two configurations.
+Most likely to hold a latent bug: the cuda-lite host's bridge layout, together with the tiles' bridges (78 lines). Multi-cell has only run in hours-long simulations, at two configurations.
 
 ### 1.4 The renderer on carp (~1,600 lines)
 
@@ -93,7 +95,7 @@ Ordered by how much each one should worry you:
    - Q3, the bridges, the claim protocol and the R15 pool and join all argue their correctness in prose (R4, R5, R13, R15).
    - B27's bug lived in exactly such an argument: R5 said "space was guaranteed by credits".
    - The CPU runtime now shakes out interleavings, but random testing misses rare ones.
-   - These protocols are small enough to model-check exhaustively: a few hundred lines of TLA+ or a CBMC/GenMC harness over `carp_queue.h` itself.
+   - These protocols are small enough to model-check exhaustively: a few hundred lines of TLA+ or a CBMC/GenMC harness over carp.h's queues themselves.
 2. **Every performance number comes from 4 tiles at 20 MHz, or from 4 cells in simulation.**
    - The R15 wins (up to 25%, then another 10%) are about balance among 2–4 geoms.
    - The designs that will decide scaling are untested at size:

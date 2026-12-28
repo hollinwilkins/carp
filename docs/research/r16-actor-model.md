@@ -43,15 +43,15 @@
 
 | Akka | carp | Notes |
 |---|---|---|
-| Actor (state, behaviour, one message at a time) | Stage instance: State in DRAM, the step function, the claim word (`worker.c`, `amoswap` on `claim`) | carp's "one at a time" is a claim any worker can take. Akka's is a mailbox scheduled on one dispatcher thread at a time. |
+| Actor (state, behaviour, one message at a time) | Stage instance: State in DRAM, the step function, the claim word (carp.h's worker loop, `amoswap` on `claim`) | carp's "one at a time" is a claim any worker can take. Akka's is a mailbox scheduled on one dispatcher thread at a time. |
 | Message | A queue item (a 32-bit word) or a record of words | carp moves words; large data stays in shared memory (pools, the scene) |
-| Mailbox | Input queue (Q3 MPMC in DRAM, `carp_queue.h`) | Always bounded, and possibly shared by several instances |
+| Mailbox | Input queue (Q3 MPMC in DRAM, carp.h's queues) | Always bounded, and possibly shared by several instances |
 | Dispatcher and its threads | The worker tiles running `carp_worker` | One dispatcher per cell. Every worker serves every stage. |
 | `throughput` (messages per actor per turn) | 1 step per claim; a step pops up to its batch and emits up to its bound | Pass 0 of the scan prefers full batches (`carp_batch`) |
 | Router: pool or group | Hand wiring in the host code: G×F queues, ticket counters | No router abstraction in carp yet |
 | Backpressure (Akka Streams demand, `request(n)`) | Credits: a step reserves `bound` slots on every output first | carp's is per step, and it is never a wait: no room, no run |
 | Asynchronous boundary (Streams `.async`) | Every queue | carp has no fusion, so every edge is a queue |
-| Remoting, cluster | Cells; send → ring → recv bridges (`carp_bridge.c`) | Placement by `carp_place`; static |
+| Remoting, cluster | Cells; send → ring → recv bridges (carp.h's tile bridges) | Placement by `carp_place`; static |
 | Cluster sharding (entities by shard id) | `band_cell(f)`, static `path % G`, the static ticket split between cells (R15) | No coordinator, no rebalancing |
 | Supervision | None. Errors are flags in State; the CPU runtime has a deadlock watchdog | |
 
@@ -73,7 +73,7 @@ Ordered by expected value for this project: the cost to try, and whether the til
 ### T1. Throughput per claim, and stage affinity (the scheduler's knobs)
 
 - **Akka:** `akka.actor.default-dispatcher.throughput`, default 5: "messages an actor processes before the thread moves on". `throughput-deadline-time`, default `0ms` (no deadline), caps the turn in time ([configuration reference](https://doc.akka.io/libraries/akka-core/current/general/configuration-reference.html)). Dispatchers are chosen per actor, and a PinnedDispatcher "dedicates a unique thread for each actor" ([dispatchers](https://doc.akka.io/libraries/akka-core/current/typed/dispatchers.html)).
-- **carp now:** a worker claims a stage, runs one step, releases it, and rescans from the most downstream stage (`worker.c:113-133`). Every step can land a different stage's code in a 4 KB I-cache, and kvg's tile text is 48.8 KB (B15). A refill costs up to about 4,400 cycles (B4), comparable to a short step.
+- **carp now:** a worker claims a stage, runs one step, releases it, and rescans from the most downstream stage (carp.h, the worker loop's `carp_worker`). Every step can land a different stage's code in a 4 KB I-cache, and kvg's tile text is 48.8 KB (B15). A refill costs up to about 4,400 cycles (B4), comparable to a short step.
 - **Take:**
   - a per-stage (or per-graph) `throughput` T: run up to T steps on a claim while the stage has work and room;
   - a cycle deadline that bounds the turn;
@@ -103,7 +103,7 @@ Ordered by expected value for this project: the cost to try, and whether the til
 
 - **Akka:** an idle dispatcher's threads are parked by its executor (fork-join or thread pool; [dispatchers](https://doc.akka.io/libraries/akka-core/current/typed/dispatchers.html)).
 - **carp now:** an idle worker rescans in a loop, and every scan reads each stage's `done`, `claim`, `pending` and queue counters in DRAM. A geom out of chunks returns `CARP_BLOCKED` and is rescanned. B25 counted up to 2.9M refused pool takes in one run. On 4 tiles this is wasted vcache bandwidth. On 128 it becomes contention on exactly the lines everyone polls.
-- **Take:** a worker that finds nothing sleeps on a doorbell word in its own DMEM (`carp_wait_change`, `prim.h`, already used by Q1). A commit to a queue with a sleeping consumer rings it with one remote store. A pool `give` rings a starved producer.
+- **Take:** a worker that finds nothing sleeps on a doorbell word in its own DMEM (`carp_wait_change` in carp.h's tile primitives, already used by Q1). A commit to a queue with a sleeping consumer rings it with one remote store. A pool `give` rings a starved producer.
 - **Measure:** at 4 tiles, only that nothing slows down. The real measurement is at scale (R12): vcache requests per frame and cycles, with and without parking.
 
 ### T4. Priority: oldest ticket first, control messages first
@@ -159,7 +159,7 @@ Ordered by expected value for this project: the cost to try, and whether the til
 ## Plan
 
 1. **T1 (throughput and affinity).**
-   - A `throughput` per stage in `carp_batch`'s style (`carp_throughput(s, T)`), honored by `worker.c` and the CPU runtime. Affinity as a worker mask per stage.
+   - A `throughput` per stage in `carp_batch`'s style (`carp_throughput(s, T)`), honored by the worker loop and the CPU runtime. Affinity as a worker mask per stage.
    - Measure kvg2 (shapes-16-256 sweep, skew, 1024-512) and g1_carp on the board.
    - It is the cheapest change, and the I-cache gives it a direct mechanism to show.
 2. **T4 (oldest ticket first).** A hint word per join (the head ticket's instance), read first by the scan. Measure on skew at 4×2 and 3×3.
@@ -202,4 +202,4 @@ Akka documentation (Akka 2.11, doc.akka.io, read 2026-12-28):
 
 Licensing, for anyone who wants to read Akka's source: Akka is under the Business Source License 1.1 (https://akka.io/bsl/license). Apache Pekko (https://pekko.apache.org/) is the Apache-licensed fork of Akka 2.6.x, made before that change. Read Pekko's source to keep clear of license questions.
 
-carp: `carp/device/worker.c`, `carp/device/carp_queue.h`, `carp/device/prim.h`, `carp/include/carp_order.h`, `tests/kvg2/kvg2.c`; measurements B4, B15, B25, B27 and B28 in [bringup.md](../bringup.md).
+carp: `carp/carp.h` (the worker loop, queues, tile primitives and ordered queues; before B29 these were `carp/device/worker.c`, `carp_queue.h`, `prim.h` and `carp/include/carp_order.h`), `tests/kvg2/kvg2.c`; measurements B4, B15, B25, B27 and B28 in [bringup.md](../bringup.md).

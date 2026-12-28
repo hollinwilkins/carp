@@ -109,7 +109,7 @@ int main(void) {
         carp_print(" errors="); carp_print_u(errors); carp_print("\n");
         bad_runs += errors != 0;
     }
-    // the same graph with the host running every step (carp_deep.c)
+    // the same graph with the host running every step (carp.h, host deep calls)
     {
         carp_graph *g = carp_graph_new();
         carp_queue *q = carp_queue_new(g, 64);

@@ -1,6 +1,6 @@
 // One G1 phase on all four tiles (see g1_run.h).
 #include "bench.h"
-#include "carp_sync.h"
+#include "carp.h"
 #include "g1_run.h"
 
 static volatile int bar __attribute__((section(".dram")));

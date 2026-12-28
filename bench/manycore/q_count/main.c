@@ -4,8 +4,7 @@
 // split; phases 6-11: the same with W = 16. Result p: the total (all phases
 // with the same W must agree).
 #include "bench.h"
-#include "carp_queue.h"
-#include "carp_sync.h"
+#include "carp.h"
 
 #ifndef N_ITEMS
 #define N_ITEMS 65536
