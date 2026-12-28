@@ -115,7 +115,7 @@
 // (docs/planning/milestone2.md, 4.3). Only uint32_t fields, so RV64
 // (BlackParrot) and RV32 (tiles) lay it out the same way.
 
-#define CARP_DESC_MAGIC 0xca4b0003u
+#define CARP_DESC_MAGIC 0xca4b0004u
 #define CARP_MAX_STAGES 12          // the worker's local stage cache (the worker loop)
 #define CARP_MAX_QUEUES 32
 #define CARP_STAGE_IO 4             // inputs or outputs per stage (the worker loop's CARP_LOCAL_IO)
@@ -145,8 +145,35 @@ typedef struct {
     uint32_t in[CARP_STAGE_IO], out[CARP_STAGE_IO];   // queue indices
     uint32_t bound[CARP_STAGE_IO];
     uint32_t batch;
-    uint32_t _pad[2];
+    uint32_t coro;         // a blocking stage: its carp_coro in DRAM; 0: a step function
+    uint32_t _pad;
 } carp_desc_stage;
+
+// A blocking stage instance (milestone6.md): it runs as a coroutine, and a
+// step resumes it until it waits. Two kinds of stack:
+//   CARP_CORO_DMEM_MODE  it runs on the tile's coroutine area in DMEM (the
+//       same address on every tile); when it waits, the area's live part is
+//       copied to `stack` in DRAM, and copied back when another tile, or
+//       another stage, has used the area since. For stages whose depth fits.
+//   CARP_CORO_DRAM_MODE  it runs on `stack` in DRAM (carp_deep_call: the
+//       first CARP_DEEP_CTX_BYTES are its context; the host zeroes them).
+// The host lays this out with the stack; sp 0 means not started.
+typedef struct {
+    uint32_t state;        // the instance's State
+    uint32_t stack, bytes; // its stack (DRAM mode) or save area (DMEM mode)
+    uint32_t fn;           // the tiles' stage function (tile 0's setup writes it)
+    uint32_t mode;
+    uint32_t sp;           // DMEM mode: its saved stack pointer; 0 not started
+    uint32_t gen;          // DMEM mode: times it has waited (which copy is current)
+    uint32_t _pad;
+} carp_coro;
+#define CARP_CORO_BYTES 32u
+#define CARP_CORO_DRAM_MODE 0u
+#define CARP_CORO_DMEM_MODE 1u
+#ifndef CARP_CORO_DMEM
+#define CARP_CORO_DMEM 1024u        // the tiles' coroutine area in DMEM
+#endif
+#define CARP_CORO_STACK 8192u       // a blocking stage's need when carpcc has no depth for it
 
 typedef struct {
     uint32_t magic;
@@ -536,6 +563,12 @@ typedef struct carp_io {
     int *buf[CARP_MAX_IO];           // local buffers, bound[o] words each
     int cap[CARP_MAX_IO];            // output capacities (cached)
     int in_cap[CARP_MAX_IO];
+    int coro;                        // a blocking stage: carp_pop and carp_emit wait
+    int popped;                      // items popped this step
+    int emitted;                     // items committed during this step (a blocking stage)
+    int held;                        // outputs whose room is reserved (a bit each)
+    int wait;                        // a blocking stage's wait, as `pending`: 0 any
+                                     // input, 1 room or carp_yield, 2 + i input i
 } carp_io;
 
 typedef carp_status (*carp_step_fn)(void *state, carp_io *io);
@@ -564,15 +597,46 @@ typedef struct {
                                       // are closed (one stage at a time, as on a GPU)
 } carp_rt_graph;
 
-// Pops up to max items from input i (never waits). Returns how many.
-static inline int carp_pop(carp_io *io, int i, int *out, int max) {
-    return carp_mpmc_try_pop(io->in[i], out, max);
+// The slow paths of the blocking calls (the worker loop, below).
+int carp__pop_wait(carp_io *io, int i, int *out, int max);
+void carp__emit_wait(carp_io *io, int o, int n);
+extern void *carp__state;            // the running blocking stage's State
+
+// Pops up to max items from input i without waiting. Returns how many.
+static inline int carp_try_pop(carp_io *io, int i, int *out, int max) {
+    int n = carp_mpmc_try_pop(io->in[i], out, max);
+    io->popped += n;
+    return n;
 }
-// Emits one item on output o; the step must stay within bound[o].
+// Pops up to max items from input i. A blocking stage waits for at least
+// one; 0 means the input is closed and empty. (A step function never waits.)
+static inline int carp_pop(carp_io *io, int i, int *out, int max) {
+    int n = carp_try_pop(io, i, out, max);
+    return n || !io->coro ? n : carp__pop_wait(io, i, out, max);
+}
+// Emits one item on output o. A blocking stage waits for room; a step
+// function must stay within bound[o].
 static inline void carp_emit(carp_io *io, int o, int v) {
+    if (io->count[o] == io->bound[o]) carp__emit_wait(io, o, 1);
     io->buf[o][io->count[o]++] = v;
 }
+// Emits n items on output o together: no other producer's items come
+// between them (a record). n must be at most the output's bound.
+static inline void carp_emit_n(carp_io *io, int o, const int *v, int n) {
+    if (io->bound[o] - io->count[o] < n) carp__emit_wait(io, o, n);
+    int *b = io->buf[o] + io->count[o];
+    for (int k = 0; k < n; k++) b[k] = v[k];
+    io->count[o] += n;
+}
 static inline int carp_room(const carp_io *io, int o) { return io->bound[o] - io->count[o]; }
+// A blocking stage's State (for code called without it, such as a hook).
+static inline void *carp_state(void) { return carp__state; }
+// Pops exactly n items from input i, waiting for each; fewer only if the
+// input closes. Returns how many.
+int carp_pop_n(carp_io *io, int i, int *out, int n);
+// Pops up to max items from whichever input has some, waiting for one;
+// *in is the input. 0 means every input is closed and empty.
+int carp_pop_any(carp_io *io, int *in, int *out, int max);
 
 // Sets up a queue: capacity, number of producer instances.
 static inline void carp_queue_init(carp_mpmc *q, int cap, int producers) {
@@ -584,6 +648,8 @@ static inline void carp_queue_init(carp_mpmc *q, int cap, int producers) {
 // Runs the graph on this tile until every instance is done. Returns the
 // number of steps this worker ran.
 int carp_worker(carp_rt_graph *g);
+// A blocking stage's step: resumes it (a carp_coro) until it waits.
+carp_status carp__coro_step(void *coro, carp_io *io);
 
 // Simple synchronization for carp benchmarks and tests: a counting barrier
 // on a DRAM word (amoadd, then poll). Not used by the scheduler itself.
@@ -622,10 +688,19 @@ typedef struct carp_io {
     int final;      // every input is closed and empty: flush
     int pending;    // set by the step: it holds buffered work
     struct carp_hio *h;
+    int coro;       // a blocking stage: carp_pop and carp_emit wait
+    int popped;     // items popped this step
+    int emitted;    // items committed during this step (a blocking stage)
+    int wait;       // a blocking stage's wait, as on the tiles
 } carp_io;
+int carp_try_pop(carp_io *io, int i, int *out, int max);
 int carp_pop(carp_io *io, int i, int *out, int max);
+int carp_pop_n(carp_io *io, int i, int *out, int n);
+int carp_pop_any(carp_io *io, int *in, int *out, int max);
 void carp_emit(carp_io *io, int o, int v);
+void carp_emit_n(carp_io *io, int o, const int *v, int n);
 int carp_room(const carp_io *io, int o);
+void *carp_state(void);
 // A carp_alloc'd address as a pointer: its host copy.
 void *carp_ptr(carp_dptr d);
 // fn(arg) on its own host stack; carp_yield suspends it (as on the tiles).
@@ -706,7 +781,7 @@ __host__ uint64_t carp_cycles(void);
 __host__ void carp_exit(int code) __attribute__((noreturn));   // stops the tiles too
 
 // Stage numbering, generated by the plugin (foo.carp.host.c / .dev.c).
-typedef struct { carp_any_fn fn; const char *name; uint32_t state_bytes; } carp_kind_info;
+typedef struct { carp_any_fn fn; const char *name; uint32_t state_bytes, coro; } carp_kind_info;   // coro: a blocking stage
 extern const carp_kind_info carp__host_kinds[];
 extern const int carp__n_kinds;
 
@@ -1089,16 +1164,27 @@ typedef struct {
     carp_mpmc *in[CARP_LOCAL_IO], *out[CARP_LOCAL_IO];
     int bound[CARP_LOCAL_IO], cap[CARP_LOCAL_IO];
     int batch;
+    int coro;                           // a blocking stage (step: carp__coro_step)
 } local_stage;
 
 static local_stage ls[CARP_WORKER_MAX_STAGES];       // this tile's memory
 static int pool[CARP_BUF_WORDS];
+// The step's carp_io, at the same DMEM address on every tile: a blocking
+// stage keeps its io pointer while it moves between tiles.
+static carp_io io;
+void *carp__state;
 
 // Can stage l run now? Sets io->final. Plain loads; no claim needed.
 // want: the input count that counts as ready (1, or the stage's batch).
 static int has_work(carp_rt_graph *g, local_stage *l, carp_io *io, int want) {
     io->final = 0;
-    if (l->n_in == 0 || l->s->pending) return 1;    // a source, or buffered work
+    const int p = l->s->pending;
+    if (l->n_in == 0 || p == 1) return 1;           // a source, or buffered work
+    if (p >= 2 && !g->bulk) {                       // a blocking stage waits on input p - 2
+        carp_mpmc *q = l->in[p - 2];
+        if (!q->open) return 1;                     // open before ready, as below
+        return q->ready >= want;
+    }
     int closed = 1, ready = 0;
     for (int i = 0; i < l->n_in; i++) {
         // open before ready: a producer commits (ready) before it closes
@@ -1134,7 +1220,6 @@ static void finish_stage(carp_rt_graph *g, local_stage *l) {
 // Tries one step of l (already claimed). Returns 1 if a step ran and made
 // progress; a CARP_BLOCKED step counts as not run, so the scan goes on.
 static int try_step(carp_rt_graph *g, local_stage *l) {
-    carp_io io;
     if (!has_work(g, l, &io, 1)) return 0;
     io.n_in = l->n_in;
     io.n_out = l->n_out;
@@ -1154,14 +1239,20 @@ static int try_step(carp_rt_graph *g, local_stage *l) {
         return 0;
     }
     io.pending = 0;
+    io.coro = l->coro;
+    io.popped = 0;
+    io.emitted = 0;
+    io.held = (1 << l->n_out) - 1;
     carp_status st = l->step(l->state, &io);
     if (st == CARP_BLOCKED) {                   // no progress: give the room back
-        for (o = 0; o < l->n_out; o++) carp_mpmc_unreserve(io.out[o], io.bound[o]);
+        for (o = 0; o < l->n_out; o++)
+            if (io.held >> o & 1) carp_mpmc_unreserve(io.out[o], io.bound[o]);
+        if (l->coro) l->s->pending = io.pending;
         return 0;
     }
     l->s->pending = io.pending;
     for (o = 0; o < l->n_out; o++)
-        carp_mpmc_commit(io.out[o], io.buf[o], io.count[o], io.bound[o], io.cap[o]);
+        if (io.held >> o & 1) carp_mpmc_commit(io.out[o], io.buf[o], io.count[o], io.bound[o], io.cap[o]);
     if (st == CARP_DONE) finish_stage(g, l);
     return 1;
 }
@@ -1174,6 +1265,7 @@ int carp_worker(carp_rt_graph *g) {
         l->s = s; l->step = s->step; l->state = s->state;
         l->n_in = s->n_in; l->n_out = s->n_out;
         l->batch = s->batch > 1 ? s->batch : 1;
+        l->coro = s->step == carp__coro_step;
         if (l->n_in > CARP_LOCAL_IO || l->n_out > CARP_LOCAL_IO) bsg_fail();
         int used = 0;
         for (int i = 0; i < l->n_in; i++) l->in[i] = s->in[i];
@@ -1202,6 +1294,209 @@ int carp_worker(carp_rt_graph *g) {
         ran_total += ran;
     }
     return ran_total;
+}
+
+// Blocking stages (milestone6.md). A blocking stage is a coroutine. A step
+// resumes it, with this step's room reserved, until it waits: carp_pop on an
+// empty input, carp_emit beyond the room, or carp_yield. io.wait says which,
+// and becomes the stage's pending word, so a scan runs it again only when it
+// can go on. What it emitted is committed when the step ends, as for a step
+// function.
+//
+// DMEM mode (carp_coro): the stage runs on coro_area, at the same address on
+// every tile, so the pointers in its frames stay right wherever it goes on.
+// When it waits, the area's live part [sp, top) goes to its save area in
+// DRAM; resuming copies it back unless this tile's area still holds that
+// very copy (resident, gen). DRAM mode: carp_deep_call on its DRAM stack.
+#define CORO_WORDS (CARP_CORO_DMEM / 4u)
+#define CORO_CANARY 0xc0a0ca11u
+#define CORO_FRAME 112                  // carp__coro_switch's saved registers
+static uint32_t coro_area[CORO_WORDS] __attribute__((aligned(16)));
+static uint32_t worker_sp, coro_sp;
+static carp_coro *running;              // the coroutine this tile is running
+static carp_coro *resident;             // whose stack coro_area holds
+static uint32_t resident_gen;
+#define CORO_DONE (-1)                  // io.wait: the stage function returned
+
+// carp__coro_switch(save, sp): pushes the callee-saved registers, stores sp
+// in *save, moves to sp and pops its registers there. In .text.carp_deep,
+// out of the way of the rest of .text (bringup.md B18).
+void carp__coro_switch(uint32_t *save, uint32_t sp);
+__asm__(".pushsection .text.carp_deep,\"ax\",@progbits\n"
+        ".globl carp__coro_switch\n.type carp__coro_switch, @function\n"
+        "carp__coro_switch:\n"
+        "    addi sp, sp, -112\n"
+        "    sw ra, 0(sp)\n   sw s0, 4(sp)\n   sw s1, 8(sp)\n   sw s2, 12(sp)\n"
+        "    sw s3, 16(sp)\n  sw s4, 20(sp)\n  sw s5, 24(sp)\n  sw s6, 28(sp)\n"
+        "    sw s7, 32(sp)\n  sw s8, 36(sp)\n  sw s9, 40(sp)\n  sw s10, 44(sp)\n"
+        "    sw s11, 48(sp)\n"
+        "    fsw fs0, 52(sp)\n  fsw fs1, 56(sp)\n  fsw fs2, 60(sp)\n  fsw fs3, 64(sp)\n"
+        "    fsw fs4, 68(sp)\n  fsw fs5, 72(sp)\n  fsw fs6, 76(sp)\n  fsw fs7, 80(sp)\n"
+        "    fsw fs8, 84(sp)\n  fsw fs9, 88(sp)\n  fsw fs10, 92(sp)\n fsw fs11, 96(sp)\n"
+        "    sw sp, 0(a0)\n"
+        "    mv sp, a1\n"
+        "    lw ra, 0(sp)\n   lw s0, 4(sp)\n   lw s1, 8(sp)\n   lw s2, 12(sp)\n"
+        "    lw s3, 16(sp)\n  lw s4, 20(sp)\n  lw s5, 24(sp)\n  lw s6, 28(sp)\n"
+        "    lw s7, 32(sp)\n  lw s8, 36(sp)\n  lw s9, 40(sp)\n  lw s10, 44(sp)\n"
+        "    lw s11, 48(sp)\n"
+        "    flw fs0, 52(sp)\n  flw fs1, 56(sp)\n  flw fs2, 60(sp)\n  flw fs3, 64(sp)\n"
+        "    flw fs4, 68(sp)\n  flw fs5, 72(sp)\n  flw fs6, 76(sp)\n  flw fs7, 80(sp)\n"
+        "    flw fs8, 84(sp)\n  flw fs9, 88(sp)\n  flw fs10, 92(sp)\n flw fs11, 96(sp)\n"
+        "    addi sp, sp, 112\n"
+        "    ret\n"
+        ".size carp__coro_switch, .-carp__coro_switch\n"
+        ".popsection\n");
+
+void carp__deep_yield(void);            // DRAM mode: back out of carp_deep_call
+
+// (A step function's own carp_deep_call yields with running NULL.)
+void carp__yield(void) {
+    if (running && running->mode == CARP_CORO_DMEM_MODE) carp__coro_switch(&coro_sp, worker_sp);
+    else carp__deep_yield();
+}
+
+void carp_yield(void) {
+    io.wait = 1;
+    carp__yield();
+}
+
+static void coro_run(carp_coro *c) {
+    ((void (*)(void *, carp_io *))(uintptr_t)c->fn)(carp_ptr(c->state), &io);
+}
+
+// DMEM mode: the first frame a new stage's switch pops returns here.
+static void __attribute__((noreturn, used)) coro_start(void) {
+    coro_run(running);
+    io.wait = CORO_DONE;
+    carp__coro_switch(&coro_sp, worker_sp);   // never resumed
+    __builtin_unreachable();
+}
+
+static void coro_entry(void *p) { coro_run(p); }
+
+static carp_status coro_dmem(carp_coro *c) {
+    const uint32_t top = (uint32_t)(uintptr_t)&coro_area[CORO_WORDS];
+    const uint32_t lo = top - c->bytes;        // its save area holds [lo, top)
+    uint32_t *save = (uint32_t *)(uintptr_t)c->stack;
+    uint32_t sp = c->sp;
+    if (!sp) {                                 // a new stage: a frame for carp__coro_switch to pop
+        sp = top - CORO_FRAME;
+        ((uint32_t *)(uintptr_t)sp)[0] = (uint32_t)(uintptr_t)coro_start;
+    } else if (resident != c || resident_gen != c->gen) {   // the area holds another copy
+        volatile uint32_t *from = save + (sp - lo) / 4u, *to = (uint32_t *)(uintptr_t)sp;
+        uint32_t n = (top - sp) / 4u, k = 0;
+        for (; k + 8 <= n; k += 8) {           // eight loads out before any is used
+            uint32_t w0 = from[k], w1 = from[k + 1], w2 = from[k + 2], w3 = from[k + 3];
+            uint32_t w4 = from[k + 4], w5 = from[k + 5], w6 = from[k + 6], w7 = from[k + 7];
+            to[k] = w0; to[k + 1] = w1; to[k + 2] = w2; to[k + 3] = w3;
+            to[k + 4] = w4; to[k + 5] = w5; to[k + 6] = w6; to[k + 7] = w7;
+        }
+        for (; k < n; k++) to[k] = from[k];
+    }
+    resident = 0;                           // the area is the stage's while it runs
+    carp__coro_switch(&worker_sp, sp);
+    if (coro_area[0] != CORO_CANARY) bsg_fail();   // it ran past the area
+    if (io.wait == CORO_DONE) {
+        c->sp = 0;
+        return CARP_DONE;
+    }
+    sp = coro_sp;
+    if (sp < lo) bsg_fail();                   // deeper than carpcc's depth: its save area is too small
+    volatile uint32_t *to = save + (sp - lo) / 4u;
+    const uint32_t *from = (const uint32_t *)(uintptr_t)sp;
+    for (uint32_t k = 0, n = (top - sp) / 4u; k < n; k++) to[k] = from[k];
+    c->sp = sp;
+    c->gen++;
+    resident = c;
+    resident_gen = c->gen;
+    return CARP_CONTINUE;
+}
+
+carp_status carp__coro_step(void *p, carp_io *iop) {
+    carp_coro *c = p;
+    (void)iop;                                  // == &io
+    io.wait = 0;
+    carp__state = carp_ptr(c->state);
+    running = c;
+    carp_status st = CARP_CONTINUE;
+    if (c->mode == CARP_CORO_DMEM_MODE) {
+        if (coro_area[0] != CORO_CANARY) coro_area[0] = CORO_CANARY;
+        st = coro_dmem(c);
+    } else if (!carp_deep_call(coro_entry, c, c->stack, c->bytes)) {
+        st = CARP_DONE;
+    }
+    running = 0;
+    if (st == CARP_DONE) return CARP_DONE;
+    io.pending = io.wait;
+    int progress = io.popped | io.emitted;
+    for (int o = 0; o < io.n_out; o++) progress |= io.count[o];
+    return progress ? CARP_CONTINUE : CARP_BLOCKED;
+}
+
+// A closed input is empty only once every committed item is claimed
+// (head == tail; tail is final once the input closes). A try_pop can see
+// none while another consumer's overshoot is still being refunded, so a
+// closed input with head < tail is tried again.
+static int closed_pop(carp_io *iop, int i, int *out, int max) {
+    carp_mpmc *q = iop->in[i];
+    for (;;) {
+        int n = carp_try_pop(iop, i, out, max);
+        if (n || q->head == q->tail) return n;
+    }
+}
+
+int carp__pop_wait(carp_io *iop, int i, int *out, int max) {
+    for (;;) {
+        if (!iop->in[i]->open) return closed_pop(iop, i, out, max);   // open before ready
+        iop->wait = 2 + i;
+        carp__yield();
+        int n = carp_try_pop(iop, i, out, max);
+        if (n) return n;
+    }
+}
+
+// Out of room on output o: commit what the step emitted there and reserve
+// the next bound[o] at once, so the stage goes on without a switch; only a
+// full queue makes it wait (and the next step reserves room again).
+void carp__emit_wait(carp_io *iop, int o, int n) {
+    if (!iop->coro || n > iop->bound[o]) bsg_fail();   // past a step's bound, or a record bigger than it
+    carp_mpmc_commit(iop->out[o], iop->buf[o], iop->count[o], iop->bound[o], iop->cap[o]);
+    iop->emitted += iop->count[o];
+    iop->count[o] = 0;
+    if (carp_mpmc_reserve(iop->out[o], iop->bound[o])) return;
+    iop->held &= ~(1 << o);
+    iop->wait = 1;
+    carp__yield();                              // the next step has bound[o] free
+}
+
+int carp_pop_n(carp_io *iop, int i, int *out, int n) {
+    int got = 0;
+    while (got < n) {
+        int k = carp_pop(iop, i, out + got, n - got);
+        if (!k) break;
+        got += k;
+    }
+    return got;
+}
+
+int carp_pop_any(carp_io *iop, int *in, int *out, int max) {
+    for (;;) {
+        int open = 0, left = 0;
+        for (int i = 0; i < iop->n_in; i++) {
+            carp_mpmc *q = iop->in[i];
+            const int o = q->open;              // open before ready
+            int n = carp_try_pop(iop, i, out, max);
+            if (n) { *in = i; return n; }
+            if (o) open = 1;
+            else if (q->head != q->tail) left = 1;   // closed, a refund in flight (closed_pop)
+        }
+        if (open) {
+            iop->wait = 0;
+            carp__yield();
+        } else if (!left) {
+            return 0;
+        }
+    }
 }
 #endif /* CARP_IMPL_WORKER */
 
@@ -1430,9 +1725,9 @@ __asm__(
         "    flw  fs11, 108(a2)\n"
         "    ret\n"
         ".size carp_deep_call, .-carp_deep_call\n"
-        ".globl carp_yield\n"
-        ".type carp_yield, @function\n"
-        "carp_yield:\n"
+        ".globl carp__deep_yield\n"
+        ".type carp__deep_yield, @function\n"
+        "carp__deep_yield:\n"
         "    la   t0, carp__deep_ctx\n"
         "    lw   a2, 0(t0)\n"
         "    sw   ra, 112(a2)\n"
@@ -1496,6 +1791,12 @@ static int setup(carp_desc *d, carp_step_fn const *kinds, int n_kinds) {
         else step = kinds[ds->kind];
         carp_rt_stage st = { .step = step, .state = (void *)ds->state,
                              .n_in = ds->n_in, .n_out = ds->n_out, .batch = ds->batch };
+        if (ds->coro) {                    // a blocking stage: its step resumes it
+            carp_coro *c = (carp_coro *)ds->coro;
+            c->fn = (uint32_t)(uintptr_t)step;
+            st.step = carp__coro_step;
+            st.state = c;
+        }
         for (uint32_t k = 0; k < ds->n_in; k++) st.in[k] = (carp_mpmc *)d->q[ds->in[k]].eva;
         for (uint32_t k = 0; k < ds->n_out; k++) {
             st.out[k] = (carp_mpmc *)d->q[ds->out[k]].eva;
@@ -1584,6 +1885,24 @@ int carp_device_main(carp_step_fn const *kinds, int n_kinds) {
 // and the multithreaded CPU runtime) and cuda-lite.
 
 struct carp_hq;    // carp_run_host's queue in BlackParrot's memory
+struct carp__co;   // a host coroutine (a blocking stage run on the host)
+
+// What a host step's carp_io points at. carp_run_host leaves buf and pop
+// NULL: emits go straight into its rings. The CPU runtime sets
+// them: emits go to a reserved buffer, pops to a carp_mpmc. avail(i): 0
+// input i is open, 1 closed with items left, 2 closed and empty.
+// refill(o): a blocking stage is out of room on output o: commit, and
+// reserve bound[o] again if there is room (1) or not (0, held loses o).
+struct carp_hio {
+    struct carp_stage *s;
+    int count[CARP_STAGE_IO];               // emitted this step, per output
+    int *buf[CARP_STAGE_IO];
+    int held;                               // outputs whose room is reserved (a bit each)
+    int (*pop)(struct carp_hio *h, int i, int *out, int max);
+    int (*avail)(struct carp_hio *h, int i);
+    int (*refill)(struct carp_hio *h, int o);
+    void *rt;
+};
 
 struct carp_queue {
     carp_graph *g;
@@ -1608,6 +1927,10 @@ struct carp_stage {
     int batch;
     int cell;                    // carp_place: the cell whose workers run it
     uint32_t *host_state;        // carp_run_host's State
+    int coro;                    // a blocking stage (milestone6.md)
+    struct carp__co *co;         // its coroutine in a host run (NULL: not started)
+    carp_io co_io;               // its carp_io in a host run: the same for its whole life
+    struct carp_hio co_hio;
 };
 
 struct carp_graph {
@@ -1619,16 +1942,20 @@ struct carp_graph {
     int ran_cpu;                 // the last run was the CPU runtime (x86 carp_run)
 };
 
-// What a host step's carp_io points at. carp_run_host leaves buf and pop
-// NULL: emits go straight into its rings. The CPU runtime sets
-// them: emits go to a reserved buffer, pops to a carp_mpmc.
-struct carp_hio {
-    carp_stage *s;
-    int count[CARP_STAGE_IO];               // emitted this step, per output
-    int *buf[CARP_STAGE_IO];
-    int (*pop)(struct carp_hio *h, int i, int *out, int max);
-    void *rt;
-};
+// Host coroutines (host deep calls, below) and blocking stages on a host.
+struct carp__co *carp__co_new(void (*fn)(void *), void *arg);
+int carp__co_resume(struct carp__co *c);     // 1: it suspended; 0: fn returned
+void carp__co_suspend(void);                 // from inside: back to its resumer
+void carp__co_free(struct carp__co *c);
+// One step of a blocking stage: the runner has set s->co_io and s->co_hio
+// for this step. Returns as a step function would.
+carp_status carp__coro_resume(carp_stage *s);
+void carp__coro_reset(carp_stage *s);        // drops a coroutine left from an earlier run
+// A blocking stage's carp_coro, but for state, stack and fn: DMEM mode when
+// carpcc's depth for it (carp__kind_stack) fits the coroutine area, else
+// DRAM mode (CARP_CORO_STACK when there is no depth). Also gives the bytes
+// to allocate for its stack or save area.
+carp_coro carp__coro_plan(int kind);
 
 int carp__order_stages(carp_graph *g, int *order);   // downstream first; 0 on a cycle
 int carp__check(carp_graph *g);
@@ -1689,11 +2016,23 @@ carp_stage *carp_stage_new_(carp_graph *g, carp_any_fn fn, const void *state, ui
         carp__fail(g, ": State size differs from the stage function's");
     }
     carp_stage *s = &g->stages[g->n_stages];
-    *s = (carp_stage){ .g = g, .idx = g->n_stages++, .kind = kind, .state_bytes = bytes };
+    *s = (carp_stage){ .g = g, .idx = g->n_stages++, .kind = kind, .state_bytes = bytes,
+                       .coro = (int)carp__host_kinds[kind].coro };
     uint32_t words = (bytes + 3) / 4;
     s->init = calloc(words ? words : 1, 4);
     if (state && bytes) memcpy(s->init, state, bytes);
     return s;
+}
+
+// carpcc's table of blocking stages' tile stacks (stage depth plus a
+// margin), by kind; absent when the program wasn't built by carpcc.
+extern const uint32_t carp__kind_stack[] __attribute__((weak));
+carp_coro carp__coro_plan(int kind) {
+    uint32_t need = carp__kind_stack ? carp__kind_stack[kind] : 0;
+    if (!need) need = CARP_CORO_STACK;
+    need = (need + 15u) & ~15u;
+    if (need <= CARP_CORO_DMEM) return (carp_coro){ .mode = CARP_CORO_DMEM_MODE, .bytes = need };
+    return (carp_coro){ .mode = CARP_CORO_DRAM_MODE, .bytes = CARP_DEEP_CTX_BYTES + need };
 }
 
 void carp_input(carp_stage *s, carp_queue *q) {
@@ -1792,31 +2131,163 @@ struct carp_hq {
 
 uint32_t carp__hq_hwm(struct carp_hq *hq) { return hq ? hq->hwm : 0; }
 
-int carp_pop(carp_io *io, int i, int *out, int max) {
-    if (io->h->pop) return io->h->pop(io->h, i, out, max);
-    struct carp_hq *q = io->h->s->in[i]->hq;
-    int n = q->count < max ? q->count : max;
-    for (int k = 0; k < n; k++) out[k] = q->slot[(q->head + k) % q->cap];
-    q->head = (q->head + n) % q->cap;
-    q->count -= n;
+int carp_try_pop(carp_io *io, int i, int *out, int max) {
+    int n;
+    if (io->h->pop) {
+        n = io->h->pop(io->h, i, out, max);
+    } else {
+        struct carp_hq *q = io->h->s->in[i]->hq;
+        n = q->count < max ? q->count : max;
+        for (int k = 0; k < n; k++) out[k] = q->slot[(q->head + k) % q->cap];
+        q->head = (q->head + n) % q->cap;
+        q->count -= n;
+    }
+    io->popped += n;
     return n;
 }
 
-void carp_emit(carp_io *io, int o, int v) {
-    carp_stage *s = io->h->s;
-    if (io->h->count[o] >= s->bound[o]) {
-        carp__puts("carp_run_host: a step emitted more than its bound on an output\n");
-        carp__abort();
+// 0: input i is open; 1: closed, items left; 2: closed and empty.
+static int in_avail(carp_io *io, int i) {
+    if (io->h->avail) return io->h->avail(io->h, i);
+    struct carp_hq *q = io->h->s->in[i]->hq;
+    return q->open ? 0 : q->count ? 1 : 2;
+}
+
+// A blocking stage waits: back to the runner, which ends the step.
+static void wait_for(carp_io *io, int why) {
+    io->wait = why;
+    carp__co_suspend();
+}
+
+int carp_pop(carp_io *io, int i, int *out, int max) {
+    int n = carp_try_pop(io, i, out, max);
+    if (n || !io->coro) return n;
+    for (;;) {
+        int a = in_avail(io, i);
+        if (a) {                                // closed: what is left (the tiles' closed_pop)
+            for (;;) {
+                n = carp_try_pop(io, i, out, max);
+                if (n || in_avail(io, i) == 2) return n;
+            }
+        }
+        wait_for(io, 2 + i);
+        n = carp_try_pop(io, i, out, max);
+        if (n) return n;
     }
+}
+
+int carp_pop_n(carp_io *io, int i, int *out, int n) {
+    int got = 0;
+    while (got < n) {
+        int k = carp_pop(io, i, out + got, n - got);
+        if (!k) break;
+        got += k;
+    }
+    return got;
+}
+
+int carp_pop_any(carp_io *io, int *in, int *out, int max) {
+    for (;;) {
+        int open = 0, left = 0;
+        for (int i = 0; i < io->h->s->n_in; i++) {
+            int a = in_avail(io, i);           // open before ready
+            int n = carp_try_pop(io, i, out, max);
+            if (n) { *in = i; return n; }
+            if (!a) open = 1;
+            else if (in_avail(io, i) == 1) left = 1;
+        }
+        if (open) {
+            if (!io->coro) return 0;
+            wait_for(io, 0);
+        } else if (!left) {
+            return 0;
+        }
+    }
+}
+
+static void emit1(carp_io *io, int o, int v) {
     if (io->h->buf[o]) { io->h->buf[o][io->h->count[o]++] = v; return; }
-    struct carp_hq *q = s->out[o]->hq;
+    struct carp_hq *q = io->h->s->out[o]->hq;
     q->slot[(q->head + q->count) % q->cap] = v;
     q->count++;
     if ((uint32_t)q->count > q->hwm) q->hwm = q->count;
     io->h->count[o]++;
 }
 
+// carp_run_host's refill: the emits are in the ring already; more room if
+// the ring has another bound free.
+static int ring_refill(struct carp_hio *h, int o) {
+    struct carp_hq *q = h->s->out[o]->hq;
+    h->count[o] = 0;
+    if (q->cap - q->count >= h->s->bound[o]) return 1;
+    h->held &= ~(1 << o);
+    return 0;
+}
+
+// Room for n more on output o. A blocking stage commits and takes more room
+// at once (refill), and waits for the next step's only when the queue is full.
+static void need_room(carp_io *io, int o, int n) {
+    carp_stage *s = io->h->s;
+    if (s->bound[o] - io->h->count[o] >= n) return;
+    if (!io->coro || n > s->bound[o]) {
+        carp__puts(io->coro ? "carp: a record is bigger than its output's bound\n"
+                            : "carp_run_host: a step emitted more than its bound on an output\n");
+        carp__abort();
+    }
+    io->emitted += io->h->count[o];
+    if ((io->h->refill ? io->h->refill : ring_refill)(io->h, o)) return;
+    wait_for(io, 1);
+}
+
+void carp_emit(carp_io *io, int o, int v) {
+    need_room(io, o, 1);
+    emit1(io, o, v);
+}
+
+void carp_emit_n(carp_io *io, int o, const int *v, int n) {
+    need_room(io, o, n);
+    for (int k = 0; k < n; k++) emit1(io, o, v[k]);
+}
+
 int carp_room(const carp_io *io, int o) { return io->h->s->bound[o] - io->h->count[o]; }
+
+// The running blocking stage's State, per thread (the CPU runtime). Read
+// through a call: a stage that waited may go on on another thread.
+#if defined(__x86_64__) || defined(__aarch64__)
+static _Thread_local void *cur_state;
+__attribute__((noinline)) void *carp_state(void) { return cur_state; }
+#else
+static void *cur_state;
+void *carp_state(void) { return cur_state; }
+#endif
+
+static void coro_entry(void *p) {
+    carp_stage *s = p;
+    ((void (*)(void *, carp_io *))carp__host_kinds[s->kind].fn)(s->host_state, &s->co_io);
+}
+
+carp_status carp__coro_resume(carp_stage *s) {
+    s->co_io.wait = 0;
+    void *prev = cur_state;
+    cur_state = s->host_state;
+    if (!s->co) s->co = carp__co_new(coro_entry, s);
+    int suspended = carp__co_resume(s->co);
+    cur_state = prev;
+    if (!suspended) {
+        carp__co_free(s->co);
+        s->co = NULL;
+        return CARP_DONE;
+    }
+    s->co_io.pending = s->co_io.wait;
+    int progress = s->co_io.popped | s->co_io.emitted;
+    for (int o = 0; o < s->n_out; o++) progress |= s->co_hio.count[o];
+    return progress ? CARP_CONTINUE : CARP_BLOCKED;
+}
+
+void carp__coro_reset(carp_stage *s) {
+    if (s->co) carp__co_free(s->co);
+    s->co = NULL;
+}
 
 // bulk: a stage with inputs runs only once they are all closed (the
 // tiles' bulk mode, one stage at a time as on a GPU).
@@ -1839,6 +2310,7 @@ carp_run_stats carp__run_host(carp_graph *g, int bulk) {
         free(s->host_state);
         s->host_state = calloc(words ? words : 1, 4);
         memcpy(s->host_state, s->init, s->state_bytes);
+        carp__coro_reset(s);
     }
     uint64_t c0 = carp_cycles();
     int remaining = g->n_stages;
@@ -1854,17 +2326,34 @@ carp_run_stats carp__run_host(carp_graph *g, int bulk) {
                 if (s->in[k]->hq->count) ready = 1;
             }
             int final = closed && !ready;
-            if (s->n_in && !ready && !closed && !pending[si]) continue;
-            if (bulk && s->n_in && !closed && !pending[si]) continue;
+            const int p = pending[si];           // a blocking stage: 2 + i waits on input i
+            if (p >= 2 && !bulk) {
+                struct carp_hq *w = s->in[p - 2]->hq;
+                if (w->open && !w->count) continue;
+            } else {
+                if (s->n_in && !ready && !closed && p != 1) continue;
+                if (bulk && s->n_in && !closed && p != 1) continue;
+            }
             int room = 1;
             for (int o = 0; o < s->n_out; o++)
                 if (s->out[o]->hq->cap - s->out[o]->hq->count < s->bound[o]) room = 0;
             if (!room) continue;
-            struct carp_hio h = { .s = s };
-            carp_io io = { .final = s->n_in ? final : 0, .pending = 0, .h = &h };
-            carp_status r = ((carp_status (*)(void *, carp_io *))carp__host_kinds[s->kind].fn)(s->host_state, &io);
+            carp_status r;
+            int next;
+            if (s->coro) {
+                s->co_hio = (struct carp_hio){ .s = s, .held = (1 << s->n_out) - 1 };
+                s->co_io = (carp_io){ .final = s->n_in ? final : 0, .h = &s->co_hio, .coro = 1 };
+                r = carp__coro_resume(s);
+                next = s->co_io.pending;
+            } else {
+                struct carp_hio h = { .s = s };
+                carp_io io = { .final = s->n_in ? final : 0, .pending = 0, .h = &h };
+                r = ((carp_status (*)(void *, carp_io *))carp__host_kinds[s->kind].fn)(s->host_state, &io);
+                next = io.pending;
+            }
+            if (s->coro && r != CARP_DONE) pending[si] = next;
             if (r == CARP_BLOCKED) continue;     // no progress: try the next stage
-            pending[si] = io.pending;
+            pending[si] = next;
             st.steps++;
             ran = 1;
             if (r == CARP_DONE) {
@@ -1929,6 +2418,15 @@ typedef struct {
 
 static deep deeps[MAX_DEEP];
 static int n_deeps;
+#ifdef POOL_STACKS
+static char pool_used[POOL_STACKS];
+static char *pool_get(void) {
+    for (int i = 0; i < POOL_STACKS; i++)
+        if (!pool_used[i]) { pool_used[i] = 1; return pool[i]; }
+    return NULL;
+}
+static void pool_put(char *p) { pool_used[(p - pool[0]) / HOST_STACK] = 0; }
+#endif
 #if defined(__x86_64__)
 // The CPU runtime (x86) runs stages on several threads, and a
 // stage that yielded on one thread may resume on another, as on the tiles:
@@ -1951,7 +2449,7 @@ static deep *deep_find_locked(carp_dptr stack) {
     memset(d, 0, sizeof *d);
     d->stack = stack;
 #ifdef POOL_STACKS
-    d->host_stack = n_deeps <= POOL_STACKS ? pool[n_deeps - 1] : NULL;
+    d->host_stack = pool_get();
 #else
     d->host_stack = malloc(HOST_STACK);
 #endif
@@ -1970,7 +2468,65 @@ static deep *deep_find(carp_dptr stack) {
 #endif
 }
 
+// Host coroutines: a blocking stage's life in a host run. carp__co_resume
+// runs it until carp__co_suspend or its end; the next carp__co_resume goes
+// on from there, on whichever thread calls it (the CPU runtime).
+struct carp__co {
+    deep_ctx ctx;
+    char *stack;
+    void (*fn)(void *);
+    void *arg;                  // a blocking stage: its carp_stage
+    int finished;
+};
+
 #if defined(__x86_64__)
+static __thread struct carp__co *co_cur;
+static __attribute__((noinline)) struct carp__co *co_current(void) { return co_cur; }
+
+static void co_trampoline(void) {
+    struct carp__co *c = co_current();
+    c->fn(c->arg);
+    c = co_current();           // it may have gone on on another thread
+    c->finished = 1;
+    swapcontext(&c->ctx.co, &c->ctx.caller);
+}
+
+struct carp__co *carp__co_new(void (*fn)(void *), void *arg) {
+    struct carp__co *c = calloc(1, sizeof *c);
+    if (c) c->stack = malloc(HOST_STACK);
+    if (!c || !c->stack) { carp__puts("carp: no memory for a stage's stack\n"); carp__abort(); }
+    c->fn = fn;
+    c->arg = arg;
+    getcontext(&c->ctx.co);
+    c->ctx.co.uc_stack.ss_sp = c->stack;
+    c->ctx.co.uc_stack.ss_size = HOST_STACK;
+    c->ctx.co.uc_link = NULL;
+    makecontext(&c->ctx.co, co_trampoline, 0);
+    return c;
+}
+
+int carp__co_resume(struct carp__co *c) {
+    struct carp__co *prev = co_cur;
+    co_cur = c;
+    swapcontext(&c->ctx.caller, &c->ctx.co);
+    co_cur = prev;
+    return !c->finished;
+}
+
+void carp__co_suspend(void) {
+    struct carp__co *c = co_current();
+    swapcontext(&c->ctx.co, &c->ctx.caller);
+}
+
+void carp__co_free(struct carp__co *c) {
+    free(c->stack);
+    free(c);
+}
+
+static void co_yield(void) {
+    ((carp_stage *)co_current()->arg)->co_io.wait = 1;
+    carp__co_suspend();
+}
 
 static void trampoline(void) {
     deep *d = current();
@@ -2001,6 +2557,7 @@ int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t byte
 }
 
 void carp_yield(void) {
+    if (co_current()) { co_yield(); return; }   // a blocking stage: run me again later
     deep *d = current();
     if (!d) { carp__puts("carp_yield: not inside carp_deep_call\n"); carp__abort(); }
     d->suspended = 1;
@@ -2030,6 +2587,46 @@ __asm__(".text\n.globl carp__swap\n.type carp__swap, @function\ncarp__swap:\n"
         "    fld fs8, 176(a1)\n fld fs9, 184(a1)\n fld fs10, 192(a1)\n fld fs11, 200(a1)\n"
         "    ret\n.size carp__swap, .-carp__swap\n");
 
+static struct carp__co *co_cur;
+static struct carp__co *co_current(void) { return co_cur; }
+
+static void co_trampoline(void) {
+    co_cur->fn(co_cur->arg);
+    co_cur->finished = 1;
+    carp__swap(co_cur->ctx.co, co_cur->ctx.caller);
+}
+
+struct carp__co *carp__co_new(void (*fn)(void *), void *arg) {
+    struct carp__co *c = calloc(1, sizeof *c);
+    if (c) c->stack = pool_get();
+    if (!c || !c->stack) { carp__puts("carp: no memory for a stage's stack\n"); carp__abort(); }
+    c->fn = fn;
+    c->arg = arg;
+    c->ctx.co[0] = (uint64_t)(uintptr_t)co_trampoline;                       // ra
+    c->ctx.co[1] = ((uint64_t)(uintptr_t)(c->stack + HOST_STACK)) & ~15ull;   // sp
+    return c;
+}
+
+int carp__co_resume(struct carp__co *c) {
+    struct carp__co *prev = co_cur;
+    co_cur = c;
+    carp__swap(c->ctx.caller, c->ctx.co);
+    co_cur = prev;
+    return !c->finished;
+}
+
+void carp__co_suspend(void) { carp__swap(co_cur->ctx.co, co_cur->ctx.caller); }
+
+void carp__co_free(struct carp__co *c) {
+    pool_put(c->stack);
+    free(c);
+}
+
+static void co_yield(void) {
+    ((carp_stage *)co_cur->arg)->co_io.wait = 1;
+    carp__co_suspend();
+}
+
 static void trampoline(void) {
     cur->fn(cur->arg);
     cur->finished = 1;
@@ -2055,6 +2652,7 @@ int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t byte
 }
 
 void carp_yield(void) {
+    if (co_cur) { co_yield(); return; }         // a blocking stage: run me again later
     deep *d = cur;
     if (!d) { carp__puts("carp_yield: not inside carp_deep_call\n"); carp__abort(); }
     d->suspended = 1;
@@ -2210,6 +2808,15 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
         for (int k = 0; k < s->n_out; k++) { ds->out[k] = s->out[k]->idx; ds->bound[k] = s->bound[k]; }
         ds->batch = s->batch;
         window_write(s->state_eva, s->init, s->state_bytes);
+        if (s->coro) {                     // a blocking stage: its carp_coro and stack
+            carp_coro c = carp__coro_plan(s->kind);
+            c.state = s->state_eva;
+            c.stack = alloc(c.bytes, 128);
+            ds->coro = alloc(CARP_CORO_BYTES, 32);
+            const uint32_t zero[2] = { 0, 0 };   // not suspended
+            window_write(c.stack, zero, sizeof zero);
+            window_write(ds->coro, &c, sizeof c);
+        }
     }
     if (heap > HEAP_END) { fail(g, "the graph doesn't fit in the carp heap (64 MB)"); st.error = (uint32_t)-1; return st; }
     window_write(desc_eva, &d, sizeof d);
@@ -2376,6 +2983,7 @@ typedef struct {
     carp_stage *s;
     carp_status (*step)(void *, carp_io *);
     int n_in, n_out, batch;
+    int coro;                             // a blocking stage
     carp_mpmc *in[CARP_STAGE_IO], *out[CARP_STAGE_IO];
     int bound[CARP_STAGE_IO], cap[CARP_STAGE_IO];
 } cstage;
@@ -2417,10 +3025,35 @@ static int cpu_pop(struct carp_hio *h, int i, int *out, int max) {
     return n;
 }
 
+// Out of room on output o (a blocking stage): commit, then reserve again.
+static int cpu_refill(struct carp_hio *h, int o) {
+    cstage *c = h->rt;
+    carp_mpmc_commit(c->out[o], h->buf[o], h->count[o], c->bound[o], c->cap[o]);
+    h->count[o] = 0;
+    if (carp_mpmc_reserve(c->out[o], c->bound[o])) return 1;
+    h->held &= ~(1 << o);
+    return 0;
+}
+
+// Input i: 0 open, 1 closed with items left, 2 closed and empty (every
+// committed item claimed: the tiles' closed_pop).
+static int cpu_avail(struct carp_hio *h, int i) {
+    cstage *c = h->rt;
+    carp_mpmc *q = c->in[i];
+    if (q->open) return 0;
+    return q->head == q->tail ? 2 : 1;
+}
+
 // the worker loop's has_work: can c run now? Sets *final.
 static int has_work(crt *r, cstage *c, int *final, int want) {
     *final = 0;
-    if (c->n_in == 0 || c->pending) return 1;
+    const int p = c->pending;
+    if (c->n_in == 0 || p == 1) return 1;
+    if (p >= 2 && !r->bulk) {             // a blocking stage waits on input p - 2
+        carp_mpmc *q = c->in[p - 2];
+        if (!q->open) return 1;
+        return q->ready >= want;
+    }
     int closed = 1, ready = 0;
     for (int i = 0; i < c->n_in; i++) {
         if (c->in[i]->open) closed = 0;       // open before ready (finish_stage's fence)
@@ -2454,12 +3087,14 @@ static void finish_stage(crt *r, cstage *c) {
 static int try_step(crt *r, cstage *c, int *buf, cworker *w) {
     int final;
     if (!has_work(r, c, &final, 1)) return 0;
-    struct carp_hio h;
-    memset(&h, 0, sizeof h);
-    h.s = c->s; h.pop = cpu_pop; h.rt = c;
+    // a blocking stage keeps one carp_io for its whole life (carp__coro_resume)
+    struct carp_hio local, *h = c->coro ? &c->s->co_hio : &local;
+    memset(h, 0, sizeof *h);
+    h->s = c->s; h->pop = cpu_pop; h->avail = cpu_avail; h->refill = cpu_refill; h->rt = c;
+    h->held = (1 << c->n_out) - 1;
     int o, used = 0;
     for (o = 0; o < c->n_out; o++) {
-        h.buf[o] = buf + used;
+        h->buf[o] = buf + used;
         used += c->bound[o];
         if (!carp_mpmc_reserve(c->out[o], c->bound[o])) break;
     }
@@ -2468,18 +3103,29 @@ static int try_step(crt *r, cstage *c, int *buf, cworker *w) {
         return 0;
     }
     if (r->jitter && (rnd(&w->rng) & 7) == 0) sched_yield();
-    carp_io io = { .final = final, .pending = 0, .h = &h };
     w->at = (int)(c - r->st) * 8 + AT_STEP;
-    carp_status st = c->step(c->s->host_state, &io);
+    carp_status st;
+    int pending;
+    if (c->coro) {
+        c->s->co_io = (carp_io){ .final = final, .h = h, .coro = 1 };
+        st = carp__coro_resume(c->s);
+        pending = c->s->co_io.pending;
+    } else {
+        carp_io io = { .final = final, .pending = 0, .h = h };
+        st = c->step(c->s->host_state, &io);
+        pending = io.pending;
+    }
     w->at = (int)(c - r->st) * 8 + AT_COMMIT;
     if (st == CARP_BLOCKED) {
-        for (o = 0; o < c->n_out; o++) carp_mpmc_unreserve(c->out[o], c->bound[o]);
+        for (o = 0; o < c->n_out; o++)
+            if (h->held >> o & 1) carp_mpmc_unreserve(c->out[o], c->bound[o]);
+        if (c->coro) c->pending = pending;
         w->at = -1;
         return 0;
     }
-    c->pending = io.pending;
+    c->pending = pending;
     for (o = 0; o < c->n_out; o++)
-        carp_mpmc_commit(c->out[o], h.buf[o], h.count[o], c->bound[o], c->cap[o]);
+        if (h->held >> o & 1) carp_mpmc_commit(c->out[o], h->buf[o], h->count[o], c->bound[o], c->cap[o]);
     if (st == CARP_DONE) finish_stage(r, c);
     carp_amoadd(&r->steps, 1);
     w->at = -1;
@@ -2580,8 +3226,10 @@ carp_run_stats carp__run_cpu(carp_graph *g, carp_run_opts opts) {
         free(s->host_state);
         s->host_state = calloc(words ? words : 1, 4);
         memcpy(s->host_state, s->init, s->state_bytes);
+        carp__coro_reset(s);
         c->s = s;
         c->step = (carp_status (*)(void *, carp_io *))carp__host_kinds[s->kind].fn;
+        c->coro = s->coro;
         c->n_in = s->n_in; c->n_out = s->n_out;
         c->batch = s->batch > 1 ? s->batch : 1;
         int used = 0;
@@ -2988,6 +3636,15 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
             dev_write(eva, v->init, v->state_bytes);
             dc->s[i] = v->d;
             dc->s[i].state = eva;
+            if (v->src && v->src->coro) {  // a blocking stage: its carp_coro and stack
+                carp_coro co = carp__coro_plan(v->src->kind);
+                co.state = eva;
+                co.stack = run_alloc(c, co.bytes, 128);
+                dc->s[i].coro = run_alloc(c, CARP_CORO_BYTES, 32);
+                const uint32_t zero[2] = { 0, 0 };   // not suspended
+                dev_write(co.stack, zero, sizeof zero);
+                dev_write(dc->s[i].coro, &co, sizeof co);
+            }
         }
         dc->n_stages = (uint32_t)nvs[c];
         dc->rt_stages = run_alloc(c, CARP_RT_STAGE_BYTES * (nvs[c] ? nvs[c] : 1), 128);

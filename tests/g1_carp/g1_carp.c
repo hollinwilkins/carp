@@ -26,49 +26,36 @@ static inline int g1_m(int id) { return (int)(((unsigned)id * 2654435761u) >> 16
 static inline int g1_key(int v) { return (int)(((unsigned)v * 0x9E3779B1u) >> 28) & (SINKS - 1); }
 static inline int g1_bucket(int v) { return (int)(((unsigned)v * 0x85EBCA6Bu) >> 28) & (BUCKETS - 1); }
 
-typedef struct { int32_t next, end; } src_t;
-typedef struct { int32_t pend[16]; int32_t npend, pidx, id, j, m, has; } exp_t;
+typedef struct { int32_t begin, end; } src_t;
 typedef struct { int32_t count; int32_t sums[BUCKETS]; } acc_t;
 
-__stage__ carp_status g1_src(src_t *s, carp_io *io) {
-    while (carp_room(io, 0) && s->next < s->end) carp_emit(io, 0, s->next++);
-    return s->next == s->end ? CARP_DONE : CARP_CONTINUE;
+// Blocking stages (milestone6.md): each runs from start to end, and waits
+// inside carp_pop for input and inside carp_emit for room.
+__stage__ void g1_src(src_t *s, carp_io *io) {
+    for (int id = s->begin; id < s->end; id++) carp_emit(io, 0, id);
 }
 
-// Variable output with a cursor in State: a big expansion is many steps.
-__stage__ carp_status g1_exp(exp_t *s, carp_io *io) {
-    while (carp_room(io, 0)) {
-        if (!s->has) {
-            if (s->pidx == s->npend) {
-                s->npend = carp_pop(io, 0, s->pend, 16);
-                s->pidx = 0;
-                if (!s->npend) break;
-            }
-            s->id = s->pend[s->pidx++];
-            s->m = g1_m(s->id);
-            s->j = 0;
-            s->has = 1;
+__stage__ void g1_exp(void *unused, carp_io *io) {
+    int buf[16], n;
+    while ((n = carp_pop(io, 0, buf, 16)))
+        for (int k = 0; k < n; k++) {
+            const int id = buf[k], m = g1_m(id);
+            for (int j = 0; j < m; j++) carp_emit(io, 0, (id << 3) | j);
         }
-        while (s->j < s->m && carp_room(io, 0)) carp_emit(io, 0, (s->id << 3) | s->j++);
-        if (s->j == s->m) s->has = 0;
+}
+
+__stage__ void g1_bin(void *unused, carp_io *io) {
+    int buf[BIN_POP], n;
+    while ((n = carp_pop(io, 0, buf, BIN_POP)))
+        for (int j = 0; j < n; j++) carp_emit(io, g1_key(buf[j]), buf[j]);
+}
+
+__stage__ void g1_acc(acc_t *s, carp_io *io) {
+    int buf[16], n;
+    while ((n = carp_pop(io, 0, buf, 16))) {
+        for (int j = 0; j < n; j++) s->sums[g1_bucket(buf[j])] += buf[j];
+        s->count += n;
     }
-    io->pending = s->has || s->pidx < s->npend;
-    return io->final && !io->pending ? CARP_DONE : CARP_CONTINUE;
-}
-
-__stage__ carp_status g1_bin(void *unused, carp_io *io) {
-    int buf[BIN_POP];
-    int n = carp_pop(io, 0, buf, BIN_POP);
-    for (int j = 0; j < n; j++) carp_emit(io, g1_key(buf[j]), buf[j]);
-    return io->final ? CARP_DONE : CARP_CONTINUE;
-}
-
-__stage__ carp_status g1_acc(acc_t *s, carp_io *io) {
-    int buf[16];
-    int n = carp_pop(io, 0, buf, 16);
-    for (int j = 0; j < n; j++) s->sums[g1_bucket(buf[j])] += buf[j];
-    s->count += n;
-    return io->final ? CARP_DONE : CARP_CONTINUE;
 }
 
 /* ------------------------------------------------------------ BlackParrot */
@@ -83,7 +70,7 @@ static void build(carp_graph *g, int bulk, carp_queue **q_out, carp_stage **acc)
     carp_stage *src = carp_stage_new(g, g1_src, &(src_t){ 0, N_IDS }, sizeof(src_t));
     carp_output(src, q_src, 16);
     for (int e = 0; e < 2; e++) {
-        carp_stage *ex = carp_stage_new(g, g1_exp, &(exp_t){ .npend = 0 }, sizeof(exp_t));
+        carp_stage *ex = carp_stage_new(g, g1_exp, 0, 0);
         carp_input(ex, q_src);
         carp_output(ex, q_exp, 16);
         carp_batch(ex, 4);

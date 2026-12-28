@@ -148,7 +148,9 @@ stamp tile
 
 # Stack depth per stage against the 4 KB DMEM (M2-Q2): a warning, not an error.
 "$BIN/riscv32-unknown-elf-dramfs-objdump" -h "$OUT/tile/main.riscv" > "$OUT/tile/sections.txt"
-if ! python3 "$REPO/carp/driver/carp-stack.py" "$OUT/$NAME.callgraph" "$OUT/tile" "$OUT/tile/sections.txt" > "$OUT/stack.txt"; then
+# It also writes the blocking stages' stack sizes, for the hosts' builds.
+if ! python3 "$REPO/carp/driver/carp-stack.py" "$OUT/$NAME.callgraph" "$OUT/tile" "$OUT/tile/sections.txt" \
+        "$OUT/$NAME.carp.stacks.c" > "$OUT/stack.txt"; then
     echo "carpcc: warning: a stage may overflow the tile stack:" >&2; cat "$OUT/stack.txt" >&2
 fi
 [[ "${CARPCC_VERBOSE:-0}" == 1 ]] && cat "$OUT/stack.txt" >&2
@@ -163,7 +165,7 @@ rm -f "$OUT/$NAME.riscv"
 run "$BIN/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} \
     --specs=dramfs.specs --specs=perch.specs -ffunction-sections -Wl,--gc-sections \
     ${DEFS[@]+"${DEFS[@]}"} -I"$OUT" -I"$REPO/carp" \
-    -o "$OUT/$NAME.riscv" "$OUT/$NAME.carp.host.c" "$REPO"/carp/carp.c -lm 2>&1 | grep -v "RWX permissions" >&2 || true
+    -o "$OUT/$NAME.riscv" "$OUT/$NAME.carp.host.c" "$OUT/$NAME.carp.stacks.c" "$REPO"/carp/carp.c -lm 2>&1 | grep -v "RWX permissions" >&2 || true
 [[ -f "$OUT/$NAME.riscv" ]] || { echo "carpcc: BlackParrot build failed" >&2; exit 1; }
 stamp blackparrot
 

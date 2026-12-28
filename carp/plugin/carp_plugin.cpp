@@ -102,7 +102,8 @@ public:
         "carp: device code uses the mutable global '%0'; tiles each have their own copy, so mark it "
         "__device__ if that is intended, or make it const");
     ESignature = D.getCustomDiagID(DiagnosticsEngine::Error,
-        "carp: a __stage__ function must be 'carp_status %0(State *state, carp_io *io)'");
+        "carp: a __stage__ function must be 'void %0(State *state, carp_io *io)' (a blocking stage) "
+        "or 'carp_status %0(State *state, carp_io *io)' (a step function)");
     ELayout = D.getCustomDiagID(DiagnosticsEngine::Error,
         "carp: State type %0 of stage '%1' differs between BlackParrot (RV64) and the tiles (RV32): "
         "%2");
@@ -152,7 +153,10 @@ public:
     if (!GraphOut.empty()) {
       std::error_code EC;
       llvm::raw_fd_ostream OS(GraphOut, EC);
-      for (auto *S : stages) OS << "stage " << S->getName() << "\n";
+      for (auto *S : stages) {
+        OS << "stage " << S->getName() << "\n";
+        if (S->getReturnType()->isVoidType()) OS << "coro " << S->getName() << "\n";   // a blocking stage
+      }
       for (auto *F : device) {
         auto It = uses.find(F);
         if (It == uses.end()) continue;
@@ -173,7 +177,7 @@ private:
         QualType IoT = S->getParamDecl(1)->getType()->getPointeeType().getUnqualifiedType();
         ok = IoT.getAsString().find("carp_io") != std::string::npos;
         std::string R = S->getReturnType().getAsString();
-        ok = ok && R.find("carp_status") != std::string::npos;
+        ok = ok && (S->getReturnType()->isVoidType() || R.find("carp_status") != std::string::npos);
       }
       if (!ok) {
         D.Report(S->getLocation(), ESignature) << S->getName();
@@ -359,9 +363,10 @@ private:
     for (auto *S : stages) {
       QualType ST = S->getParamDecl(0)->getType()->getPointeeType();
       std::string Size = ST->isVoidType() ? "0xffffffffu" : "sizeof(" + ST.getUnqualifiedType().getAsString(PP) + ")";
-      OS << "    { (carp_any_fn)" << S->getName() << ", \"" << S->getName() << "\", " << Size << " },\n";
+      const char *Coro = S->getReturnType()->isVoidType() ? "1" : "0";   // a blocking stage
+      OS << "    { (carp_any_fn)" << S->getName() << ", \"" << S->getName() << "\", " << Size << ", " << Coro << " },\n";
     }
-    if (stages.empty()) OS << "    { 0, 0, 0 },\n";
+    if (stages.empty()) OS << "    { 0, 0, 0, 0 },\n";
     OS << "};\nconst int carp__n_kinds = " << stages.size() << ";\n";
   }
 };
