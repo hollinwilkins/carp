@@ -44,13 +44,17 @@ static float frand(void) {
 
 static const kvg_color CLEAR = { { 1.0f, 1.0f, 1.0f, 1.0f } };
 
-static void scene_generate(int n, int w, int h) {
-    rng = 0x9e3779b9u ^ ((uint32_t)n * 2654435761u) ^ ((uint32_t)w * 40503u + (uint32_t)h);
+// skew: every fourth shape is big (a larger radius and 96 points), so work
+// per path is uneven and a split by path mod 4 puts every big one on the
+// same instance (docs/research/r15-ordered-queues.md, load balance).
+static void scene_generate(int n, int w, int h, int skew) {
+    rng = 0x9e3779b9u ^ ((uint32_t)n * 2654435761u) ^ ((uint32_t)w * 40503u + (uint32_t)h) ^ (skew ? 0x5bd1e995u : 0u);
     const float size = (float)(w < h ? w : h);
     for (int i = 0; i < n; i++) {
+        const int big = skew && i % 4 == 0;
         const float cx = frand() * w, cy = frand() * h;
-        const float r = (0.03f + 0.15f * frand()) * size;
-        const int k = 3 + (int)(frand() * 6.0f);
+        const float r = (big ? 0.2f + 0.2f * frand() : 0.03f + 0.15f * frand()) * size;
+        const int k = big ? 96 : 3 + (int)(frand() * 6.0f);
         const float a0 = frand() * 6.2831853f;
         CHECK(kvg_set_fill(frand() < 0.3f ? kvg_fill_even_odd : kvg_fill_non_zero));
         CHECK(kvg_set_fill_color((kvg_color){ { frand(), frand(), frand(), 0.4f + 0.6f * frand() } }));
@@ -83,9 +87,11 @@ static void scene_generate(int n, int w, int h) {
 
 static int scene_count(const char *name) {
     int n;
-    if (sscanf(name, "shapes-%d", &n) != 1 || n < 0) DIE("unknown scene %s (want shapes-N)", name);
+    if ((sscanf(name, "shapes-%d", &n) != 1 && sscanf(name, "skew-%d", &n) != 1) || n < 0)
+        DIE("unknown scene %s (want shapes-N or skew-N)", name);
     return n;
 }
+static int scene_skew(const char *name) { return strncmp(name, "skew-", 5) == 0; }
 
 static kvg_api *api_init(int w, int h, kvg_backend backend) {
     kvg_options o = { 0 };
@@ -104,7 +110,7 @@ static kvg_api *api_init(int w, int h, kvg_backend backend) {
 static void render(const char *name, int w, int h) {
     CHECK(kvg_clear(CLEAR));
     CHECK(kvg_begin_frame());
-    scene_generate(scene_count(name), w, h);
+    scene_generate(scene_count(name), w, h, scene_skew(name));
     CHECK(kvg_end_frame());
 }
 
