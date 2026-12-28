@@ -1,0 +1,212 @@
+# R15: out-of-order work, in-order joins, and monoid joins
+
+**Status:** first pass (2026-12-28), from carp's code, koivg's source, GRAMPS and cuRE. Line numbers are in our `third_party/koivg/koivg.h` and the carp tree. Nothing here has been built.
+
+**Question** (*from the user*, after M5):
+- "We need to have queues that can run out of order operations, and then a way to join back together in order."
+- "We also need a way to join items that are monoids efficiently. As items come in, there is an operation that can combine neighbors. Multiple disjoint segments are combined using the associative operation on the segments."
+- And, before those, on a queue shared by all geoms: it needs "an upper bound of items", producers that "reserve all of the items they need at once", and a queue that "waits until production stops, then reorders".
+
+**Answer:**
+- **Two pieces: a ticketed fan-out and an ordered join.** A source gives each item a ticket (its place in the order) from an `amoadd` counter. Any instance takes any ticket and works on it out of order. A join downstream releases what the tickets produced in ticket order.
+- **The join is a monoid join.** Each ticket brings a value. The join keeps the disjoint *runs* of consecutive tickets it has seen, each with the in-order combination of its values. A new ticket merges with the run ending just before it and the run starting just after it: at most two combines, O(1) work, and *n* − 1 combines for *n* tickets. The operation must be associative, not commutative.
+- **The ordered join of variable-length output is the same join with concatenation as the monoid.** A run's value is a list of chunks (head and tail pointers). Combining two runs links two lists in O(1). Small monoids (counts, sums, transforms) collapse each run to a few words. Sequences become chunk lists. One structure, one progress argument.
+- **No reorder step is needed.** The join releases the *head run* (the run that starts at the oldest unreleased ticket) as it grows. Nothing waits for production to stop. That is the difference from "wait, then reorder" and from cuRE's sort of its input queue (below).
+- **Memory is bounded and nothing deadlocks if the oldest open ticket never waits on anything but the consumer.** A window *W* caps tickets in flight. Younger tickets take chunks from a pool and block (`CARP_BLOCKED`) when it runs low. A small reserve in the pool is kept for the head ticket. Every wait then points at an older ticket, which is [R4's look-back argument](r4-forward-progress.md#decoupled-look-back).
+- **For kvg2:** the G×F queues and the `owner[d]` merge become F joins, one per band, and geoms take draws from a counter instead of `path % G`. That is the load balance M5 lacks. Later, the same join gives per-curve flattening its offsets and line numbers by scan (koivg's path monoid, `koivg.h:10392`).
+- **The open problem is across cells.** A ticket counter can't be shared across cells: no cell can do atomics on another's memory ([R13](r13-multi-cell.md), `carp_bridge.c:6`). Dynamic tickets work within a cell. Across cells, tickets must be split statically or handed out by one cell over a bridge ([below](#across-cells)).
+
+## Contents
+
+- [Why: what kvg2 does now](#why-what-kvg2-does-now)
+- [Terms](#terms)
+- [Fan-out: tickets](#fan-out-tickets)
+- [The monoid join](#the-monoid-join)
+- [Concatenation: the ordered join](#concatenation-the-ordered-join)
+- [Bounds and forward progress](#bounds-and-forward-progress)
+- [Where the join runs, without compare-and-swap](#where-the-join-runs-without-compare-and-swap)
+- [Monoids koivg needs](#monoids-koivg-needs)
+- [Prior work](#prior-work)
+- [kvg2 on ordered queues](#kvg2-on-ordered-queues)
+- [Across cells](#across-cells)
+- [Plan](#plan)
+- [Open questions](#open-questions)
+
+## Why: what kvg2 does now
+
+kvg2 keeps draw order with R11's ordered merge ([R11](r11-koivg-cpu-backend.md#draw-order-the-ordered-merge)):
+- geom *g* owns the draws whose path is *g* mod *G* (`tests/kvg2/kvg2.c:588`) and handles them in draw order;
+- every geom has a queue to every band, so there are G×F queues (`kvg2.c:595-616`);
+- band *f* pops only from `q[owner[d]][f]` for its next draw *d* (`kvg2.c:458`), and moves on at the end-of-group marker (`kvg2.c:463-474`).
+
+What that costs:
+- **Static load balance.** One large path stalls its geom however many workers are idle. A band waiting on that geom can't touch other geoms' ready records.
+- **G×F queues**, against carp's limits of 32 queues and 12 stages per cell (`carp/include/carp_desc.h:9-10`). Across cells every cross-cell queue adds a `q_p`, a send, a recv and a ring, so the four-cell run (G2F3) needed 12 queues and put 8 stages in cell 0.
+- **Paths, not curves, are the unit of work**, because a path's lines must be numbered in order, and flatten numbers them as it walks the path (R14).
+
+## Terms
+
+- **Ticket** *s*: an item's place in the order, 0, 1, 2, …
+- **Segment**: what one ticket produces for one join: a value, or a sequence of records. It may be empty.
+- **Open / closed**: a ticket is open while its producer may still add to its segment.
+- **Run** [*a*, *b*]: consecutive closed tickets the join has combined, with value *m_a* ⊕ … ⊕ *m_b*.
+- **Head**: the oldest ticket the join hasn't released, *h*. The head run is the run starting at *h*.
+- **Window** *W*: tickets *s* with *h* ≤ *s* < *h* + *W* may be handed out; no others.
+
+## Fan-out: tickets
+
+A **ticketed source** hands out tickets with `carp_count_claim` (`carp/device/carp_queue.h:194`), an `amoadd` on a DRAM word. For kvg2 the ticket is the draw group's first draw index, so no table is needed. Instances of the worker stage claim the next ticket when they finish the last one, so:
+- the oldest open ticket is always held by an instance that is working on it (an instance holds one ticket at a time and claims in order);
+- any number of instances share the work, with no `path % G`.
+
+The admission check is one load: claim only if the counter is below *h* + *W*, where the join publishes *h* to a DRAM word. Otherwise the step returns `CARP_BLOCKED`.
+
+## The monoid join
+
+**State** in a window of *W* slots, slot *s* mod *W*:
+- `done[s]`: closed and inserted;
+- at a run's first slot: its last ticket and its value;
+- at a run's last slot: its first ticket.
+
+This is the usual interval trick: only a run's two ends are kept up to date.
+
+**Insert** closed ticket *s* with value *m*:
+
+```
+a = s; b = s; v = m
+if s > h and done[s-1]:   a = start_of[s-1];   v = value[a] ⊕ v      // L: the run ending at s-1
+if done[s+1]:             b = end_of[s+1];     v = v ⊕ value[s+1]    // R: the run starting at s+1
+done[s] = 1; end_of[a] = b; value[a] = v; start_of[b] = a
+if a == h: release (below)
+```
+
+The combines are in ticket order: L's value, then *m*, then R's. So the monoid needs associativity only. Each insert touches at most three slots and does at most two combines.
+
+**Release**, three kinds:
+- **Reduce per group.** When the head run reaches the end of a group (a draw group, a path), emit its value and start the next group. A group boundary needs no special support: the *segmented* version of a monoid (a value plus a "starts a group" flag, combined with the flag resetting the value) is itself a monoid. Keep groups inside the window, or emit a group's partial value when its run reaches *h* + *W* − 1.
+- **Exclusive scan.** When the head run [*h*, *b*] grows, tickets *h* … *b* get their prefixes in order: start from the value of everything released so far, then fold in each ticket's own value. That needs each ticket's own value kept until release: *W* values. It is a sequential pass in the join, one combine per ticket.
+- **Concatenation.** Hand the head run's chunks to the consumer as they fill ([next section](#concatenation-the-ordered-join)).
+
+Releasing advances *h* and clears the released slots, which lets more tickets be handed out.
+
+## Concatenation: the ordered join
+
+Concatenation of sequences is a monoid with the empty sequence as identity. With chunk lists as values it is cheap:
+- a producer writes its records into fixed-size **chunks** taken from the join's pool (DRAM, like Q3's slots);
+- a ticket's value is the list of its chunks; combining two runs links the first run's tail chunk to the second's head chunk;
+- the consumer reads the head run's chunks in order and returns each to the pool when done.
+
+**The head streams.** The consumer need not wait for the head ticket to close. A full chunk of an open ticket is appended to that ticket's slot; if the ticket is *h*, the consumer reads it at once. So for the oldest ticket the join behaves like a FIFO, and the band can start on a draw group as soon as its first chunk is full. Younger tickets' chunks wait in the pool until their run becomes the head.
+
+**Only references move.** Combining and releasing touch chunk descriptors, never records. cuRE makes the same choice for the same reason: its rasterizer queues hold references into a triangle buffer, so its reordering "only need[s] to move lightweight triangle references" (cuRE §4, p. 140:5).
+
+Chunk size is a tradeoff to measure (R15-Q1): small chunks waste less pool on mostly empty younger segments; large chunks need fewer descriptors and pool operations.
+
+## Bounds and forward progress
+
+**What is bounded:**
+- tickets in flight: *W*, so per-ticket state (a geom's deep stack and window) is *W* × its size;
+- the join's window: *W* slots (and *W* values for a scan);
+- records: the pool, *P* chunks.
+
+None of that grows with the scene.
+
+**What may wait, and on what:**
+1. **A producer of a younger ticket** (*s* > *h*) takes a chunk only if more than *R* chunks are free, *R* the head's reserve. Otherwise its step returns `CARP_BLOCKED` (with `carp_yield` if it is mid-flatten) and frees its worker.
+2. **The producer of the head ticket** may take any free chunk, the reserve included. It waits only for the consumer to return chunks, which it does as it reads the head's chunks. With *R* ≥ 2 (one chunk being filled, one being read) the head always moves.
+3. **The consumer** waits only for the head ticket's next chunk or its close.
+4. **A new ticket** waits only for the window, which moves when the head is released.
+
+Every wait points at the head ticket or the consumer. The head ticket is held by a running instance (see [Fan-out](#fan-out-tickets)), and it waits on nothing but the consumer, which waits on nothing but the head. So the wait-for chain always ends, with any number of workers. This is R4's decoupled look-back argument ([R4](r4-forward-progress.md#decoupled-look-back)) with the one change that a younger ticket may be parked mid-work, because blocking frees its worker rather than spinning.
+
+**Several joins.** A kvg2 geom writes a segment into every band's join (most of them empty or small). The globally oldest open ticket *t*₀ may still be younger than some join's head *h_f*, while the band behind that join finishes earlier tickets. But every ticket before *t*₀ is closed, so band *f* can always release up to *t*₀ without help, and then *t*₀ becomes the head there too. So "the oldest open ticket never waits on anything but consumers" still holds, per join.
+
+**Which ticket is the head** is read from the join's published *h*. A producer that reads a stale *h* only thinks it is younger than it is, which is safe (it uses fewer chunks).
+
+## Where the join runs, without compare-and-swap
+
+HammerBlade has no compare-and-swap. DRAM has `amoadd`, `amoswap` and `amoor`; tile memory has only a 1-bit `amoswap` lock ([R3](r3-tile-execution-model.md), `bsg_manycore_endpoint_standard.sv:182-183, 259`). An insert touches three slots, so the options are:
+
+| Option | How | Cost |
+|---|---|---|
+| **A. In the consumer** | Producers push (ticket, value or chunk descriptor) onto an ordinary Q3 queue. The consumer's step pops them in any order and does the inserts. An instance runs on one worker at a time, so the consumer has exclusive access with no locks. | One small record per chunk through Q3; inserts on the consumer's time |
+| **B. A join stage** | As A, but a separate stage does the inserts and emits in order: a scan that feeds several consumers, or a join whose consumer is busy | One more hop |
+| **C. Locks per slot** | Producers insert themselves, taking slot locks with `amoswap` in ticket order | Lock traffic on every insert; waits inside a step |
+| **D. cuRE's way** | Completion bits plus a consumer-side sort ([Prior work](#prior-work)) | A sort per batch; ordering only, not monoids |
+
+**Recommendation: A**, with B for scans. A is what cuRE's rasterizers do (exclusive access to their own input queue), but with an O(1) insert in place of a radix sort.
+
+## Monoids koivg needs
+
+koivg's GPU backend computes these with whole-buffer scans. Streamed through the join they need no frame-sized buffers:
+
+| Monoid | Where | What it gives |
+|---|---|---|
+| Path monoid | `kvg__path_monoid_combine`, `koivg.h:10392` (type `:1999`) | Per tag: point offset, transform index, subpath start. The setup per-curve flattening needs (`kvg__flatten_segments_at`, `:12227`) |
+| Coverage monoid | `kvg__coverage_monoid_combine`, `:10533` (type `:2036`) | Per draw: coverage index and tag bits (kvg2's draw groups use `kvg__coverage_tag_previous`) |
+| Draw and layer monoids | `:10641`, `:10722` | Draw and layer offsets |
+| Line count (sum) | new | Each curve's first line number: the exclusive scan of lines per curve. Replaces the GPU's bump counter (`kvg__lines_alloc`, used at `:12571`), whose line numbers depend on thread timing |
+| Bounding box (min/max) | GPU: atomic min/max on `bboxes` | Per path. The vcaches have no `amomin`/`amomax` ([R3](r3-tile-execution-model.md)), so a join is the natural way to combine them here |
+| Concatenation | this note | Ordered tile records to the bands |
+
+## Prior work
+
+**GRAMPS** (Sugerman et al., TOG 28(1), 2009):
+- Queues are "strictly FIFO by default". A graph may tag a queue unordered, because "maintaining FIFO order limits parallelism within instanced stages and incurs costs associated with tracking and buffering out-of-order packets" (§3.3, p. 4:5).
+- Shader stages keep order by **prereservation**: GRAMPS reserves output packets as input packets arrive, so "the commit order of output packets corresponds exactly to the order of input packets" (§3.3.3, p. 4:5). That is the user's "reserve all at once"; it works because a shader instance's output size is fixed.
+- The Direct3D graph gives each input a sequence number, and "a singleton ReOrder (RO) stage" restores total order before the rasterizer (§4.1, p. 4:7).
+- Ordered queues cost memory: "when instances complete out of order … GRAMPS cannot make their output available downstream or reclaim it until the missing stragglers arrive" (§6, p. 4:9).
+
+The monoid join differs in two ways: segment sizes are variable (koivg's tiles per draw are not known before the walk), and the head streams, so a straggler holds back only what is behind it, within the window and pool.
+
+**cuRE** (Kenzel, Kerbl, Schmalstieg, Steinberger; TOG 37(4), 2018), §4 "Primitive order", pp. 140:5-140:7:
+- Geometry blocks add triangles to rasterizer queues in arbitrary order. "We cannot afford the bandwidth for a fragment reorder buffer", so order is restored *before* rasterization, by the rasterizer, which has "exclusive access … to its input queue".
+- Completion is tracked with a bitmask ring, one bit per primitive, set when a primitive is queued or culled. The lowest unset bit gives *p_arr*: everything below it is accounted for. "A simple counter is not a viable alternative … as updating it would require serialization."
+- The rasterizer sorts its queue by primitive id with a block-wide radix sort in a sliding window, and consumes only up to the complete prefix *p_rdy*.
+- Restoring primitive order "costs up to 20% of performance" (§7, p. 140:9).
+
+cuRE's *p_arr* is exactly a monoid join over "done" flags: the end of the head run. The difference is that its join is a scan for the first zero bit, and the order is restored by sorting references. The monoid join inserts in O(1) and orders by construction, so it never sorts.
+
+**Decoupled look-back** (Merrill and Garland, 2016): a single-pass scan where partitions are claimed in ticket order and each waits on its predecessors. Measured on our tiles at 31.3, 18.6, 14.9 and 13.0 cycles per element with 1-4 workers ([bringup.md B9](../bringup.md); `bench/manycore/scan_lookback`). It is faster than a join when tickets finish nearly in order, but it can't park a ticket mid-work: a partition that waits holds its worker. The join tolerates any completion order and any parking.
+
+**Parks** (bounded-buffer deadlock in reconvergent graphs; [R4](r4-forward-progress.md#joins)): the ordered join is R4's "make the join independent: carry keys with items and merge later", with the bound on skew set by *W* and the pool.
+
+## kvg2 on ordered queues
+
+```
+counter ──tickets──> geom[G] ──chunks of tile records, by band──> join[f] ──in order──> band[f]
+                       (any draw group)                           (one per band, in band f's step)
+```
+
+- **geom**: claims the next draw group (ticket = its first draw) when the window allows. Flattens and tile-walks as now, writing each tile record into the chunk of the record's band. Pushes a chunk descriptor to that band's input queue when a chunk fills, and closing descriptors to every band at the end of the group (the end-of-group marker, now carrying the ticket).
+- **band**: pops descriptors in any order, inserts them (option A), and reads the head run's chunks. At each group's close it sorts, draws strips and blends as now.
+- **Queues:** F input queues and F pools, instead of G×F queues. *G* is limited only by stages per cell.
+- **Memory:** the band still collects a whole group before sorting (R14: the per-draw, per-row barrier), so its record buffer stays. The pool adds *P* chunks per band, and *W* bounds the geoms' stacks and windows as now.
+
+## Across cells
+
+- **Joins in the consumer's cell.** A band in cell C must read chunks in C's DRAM. Chunks written in cell P are unreachable from C, so a cross-cell join needs a bridge that moves chunk contents, tagged with their ticket, into C's pool.
+- **The bridge's ring is FIFO.** If its front frame belongs to a younger ticket and C's pool is down to the head's reserve, recv can't place it, and the head's frames behind it are stuck. So recv must either have its own reserve per sending cell, or the cells must join their own tickets first: each producer cell runs a join that puts its tickets in order, the bridge carries that ordered stream, and C merges the cells' ordered streams by ticket.
+- **Tickets can't come from one counter across cells.** No cell can `amoadd` another cell's memory. Either tickets are split statically between cells (as draws are split between geoms now) and dynamically within a cell, or one cell hands out tickets over a request bridge, at a round trip per claim. The merge in C must also know which cell holds the next ticket. That is a table written by the claiming cell, or a static split.
+
+The first version should keep tickets dynamic within a cell and split statically between cells, with the per-cell join (R15-Q4).
+
+## Plan
+
+1. **Join library** (`carp/device/carp_join.h`): window, insert, release for a value monoid and for chunk concatenation, running in a consumer's step (option A). Tests in the style of `bench/manycore/q_mpmc`:
+   - an exclusive scan of integers, tickets completed in a random order by several producers, against a sequential scan;
+   - concatenation of variable-length segments (some empty, some longer than the pool's free space), against sequential output;
+   - a test that the head always moves with the pool at its reserve.
+2. **kvg2 on ordered queues**: ticketed geoms and F joins, byte-identical against the current kvg2 and koivg, on x86 and the board. Compare cycles with G×F, and per-scene imbalance (a scene with one large path).
+3. **Across cells**: per-cell joins and a static split between cells, in the simulator.
+4. **Later**: per-curve flattening with path-monoid and line-count scans ([milestone5.md](../planning/milestone5.md) M5-I3, done with tickets instead of counted markers).
+
+## Open questions
+
+| ID | Question | Where it gets answered |
+|---|---|---|
+| R15-Q1 | Chunk size, pool size *P* and reserve *R* for kvg2's records: what is the cost in cycles and memory? | Plan step 2 |
+| R15-Q2 | Window *W*: how far ahead must geoms run to hide one slow draw group? | Plan step 2 |
+| R15-Q3 | Is an insert on the band's time (option A) cheap enough, or does it need its own stage (B)? | Plan steps 1-2 |
+| R15-Q4 | Across cells: per-cell joins plus a merge, or a reserve per sending cell in one join? Static ticket split, or a ticket bridge? | Plan step 3 |
+| R15-Q5 | Per-curve flattening: does the path-monoid scan plus line-count scan beat per-path flattening once geoms balance by cost? | Plan step 4 |
