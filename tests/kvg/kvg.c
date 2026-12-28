@@ -10,10 +10,10 @@
 // draw k takes the draws the owner table gives it, in order, and runs the CPU
 // backend's per-draw work on each (flatten, tile, sort, strips: the loop body
 // of kvg__cpu_batch_draws, koivg.h:44615). It sends each strip, in pieces
-// that fit a step, to the fine instance that owns the strip's tile row, then
-// an end-of-draw marker to every fine instance. fine f merges the draws in
-// order: draw d comes from queue q[owner[d]][f] (CARP_BLOCKED while that
-// queue is empty), and blends into its rows of the float target as the CPU
+// that fit an output's bound, to the fine instance that owns the strip's
+// tile row, then an end-of-draw marker to every fine instance. fine f merges
+// the draws in order: draw d comes from queue q[owner[d]][f] (carp_pop waits
+// on that queue), and blends into its rows of the float target as the CPU
 // backend's fine does (kvg__cpu_fine_strips, koivg.h:45356). It then encodes
 // its rows to RGBA8 as kvg_encode does (kvg__cpu_encode_rows, koivg.h:46571).
 // BlackParrot loads the scene kvg-tool encoded, runs the graph in several
@@ -32,7 +32,6 @@
 #define MAX_D 4
 #define MAX_F 4
 #define END_OF_DRAW 0xffffffffu
-#define FINE_RECORDS 16           // records a fine step blends at most
 #define DRAWN(dr) (((dr)->flags & (KVGS_DRAW_PATH | KVGS_DRAW_SKIP)) == KVGS_DRAW_PATH)
 
 _Static_assert(sizeof(kvg__frame_info) == KVGS_INFO_WORDS * 4, "kvg__frame_info differs from the scene's");
@@ -41,15 +40,9 @@ _Static_assert(sizeof(kvg__coverage_monoid) == 20, "kvg__coverage_monoid differs
 // States hold only 32-bit words: BlackParrot (RV64) writes them, the tiles
 // (RV32) and x86 read them.
 typedef struct {
-    carp_dptr scene, owner, scratch, stack;
+    carp_dptr scene, owner, scratch;
     uint32_t temp_cap, alphas_cap, strips_cap;   // bytes, words, strips
-    uint32_t stack_bytes;      // its DRAM stack, for the per-draw work (carp_deep_call)
     uint32_t k, F, bound;      // its index, fine instances, words per output a step
-    uint32_t d;                // the draw it is on (global index)
-    uint32_t phase;            // 0: find the next draw; 1: send its strips; 2: its markers
-    uint32_t strip, col;       // send cursor: strip, dense columns of it sent
-    uint32_t strips_n;         // the current draw's strips
-    uint32_t marks;            // markers sent (a bit per fine instance)
     uint32_t lines_path;       // the path whose lines are in the scratch (~0: none)
     uint32_t lines_n, draw_mark;
     uint32_t overflow;         // kvg__cpu_overflow bits seen (a draw dropped)
@@ -59,9 +52,6 @@ typedef struct {
 typedef struct {
     carp_dptr scene, owner, target, out;
     uint32_t f, F;
-    uint32_t d;                // the next draw to merge
-    uint32_t phase;            // 0: clear its rows; 1: merge; 2: encode
-    uint32_t row;              // encode cursor (tile row)
     uint32_t error;            // inputs ended before every draw's marker
     uint32_t popped[MAX_D];    // words popped per input (sizes bulk queues)
 } fine_t;
@@ -100,10 +90,9 @@ static void draw_scratch(draw_t *s, kvg__cpu_scratch *x) {
     x->alphas_cap = s->alphas_cap;
     x->strips = (kvg__strip *)(base + s->temp_cap + 4u * s->alphas_cap);
     x->strips_cap = s->strips_cap;
-    x->strips_n = s->strips_n;
 }
 
-// Separate frames, so the tile stack holds one of them at a time (4 KB DMEM)
+// Separate frames, so the stack holds one of them at a time
 #define NOINLINE __attribute__((noinline))
 static NOINLINE kvg_u32 flatten(const kvg__cpu_batch *b, const kvg__coverage_monoid *cm, const kvg__path_monoid *pm,
                                 kvg__path_entry entry, kvg_u32 first, kvg_u32 end, kvg__segment *segments,
@@ -118,9 +107,9 @@ static NOINLINE void draw_path(kvg__cpu_scratch *x, const kvg__cpu_batch *b, con
 // The CPU backend's work on one draw (kvg__cpu_batch_draws, koivg.h:44692-44721):
 // its path's lines (unless the draw before, of the same path, made them),
 // then its strips.
-static NOINLINE void draw_strips(draw_t *s, uint32_t *sc, kvg__cpu_scratch *x) {
+static NOINLINE void draw_strips(draw_t *s, uint32_t *sc, kvg__cpu_scratch *x, uint32_t di) {
     const kvgs_header *hd = (const kvgs_header *)sc;
-    const kvgs_draw *dr = (const kvgs_draw *)(sc + hd->draws_off) + s->d;
+    const kvgs_draw *dr = (const kvgs_draw *)(sc + hd->draws_off) + di;
     const kvgs_batch *kb = (const kvgs_batch *)(sc + hd->batches_off) + dr->batch;
     kvg__cpu_batch b;
     scene_batch(sc, dr->batch, &b);
@@ -155,69 +144,45 @@ static NOINLINE void draw_strips(draw_t *s, uint32_t *sc, kvg__cpu_scratch *x) {
     if (x->strips_n > s->strips_hwm) s->strips_hwm = x->strips_n;
 }
 
-// Sends the current draw's strips from the cursor on. A strip goes out in
-// pieces of at most bound - 3 dense columns; only the last keeps the solid
-// run (milestone3.md 4.3). Returns 0 when an output is out of room.
-static int send_strips(draw_t *s, const kvg__cpu_scratch *x, carp_io *io) {
-    for (; s->strip < s->strips_n; s->strip++, s->col = 0) {
-        const kvg__strip p = x->strips[s->strip];
+// Sends the draw's strips. A strip goes out in pieces of at most bound - 3
+// dense columns; only the last keeps the solid run (milestone3.md 4.3).
+// Each queue has one producer, so a piece's words stay together.
+static void send_strips(draw_t *s, const kvg__cpu_scratch *x, carp_io *io) {
+    for (uint32_t si = 0; si < x->strips_n; si++) {
+        const kvg__strip p = x->strips[si];
         const int q = (int)(((p.xy >> 16) / KVG__TILE_HEIGHT) % s->F);
         const uint32_t dense = kvg__strip_dense(p), most = s->bound - 3u;
+        uint32_t col = 0;
         do {
-            const uint32_t m = dense - s->col < most ? dense - s->col : most;
-            if (carp_room(io, q) < (int)(3u + m)) return 0;
-            const uint32_t solid = s->col + m == dense ? kvg__strip_solid(p) : 0u;
+            const uint32_t m = dense - col < most ? dense - col : most;
+            const uint32_t solid = col + m == dense ? kvg__strip_solid(p) : 0u;
             carp_emit(io, q, (int)m);
-            carp_emit(io, q, (int)(((p.xy & 0xffffu) + s->col) | (p.xy & 0xffff0000u)));
+            carp_emit(io, q, (int)(((p.xy & 0xffffu) + col) | (p.xy & 0xffff0000u)));
             carp_emit(io, q, (int)(m | (solid << 12) | (kvg__strip_rows(p) << 24)));
-            for (uint32_t j = 0; j < m; j++) carp_emit(io, q, (int)x->alphas[p.alpha + s->col + j]);
+            for (uint32_t j = 0; j < m; j++) carp_emit(io, q, (int)x->alphas[p.alpha + col + j]);
             s->words += 3u + m;
-            s->col += m;
-        } while (s->col < dense);
+            col += m;
+        } while (col < dense);
     }
-    return 1;
 }
 
-// draw_strips on the stage's DRAM stack: koivg's flattener and stroker need
-// more than 2 KB of stack, more than the tile's DMEM has left
-typedef struct { draw_t *s; uint32_t *sc; kvg__cpu_scratch *x; } deep_args;
-static void draw_strips_deep(void *p) {
-    deep_args *a = (deep_args *)p;
-    draw_strips(a->s, a->sc, a->x);
-}
-
-__stage__ carp_status kvg_draw(draw_t *s, carp_io *io) {
+// The per-draw work runs on the stage's own stack, in DRAM: koivg's
+// flattener and stroker need more than 2 KB of it (carpcc's stack report).
+__stage__ void kvg_draw(draw_t *s, carp_io *io) {
     uint32_t *sc = (uint32_t *)carp_ptr(s->scene);
     const kvgs_header *hd = (const kvgs_header *)sc;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
     const uint32_t *owner = (const uint32_t *)carp_ptr(s->owner);
     kvg__cpu_scratch x;
     draw_scratch(s, &x);
-    if (s->phase == 0u) {
-        while (s->d < hd->draws_n && !(owner[s->d] == s->k && DRAWN(&draws[s->d]))) s->d++;
-        if (s->d == hd->draws_n) return CARP_DONE;
-        deep_args a = { s, sc, &x };
-        carp_deep_call(draw_strips_deep, &a, s->stack, s->stack_bytes);
-        s->strips_n = x.strips_n;
-        s->strip = s->col = s->marks = 0;
-        s->phase = 1;
-    }
-    if (s->phase == 1u) {
-        if (!send_strips(s, &x, io)) return CARP_CONTINUE;
-        s->phase = 2;
-    }
-    for (uint32_t f = 0; f < s->F; f++)
-        if (!(s->marks & (1u << f)) && carp_room(io, (int)f) > 0) {
-            carp_emit(io, (int)f, (int)END_OF_DRAW);
-            s->marks |= 1u << f;
-            s->words++;
-        }
-    if (s->marks == (1u << s->F) - 1u) {
-        s->d++;
+    for (uint32_t d = 0; d < hd->draws_n; d++) {
+        if (owner[d] != s->k || !DRAWN(&draws[d])) continue;
+        draw_strips(s, sc, &x, d);
+        send_strips(s, &x, io);
+        for (uint32_t f = 0; f < s->F; f++) carp_emit(io, (int)f, (int)END_OF_DRAW);
+        s->words += s->F;
         s->draws++;
-        s->phase = 0;
     }
-    return CARP_CONTINUE;
 }
 
 // One strip piece blended into the target (kvg__cpu_fine_strips' solid,
@@ -226,7 +191,7 @@ static void fine_blend(fine_t *s, carp_io *io, int in, const float *color, uint3
     const kvgs_header *hd = (const kvgs_header *)carp_ptr(s->scene);
     float *target = (float *)carp_ptr(s->target);
     int w2[2];
-    carp_pop(io, in, w2, 2);
+    carp_pop_n(io, in, w2, 2);
     const uint32_t xy = (uint32_t)w2[0], widths = (uint32_t)w2[1];
     const uint32_t sx = xy & 0xffffu, y0 = xy >> 16;
     const uint32_t solid = (widths >> 12) & 0xfffu, rows = (widths >> 24) & 0xfu;
@@ -242,7 +207,7 @@ static void fine_blend(fine_t *s, carp_io *io, int in, const float *color, uint3
         if (i < m) {
             if (used == have) {
                 have = m - i < 8u ? m - i : 8u;
-                carp_pop(io, in, alphas, (int)have);
+                carp_pop_n(io, in, alphas, (int)have);
                 used = 0;
             }
             aw = (uint32_t)alphas[used++];
@@ -280,49 +245,34 @@ static void fine_encode(fine_t *s, uint32_t tr) {
         }
 }
 
-__stage__ carp_status kvg_fine(fine_t *s, carp_io *io) {
+__stage__ void kvg_fine(fine_t *s, carp_io *io) {
     uint32_t *sc = (uint32_t *)carp_ptr(s->scene);
     const kvgs_header *hd = (const kvgs_header *)sc;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
     const uint32_t *owner = (const uint32_t *)carp_ptr(s->owner);
     const uint32_t rows = (hd->height + 3u) / 4u;
-    int progress = 0;
-    if (s->phase == 0u) {                  // its rows cleared (the target's clear color)
-        float *target = (float *)carp_ptr(s->target);
-        for (uint32_t tr = s->f; tr < rows; tr += s->F) {
-            const uint32_t y1 = tr * 4u + 4u < hd->height ? tr * 4u + 4u : hd->height;
-            for (size_t i = (size_t)tr * 4u * hd->width; i < (size_t)y1 * hd->width; i++)
-                for (int k = 0; k < 4; k++) target[i * 4u + k] = hd->clear[k];
-        }
-        s->phase = 1;
-        progress = 1;
+    float *target = (float *)carp_ptr(s->target);
+    for (uint32_t tr = s->f; tr < rows; tr += s->F) {   // its rows cleared (the target's clear color)
+        const uint32_t y1 = tr * 4u + 4u < hd->height ? tr * 4u + 4u : hd->height;
+        for (size_t i = (size_t)tr * 4u * hd->width; i < (size_t)y1 * hd->width; i++)
+            for (int k = 0; k < 4; k++) target[i * 4u + k] = hd->clear[k];
     }
-    if (s->phase == 1u) {
-        for (int n = 0; n < FINE_RECORDS && s->d < hd->draws_n;) {
-            const kvgs_draw *dr = &draws[s->d];
-            if (!DRAWN(dr)) { s->d++; continue; }
-            const int in = (int)owner[s->d];
+    for (uint32_t d = 0; d < hd->draws_n; d++) {      // the draws in order
+        const kvgs_draw *dr = &draws[d];
+        if (!DRAWN(dr)) continue;
+        const int in = (int)owner[d];
+        for (;;) {
             int hdr;
-            if (!carp_pop(io, in, &hdr, 1)) break;
-            progress = 1;
-            n++;
-            if ((uint32_t)hdr == END_OF_DRAW) { s->d++; s->popped[in]++; continue; }
+            if (!carp_pop(io, in, &hdr, 1)) { s->error = 1; return; }   // a draw stage stopped early
+            if ((uint32_t)hdr == END_OF_DRAW) { s->popped[in]++; break; }
             fine_blend(s, io, in, dr->color, (uint32_t)hdr);
             s->popped[in] += 3u + (uint32_t)hdr;
         }
-        if (s->d < hd->draws_n) {
-            if (io->final) { s->error = 1; return CARP_DONE; }   // a draw stage stopped early
-            return progress ? CARP_CONTINUE : CARP_BLOCKED;
-        }
-        s->phase = 2;
-        s->row = s->f;
     }
-    if (s->row < rows) {                   // a tile row a step
-        fine_encode(s, s->row);
-        s->row += s->F;
+    for (uint32_t row = s->f; row < rows; row += s->F) {
+        fine_encode(s, row);
+        carp_yield();                  // a tile row at a time, as the step version
     }
-    if (s->row < rows) { io->pending = 1; return CARP_CONTINUE; }
-    return CARP_DONE;
 }
 
 /* ------------------------------------------------------------ BlackParrot */
@@ -334,7 +284,6 @@ __stage__ carp_status kvg_fine(fine_t *s, carp_io *io) {
 #define TEMP_BYTES (2u << 20)       // a draw instance's scratch: temp, alphas, strips
 #define ALPHA_WORDS (128u << 10)
 #define STRIPS_N (32u << 10)
-#define STACK_BYTES (16u << 10)    // a draw instance's DRAM stack
 #define STREAM_CAP 256              // a queue's words, streaming
 #ifndef KVG_SPREAD
 #define KVG_SPREAD 0                // 1: draws in cell 0, fine f in cell 1 + f mod (cells - 1) (milestone4.md 4.4)
@@ -365,7 +314,7 @@ static const kvgs_header *hd;
 // write the target and image rows in their own cell's DRAM (cell 0 only,
 // unless KVG_SPREAD).
 static carp_dptr d_scene[MAX_CELLS], d_owner[MAX_CELLS], d_target[MAX_CELLS], d_out[MAX_CELLS];
-static carp_dptr d_scratch[MAX_D], d_stack[MAX_D];
+static carp_dptr d_scratch[MAX_D];
 static int n_cells = 1, cur_F = 1;
 
 static int fine_cell(int f) { return n_cells > 1 ? 1 + f % (n_cells - 1) : 0; }
@@ -417,7 +366,6 @@ static int run(const config *c, int print_png) {
     carp_stage *ds[MAX_D], *fs[MAX_F];
     for (int k = 0; k < D; k++) {
         draw_t st = { .scene = d_scene[0], .owner = d_owner[0], .scratch = d_scratch[k],
-                      .stack = d_stack[k], .stack_bytes = STACK_BYTES,
                       .temp_cap = TEMP_BYTES, .alphas_cap = ALPHA_WORDS, .strips_cap = STRIPS_N,
                       .k = (uint32_t)k, .F = (uint32_t)F, .bound = (uint32_t)bound, .lines_path = ~0u };
         ds[k] = carp_stage_new(g, kvg_draw, &st, sizeof st);
@@ -488,9 +436,6 @@ int main(void) {
     }
     for (int k = 0; k < MAX_D; k++) {
         d_scratch[k] = carp_alloc(TEMP_BYTES + 4u * ALPHA_WORDS + STRIPS_N * (uint32_t)sizeof(kvg__strip));
-        d_stack[k] = carp_alloc(STACK_BYTES);
-        static const uint32_t zero[CARP_DEEP_CTX_BYTES / 4];
-        carp_write(d_stack[k], zero, sizeof zero);      // not suspended (carp_deep_call)
     }
     carp_print("kvg: "); carp_print_u(hd->width); carp_print("x"); carp_print_u(hd->height);
     carp_print(" draws="); carp_print_u(hd->draws_n); carp_print(" strips="); carp_print_u(hd->strips_n);

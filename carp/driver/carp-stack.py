@@ -12,17 +12,19 @@ step (main -> carp_device_main -> carp_worker -> try_step) come on top.
 Functions run by carp_deep_call ("deep" lines) use their own stack: their
 depth is reported, not counted in the caller's.
 A blocking stage ("coro" lines, milestone6.md) runs on a stack of its own,
-not the tile's: the tiles' DMEM coroutine area when it fits (CORO_DMEM),
-else a stack in DRAM. STACKS_C gets carp__kind_stack[], each blocking
+not the tile's: a stack in DRAM, or the tiles' DMEM coroutine area when the
+build has one (-DCARP_CORO_DMEM=BYTES, which carpcc passes in the
+environment) and it fits. STACKS_C gets carp__kind_stack[], each blocking
 stage's need by kind (its depth plus a margin for the runtime's frames under
 it), 0 for a step function; the host picks the mode from it.
 Exit status 1 when a step function leaves less than 256 bytes free.
 """
-import glob, re, sys
+import glob, os, re, sys
 
 graph, tiledir, objdump = sys.argv[1:4]
 stacks_c = sys.argv[4] if len(sys.argv) > 4 else None
-CORO_DMEM, MARGIN = 1024, 384  # carp.h's CARP_CORO_DMEM; carp__coro_switch's frame, coro_start, carp__pop_wait
+CORO_DMEM = int(os.environ.get("CARP_CORO_DMEM", "0").rstrip("uU"), 0)   # carp.h's CARP_CORO_DMEM
+MARGIN = 384   # carp__coro_switch's frame, coro_start, carp__pop_wait
 su = {}
 for f in glob.glob(tiledir + "/*.su"):
     for line in open(f):
