@@ -5,7 +5,8 @@
 #
 #   scripts/hb-multicell.sh setup            # clone bsg_replicant into build/, patch it
 #   scripts/hb-multicell.sh run EXAMPLE [MACHINE]
-#                                            # build and run examples/cuda/EXAMPLE
+#                                            # build and run examples/cuda/EXAMPLE,
+#                                            # or our tests/multicell/EXAMPLE
 #   scripts/hb-multicell.sh env              # print the environment (source <(...))
 #
 # MACHINE defaults to pod_X2Y2_ruche_X4Y2_hbm: 2x2 cells (pods) of 4x2 tiles.
@@ -50,6 +51,11 @@ do_run() {
     local ex="$1" machine="${2:-pod_X2Y2_ruche_X4Y2_hbm}"
     eval "$(env_lines)"
     local dir="$CLONE/examples/cuda/$ex"
+    # Our own examples live in tests/multicell/EXAMPLE. The example Makefiles
+    # find bsg_replicant with `git rev-parse`, so copy them into the clone.
+    if [[ -d "$REPO/tests/multicell/$ex" ]]; then
+        mkdir -p "$dir"; cp -r "$REPO/tests/multicell/$ex/." "$dir/"
+    fi
     [[ -d "$dir" ]] || { echo "no example $ex" >&2; exit 1; }
     local log="$REPO/logs/hb-multicell-$ex.$machine-$(date +%Y%m%d-%H%M%S).log"
     mkdir -p "$REPO/logs"
