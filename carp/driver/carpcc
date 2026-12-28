@@ -146,14 +146,14 @@ if ! run make -s -C "$OUT/tile" main.riscv "${MAKEVARS[@]}" > "$OUT/tile/build.l
 fi
 stamp tile
 
-# Stack depth per stage against the 4 KB DMEM (M2-Q2): a warning, not an error.
+# Stack depth per stage, and the tile's own stack in 4 KB DMEM (M2-Q2): a warning, not an error.
 "$BIN/riscv32-unknown-elf-dramfs-objdump" -h "$OUT/tile/main.riscv" > "$OUT/tile/sections.txt"
 # It also writes the blocking stages' stack sizes, for the hosts' builds.
 CORO_DMEM=0
 for d in "${DEFS[@]:-}"; do [[ "$d" == -DCARP_CORO_DMEM=* ]] && CORO_DMEM="${d#-DCARP_CORO_DMEM=}"; done
 if ! CARP_CORO_DMEM="$CORO_DMEM" python3 "$REPO/carp/driver/carp-stack.py" "$OUT/$NAME.callgraph" "$OUT/tile" "$OUT/tile/sections.txt" \
         "$OUT/$NAME.carp.stacks.c" > "$OUT/stack.txt"; then
-    echo "carpcc: warning: a stage may overflow the tile stack:" >&2; cat "$OUT/stack.txt" >&2
+    echo "carpcc: warning: the tile's stack may overflow:" >&2; cat "$OUT/stack.txt" >&2
 fi
 [[ "${CARPCC_VERBOSE:-0}" == 1 ]] && cat "$OUT/stack.txt" >&2
 

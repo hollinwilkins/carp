@@ -15,7 +15,8 @@
  *   - by the host pass, where the keywords are plain C.
  *
  * Keywords:
- *   __stage__   a stage function: carp_status f(State *s, carp_io *io)
+ *   __stage__   a stage function: void f(State *s, carp_io *io), run as a
+ *               coroutine until it returns (milestone6.md)
  *   __device__  a mutable global with one copy per tile (per worker thread
  *               on x86)
  *   __host__    host only (the plugin rejects calls from device code)
@@ -29,7 +30,7 @@
  *
  * Platforms (chosen from the target; carpcc defines CARP_PLATFORM_HB):
  *   tiles                RV32 (__riscv_xlen == 32): the worker loop, the
- *                        tiles' main and carp_deep_call/carp_yield
+ *                        blocking stages' coroutines, the tiles' main
  *   CARP_PLATFORM_BP     RV64: BlackParrot drives the board's tiles
  *   CARP_PLATFORM_X86    x86-64 or AArch64: carp_run is the CPU runtime
  *                        (the tiles' worker loop and queues on threads),
@@ -49,10 +50,10 @@
  *
  * Contents:
  *   public:          platform, keywords, descriptor, tile primitives, queues,
- *                    the step API (tiles, host), shared words, the host API,
+ *                    the stage API (tiles, host), shared words, the host API,
  *                    ordered queues, BlackParrot helpers
  *   implementation:  tiles (worker, bridges, main); host (graph,
- *                    carp_run_host, deep calls); BlackParrot; x86 (buffers,
+ *                    carp_run_host, coroutines); BlackParrot; x86 (buffers,
  *                    the CPU runtime); cuda-lite (several cells)
  */
 #ifndef CARP_H
@@ -211,8 +212,6 @@ typedef struct { uint32_t ring, size, head, _pad; } carp_recv_state;
 #define CARP_ERR_KIND  2
 
 typedef uint32_t carp_dptr;    // a manycore address (DRAM or tile memory)
-#define CARP_DEEP_CTX_BYTES 216u
-#define CARP_DEEP_SUSPENDED 0x5a5ec0deu
 
 // A step's status (both sides): CARP_CONTINUE, run me again; CARP_DONE, I'm
 // finished (after flushing on io->final); CARP_BLOCKED, I made no progress
@@ -540,17 +539,21 @@ static inline int carp_count_claim(volatile int *next, int k, int n, int *begin,
 
 #ifdef CARP__TILE
 /* ================================================================
- * The step API on the tiles, and the worker (milestone1.md, section 4)
+ * The stage API on the tiles, and the worker (milestone1.md section 4,
+ * milestone6.md)
  * ================================================================ */
-// carp device runtime, M1 (docs/planning/milestone1.md, section 4).
-//
-// A graph is an array of stage instances in DRAM, sorted downstream first.
-// Every worker tile runs carp_worker(): it claims a stage instance
-// (amoswap on its claim word), checks that it can run (input, or a source
-// with work, or closed inputs to flush) and reserves `bound[o]` slots on each
-// output queue, runs one step, commits what the step emitted, and goes back
-// to the most downstream stage. A step never waits on other stages
-// (docs/research/r4-forward-progress.md, rules 1-3).
+// A stage function, void f(State *s, carp_io *io), runs as a coroutine
+// until it returns: carp_pop waits for input, carp_emit for room,
+// carp_yield and carp_yield_on for other stages. A graph is an array of
+// stage instances in DRAM, sorted downstream first. Every worker tile runs
+// carp_worker(): it claims a stage instance (amoswap on its claim word),
+// checks that it can run (the input or room it waits for, or closed inputs)
+// and reserves `bound[o]` slots on each output queue, runs one step (resumes
+// the stage until it waits), commits what it emitted, and goes back to the
+// most downstream stage. A step never waits on other stages: a stage that
+// must wait gives its tile back (docs/research/r4-forward-progress.md,
+// rules 1-3). Internally a step is a carp_step_fn: the bridges between cells
+// and M1's tests (tests/g1) are written as such.
 
 
 #define CARP_MAX_IO 8
@@ -621,14 +624,15 @@ static inline int carp_try_pop(carp_io *io, int i, int *out, int max) {
     io->popped += n;
     return n;
 }
-// Pops up to max items from input i. A blocking stage waits for at least
-// one; 0 means the input is closed and empty. (A step function never waits.)
+// Pops up to max items from input i, waiting for at least one. 0 means the
+// input is closed and empty: its producers are done. (A carp_step_fn
+// never waits: there it is carp_try_pop.)
 static inline int carp_pop(carp_io *io, int i, int *out, int max) {
     int n = carp_try_pop(io, i, out, max);
     return n || !io->coro ? n : carp__pop_wait(io, i, out, max);
 }
-// Emits one item on output o. A blocking stage waits for room; a step
-// function must stay within bound[o].
+// Emits one item on output o, waiting for room. (A carp_step_fn must stay
+// within bound[o].)
 static inline void carp_emit(carp_io *io, int o, int v) {
     if (io->count[o] == io->bound[o]) carp__emit_wait(io, o, 1);
     io->buf[o][io->count[o]++] = v;
@@ -641,6 +645,7 @@ static inline void carp_emit_n(carp_io *io, int o, const int *v, int n) {
     for (int k = 0; k < n; k++) b[k] = v[k];
     io->count[o] += n;
 }
+// Items the stage can emit on output o before the next carp_emit may wait.
 static inline int carp_room(const carp_io *io, int o) { return io->bound[o] - io->count[o]; }
 // A blocking stage's State and carp_io (for code called without them, such
 // as a hook inside a library the stage calls).
@@ -683,16 +688,8 @@ static inline void carp_barrier(volatile int *counter, int n, int *round) {
 int carp_device_main(carp_step_fn const *kinds, int n_kinds);
 // A carp_alloc'd address as a pointer.
 static inline void *carp_ptr(carp_dptr d) { return (void *)(uintptr_t)d; }
-// Runs fn(arg) on the stack [stack, stack + bytes), a carp_alloc'd buffer,
-// instead of the tile's (which shares 4 KB DMEM with the runtime). For
-// device code too deep for DMEM; its locals then live in DRAM, behind the
-// vcache. A stage instance runs on one tile at a time, so one stack per
-// instance is enough. carpcc reports fn's depth (carp-stack.py).
-// Returns 0 when fn returns, 1 when fn called carp_yield(); the next
-// carp_deep_call on the same stack then resumes fn (milestone5.md 4.2).
-// The stack's first CARP_DEEP_CTX_BYTES are a context; a new stack's first
-// word must not be CARP_DEEP_SUSPENDED (zero it).
-int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes);
+// Lets other stages run: the stage goes on at a later step, perhaps on
+// another tile (registers, locals and all).
 void carp_yield(void);
 // In a blocking stage: waits until *word != seen (a shared word in
 // carp_alloc'd memory, such as a join's head or a pool's count). Like
@@ -702,8 +699,9 @@ void carp_yield(void);
 void carp_yield_on(const volatile int32_t *word, int32_t seen);
 #else
 /* ================================================================
- * The step API on a host (carp_run_host, and x86's CPU runtime)
- * The first two fields of carp_io mean the same as on the tiles.
+ * The stage API on a host (carp_run_host, and x86's CPU runtime)
+ * The same calls as on the tiles. The first two fields of carp_io mean the
+ * same as on the tiles (for a carp_step_fn).
  * ================================================================ */
 typedef struct carp_io {
     int final;      // every input is closed and empty: flush
@@ -727,8 +725,6 @@ void *carp_state(void);
 carp_io *carp_stage_io(void);
 // A carp_alloc'd address as a pointer: its host copy.
 void *carp_ptr(carp_dptr d);
-// fn(arg) on its own host stack; carp_yield suspends it (as on the tiles).
-int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes);
 void carp_yield(void);
 void carp_yield_on(const volatile int32_t *word, int32_t seen);
 #endif
@@ -1387,11 +1383,9 @@ __asm__(".pushsection .text,\"ax\",@progbits\n"
         ".size carp__coro_switch, .-carp__coro_switch\n"
         ".popsection\n");
 
-void carp__deep_yield(void);            // back out of a step function's carp_deep_call
-
 void carp__yield(void) {
-    if (running) carp__coro_switch(&coro_sp, worker_sp);
-    else carp__deep_yield();
+    if (!running) bsg_fail();                   // a wait outside a blocking stage
+    carp__coro_switch(&coro_sp, worker_sp);
 }
 
 void carp_yield(void) {
@@ -1631,7 +1625,7 @@ carp_status carp__recv(carp_recv_state *s, carp_io *io) {
 
 #ifdef CARP_IMPL_MAIN
 /* ================================================================
- * Tiles: main, setup, carp_deep_call and carp_yield (milestone2.md 4.3)
+ * Tiles: main and setup (milestone2.md 4.3)
  * ================================================================ */
 // carp_device_main: the tiles' side of carp_run (docs/planning/milestone2.md, 4.3).
 // With CARP_CUDA, carp_kernel instead: the same run as a cuda-lite kernel
@@ -1650,164 +1644,6 @@ _Static_assert(__builtin_offsetof(carp_mpmc, hwm) == CARP_MPMC_HWM_OFFSET, "carp
 _Static_assert(CARP_LOCAL_IO >= CARP_STAGE_IO && CARP_WORKER_MAX_STAGES >= CARP_MAX_STAGES, "the worker caches less than carp_desc allows");
 
 _Static_assert(CARP_BUF_WORDS == CARP_OUT_BUF_WORDS, "carp.h descriptor: CARP_OUT_BUF_WORDS");
-
-// carp_deep_call(fn a0, arg a1, stack a2, bytes a3) (carp.h) runs fn(arg)
-// on a DRAM stack, and carp_yield() inside it suspends fn and returns 1 from
-// carp_deep_call; the next carp_deep_call on the same stack resumes fn,
-// on any tile (milestone5.md 4.2). The stack's first 216 bytes are its
-// context, the rest the stack proper:
-//   [0]        state: CARP_DEEP_SUSPENDED, or anything else (not suspended)
-//   [8, 112)   the caller's ra, sp, s0-s11, fs0-fs11 (saved at every call)
-//   [112, 216) fn's, saved by carp_yield
-// carp__deep_ctx is this tile's current context; deep calls don't nest.
-volatile uint32_t carp__deep_ctx;
-// In .text.carp_deep, which bsg_link.ld's *(.text.*) puts after every
-// object's and libc's .text: adding this code then moves nothing else in
-// the 4 KB I-cache (bringup.md B18: placed in .text it moved memcpy, ceilf,
-// fmaxf, fminf and slowed kvg by ~10%).
-__asm__(
-        ".pushsection .text.carp_deep,\"ax\",@progbits\n"
-        ".globl carp_deep_call\n"
-        ".type carp_deep_call, @function\n"
-        "carp_deep_call:\n"
-        "    la   t0, carp__deep_ctx\n"
-        "    sw   a2, 0(t0)\n"
-        "    sw   ra, 8(a2)\n"
-        "    sw   sp, 12(a2)\n"
-        "    sw   s0, 16(a2)\n"
-        "    sw   s1, 20(a2)\n"
-        "    sw   s2, 24(a2)\n"
-        "    sw   s3, 28(a2)\n"
-        "    sw   s4, 32(a2)\n"
-        "    sw   s5, 36(a2)\n"
-        "    sw   s6, 40(a2)\n"
-        "    sw   s7, 44(a2)\n"
-        "    sw   s8, 48(a2)\n"
-        "    sw   s9, 52(a2)\n"
-        "    sw   s10, 56(a2)\n"
-        "    sw   s11, 60(a2)\n"
-        "    fsw  fs0, 64(a2)\n"
-        "    fsw  fs1, 68(a2)\n"
-        "    fsw  fs2, 72(a2)\n"
-        "    fsw  fs3, 76(a2)\n"
-        "    fsw  fs4, 80(a2)\n"
-        "    fsw  fs5, 84(a2)\n"
-        "    fsw  fs6, 88(a2)\n"
-        "    fsw  fs7, 92(a2)\n"
-        "    fsw  fs8, 96(a2)\n"
-        "    fsw  fs9, 100(a2)\n"
-        "    fsw  fs10, 104(a2)\n"
-        "    fsw  fs11, 108(a2)\n"
-        "    lw   t1, 0(a2)\n"
-        "    li   t2, 0x5a5ec0de\n"
-        "    beq  t1, t2, 1f\n"
-        "    add  t3, a2, a3\n"
-        "    andi t3, t3, -16\n"
-        "    mv   sp, t3\n"
-        "    mv   t0, a0\n"
-        "    mv   a0, a1\n"
-        "    jalr t0\n"
-        "    la   t0, carp__deep_ctx\n"
-        "    lw   a2, 0(t0)\n"
-        "    sw   zero, 0(a2)\n"
-        "    li   a0, 0\n"
-        "    j    2f\n"
-        "1:\n"
-        "    lw   ra, 112(a2)\n"
-        "    lw   sp, 116(a2)\n"
-        "    lw   s0, 120(a2)\n"
-        "    lw   s1, 124(a2)\n"
-        "    lw   s2, 128(a2)\n"
-        "    lw   s3, 132(a2)\n"
-        "    lw   s4, 136(a2)\n"
-        "    lw   s5, 140(a2)\n"
-        "    lw   s6, 144(a2)\n"
-        "    lw   s7, 148(a2)\n"
-        "    lw   s8, 152(a2)\n"
-        "    lw   s9, 156(a2)\n"
-        "    lw   s10, 160(a2)\n"
-        "    lw   s11, 164(a2)\n"
-        "    flw  fs0, 168(a2)\n"
-        "    flw  fs1, 172(a2)\n"
-        "    flw  fs2, 176(a2)\n"
-        "    flw  fs3, 180(a2)\n"
-        "    flw  fs4, 184(a2)\n"
-        "    flw  fs5, 188(a2)\n"
-        "    flw  fs6, 192(a2)\n"
-        "    flw  fs7, 196(a2)\n"
-        "    flw  fs8, 200(a2)\n"
-        "    flw  fs9, 204(a2)\n"
-        "    flw  fs10, 208(a2)\n"
-        "    flw  fs11, 212(a2)\n"
-        "    sw   zero, 0(a2)\n"
-        "    li   a0, 0\n"
-        "    ret\n"
-        "2:\n"
-        "    lw   ra, 8(a2)\n"
-        "    lw   sp, 12(a2)\n"
-        "    lw   s0, 16(a2)\n"
-        "    lw   s1, 20(a2)\n"
-        "    lw   s2, 24(a2)\n"
-        "    lw   s3, 28(a2)\n"
-        "    lw   s4, 32(a2)\n"
-        "    lw   s5, 36(a2)\n"
-        "    lw   s6, 40(a2)\n"
-        "    lw   s7, 44(a2)\n"
-        "    lw   s8, 48(a2)\n"
-        "    lw   s9, 52(a2)\n"
-        "    lw   s10, 56(a2)\n"
-        "    lw   s11, 60(a2)\n"
-        "    flw  fs0, 64(a2)\n"
-        "    flw  fs1, 68(a2)\n"
-        "    flw  fs2, 72(a2)\n"
-        "    flw  fs3, 76(a2)\n"
-        "    flw  fs4, 80(a2)\n"
-        "    flw  fs5, 84(a2)\n"
-        "    flw  fs6, 88(a2)\n"
-        "    flw  fs7, 92(a2)\n"
-        "    flw  fs8, 96(a2)\n"
-        "    flw  fs9, 100(a2)\n"
-        "    flw  fs10, 104(a2)\n"
-        "    flw  fs11, 108(a2)\n"
-        "    ret\n"
-        ".size carp_deep_call, .-carp_deep_call\n"
-        ".globl carp__deep_yield\n"
-        ".type carp__deep_yield, @function\n"
-        "carp__deep_yield:\n"
-        "    la   t0, carp__deep_ctx\n"
-        "    lw   a2, 0(t0)\n"
-        "    sw   ra, 112(a2)\n"
-        "    sw   sp, 116(a2)\n"
-        "    sw   s0, 120(a2)\n"
-        "    sw   s1, 124(a2)\n"
-        "    sw   s2, 128(a2)\n"
-        "    sw   s3, 132(a2)\n"
-        "    sw   s4, 136(a2)\n"
-        "    sw   s5, 140(a2)\n"
-        "    sw   s6, 144(a2)\n"
-        "    sw   s7, 148(a2)\n"
-        "    sw   s8, 152(a2)\n"
-        "    sw   s9, 156(a2)\n"
-        "    sw   s10, 160(a2)\n"
-        "    sw   s11, 164(a2)\n"
-        "    fsw  fs0, 168(a2)\n"
-        "    fsw  fs1, 172(a2)\n"
-        "    fsw  fs2, 176(a2)\n"
-        "    fsw  fs3, 180(a2)\n"
-        "    fsw  fs4, 184(a2)\n"
-        "    fsw  fs5, 188(a2)\n"
-        "    fsw  fs6, 192(a2)\n"
-        "    fsw  fs7, 196(a2)\n"
-        "    fsw  fs8, 200(a2)\n"
-        "    fsw  fs9, 204(a2)\n"
-        "    fsw  fs10, 208(a2)\n"
-        "    fsw  fs11, 212(a2)\n"
-        "    li   t1, 0x5a5ec0de\n"
-        "    sw   t1, 0(a2)\n"
-        "    li   a0, 1\n"
-        "    j    2b\n"
-        ".popsection\n"
-        );
 
 #ifndef CARP_CUDA
 volatile int carp_mbox[CARP_MB_WORDS];
@@ -1988,7 +1824,7 @@ struct carp_graph {
     int ran_cpu;                 // the last run was the CPU runtime (x86 carp_run)
 };
 
-// Host coroutines (host deep calls, below) and blocking stages on a host.
+// Host coroutines (below) and blocking stages on a host.
 struct carp__co *carp__co_new(void (*fn)(void *), void *arg);
 int carp__co_resume(struct carp__co *c);     // 1: it suspended; 0: fn returned
 void carp__co_suspend(void);                 // from inside: back to its resumer
@@ -2431,16 +2267,11 @@ carp_run_stats carp__run_host(carp_graph *g, int bulk) {
 carp_run_stats carp_run_host(carp_graph *g) { return carp__run_host(g, 0); }
 
 /* ================================================================
- * Host: carp_deep_call and carp_yield (milestone5.md 4.2)
+ * Host: coroutines for blocking stages (milestone6.md)
  * ================================================================ */
-// carp_deep_call and carp_yield for stages run on the host (carp_run_host;
-// milestone5.md 4.2). The tiles' version is in the tiles' main, above.
-//
-// Each device stack (a carp_dptr) gets a host stack and a saved context the
-// first time it is used. fn runs on the host stack; carp_yield switches back
-// to carp_deep_call's caller, and the next carp_deep_call on the same device
-// stack switches back into fn. x86 uses ucontext; BlackParrot (RV64, lp64d)
-// saves the callee-saved registers itself, as the tiles do.
+// A blocking stage run on a host (carp_run_host, the CPU runtime) is a
+// coroutine on a host stack of its own. x86 uses ucontext; BlackParrot
+// (RV64, lp64d) saves the callee-saved registers itself, as the tiles do.
 #include <stdlib.h>
 #include <string.h>
 
@@ -2451,7 +2282,6 @@ carp_run_stats carp_run_host(carp_graph *g) { return carp__run_host(g, 0); }
 #define POOL_STACKS 16
 static char pool[POOL_STACKS][HOST_STACK] __attribute__((aligned(16)));
 #endif
-#define MAX_DEEP 64
 
 #if defined(__x86_64__)
 #include <ucontext.h>
@@ -2460,20 +2290,9 @@ typedef struct { ucontext_t co, caller; } deep_ctx;
 // ra, sp, s0-s11 (14 x 8 bytes), then fs0-fs11 (12 x 8 bytes)
 typedef struct { uint64_t co[26], caller[26]; } deep_ctx;
 #else
-#error "carp.h: carp_deep_call has no context switch for this host"
+#error "carp.h: blocking stages have no context switch for this host"
 #endif
 
-typedef struct {
-    carp_dptr stack;
-    void (*fn)(void *);
-    void *arg;
-    int suspended, finished;
-    char *host_stack;
-    deep_ctx ctx;
-} deep;
-
-static deep deeps[MAX_DEEP];
-static int n_deeps;
 #ifdef POOL_STACKS
 static char pool_used[POOL_STACKS];
 static char *pool_get(void) {
@@ -2483,46 +2302,6 @@ static char *pool_get(void) {
 }
 static void pool_put(char *p) { pool_used[(p - pool[0]) / HOST_STACK] = 0; }
 #endif
-#if defined(__x86_64__)
-// The CPU runtime (x86) runs stages on several threads, and a
-// stage that yielded on one thread may resume on another, as on the tiles:
-// the current context is per thread, and the table is locked.
-#include <pthread.h>
-static __thread deep *cur;
-static pthread_mutex_t deeps_lock = PTHREAD_MUTEX_INITIALIZER;
-// Not inlined: a context resumed on another thread must read that thread's cur.
-static __attribute__((noinline)) deep *current(void) { return cur; }
-#else
-static deep *cur;
-static deep *current(void) { return cur; }
-#endif
-
-static deep *deep_find_locked(carp_dptr stack) {
-    for (int i = 0; i < n_deeps; i++)
-        if (deeps[i].stack == stack) return &deeps[i];
-    if (n_deeps == MAX_DEEP) { carp__puts("carp_deep_call: too many stacks\n"); carp__abort(); }
-    deep *d = &deeps[n_deeps++];
-    memset(d, 0, sizeof *d);
-    d->stack = stack;
-#ifdef POOL_STACKS
-    d->host_stack = pool_get();
-#else
-    d->host_stack = malloc(HOST_STACK);
-#endif
-    if (!d->host_stack) { carp__puts("carp_deep_call: no memory for a stack\n"); carp__abort(); }
-    return d;
-}
-
-static deep *deep_find(carp_dptr stack) {
-#if defined(__x86_64__)
-    pthread_mutex_lock(&deeps_lock);
-    deep *d = deep_find_locked(stack);
-    pthread_mutex_unlock(&deeps_lock);
-    return d;
-#else
-    return deep_find_locked(stack);
-#endif
-}
 
 // Host coroutines: a blocking stage's life in a host run. carp__co_resume
 // runs it until carp__co_suspend or its end; the next carp__co_resume goes
@@ -2585,34 +2364,6 @@ static void co_yield_why(int why) {
 }
 static void co_yield(void) { co_yield_why(1); }
 
-static void trampoline(void) {
-    deep *d = current();
-    d->fn(d->arg);
-    d = current();              // fn may have yielded and resumed on another thread
-    d->finished = 1;
-    swapcontext(&d->ctx.co, &d->ctx.caller);
-}
-
-int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes) {
-    (void)bytes;
-    deep *d = deep_find(stack);
-    if (!d->suspended) {
-        d->fn = fn;
-        d->arg = arg;
-        d->finished = 0;
-        getcontext(&d->ctx.co);
-        d->ctx.co.uc_stack.ss_sp = d->host_stack;
-        d->ctx.co.uc_stack.ss_size = HOST_STACK;
-        d->ctx.co.uc_link = NULL;
-        makecontext(&d->ctx.co, trampoline, 0);
-    }
-    d->suspended = 0;
-    cur = d;
-    swapcontext(&d->ctx.caller, &d->ctx.co);
-    cur = NULL;
-    return d->finished ? 0 : 1;
-}
-
 void carp_yield_on(const volatile int32_t *word, int32_t seen) {
     if (!co_current()) { carp__puts("carp_yield_on: not in a blocking stage\n"); carp__abort(); }
     carp_io *io = &((carp_stage *)co_current()->arg)->co_io;
@@ -2621,11 +2372,8 @@ void carp_yield_on(const volatile int32_t *word, int32_t seen) {
 }
 
 void carp_yield(void) {
-    if (co_current()) { co_yield(); return; }   // a blocking stage: run me again later
-    deep *d = current();
-    if (!d) { carp__puts("carp_yield: not inside carp_deep_call\n"); carp__abort(); }
-    d->suspended = 1;
-    swapcontext(&d->ctx.co, &d->ctx.caller);
+    if (!co_current()) { carp__puts("carp_yield: not in a blocking stage\n"); carp__abort(); }
+    co_yield();                                 // run me again later
 }
 
 #else  // RV64
@@ -2692,30 +2440,6 @@ static void co_yield_why(int why) {
 }
 static void co_yield(void) { co_yield_why(1); }
 
-static void trampoline(void) {
-    cur->fn(cur->arg);
-    cur->finished = 1;
-    carp__swap(cur->ctx.co, cur->ctx.caller);
-}
-
-int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes) {
-    (void)bytes;
-    deep *d = deep_find(stack);
-    if (!d->suspended) {
-        d->fn = fn;
-        d->arg = arg;
-        d->finished = 0;
-        memset(d->ctx.co, 0, sizeof d->ctx.co);
-        d->ctx.co[0] = (uint64_t)(uintptr_t)trampoline;                          // ra
-        d->ctx.co[1] = ((uint64_t)(uintptr_t)(d->host_stack + HOST_STACK)) & ~15ull;   // sp
-    }
-    d->suspended = 0;
-    cur = d;
-    carp__swap(d->ctx.caller, d->ctx.co);
-    cur = NULL;
-    return d->finished ? 0 : 1;
-}
-
 void carp_yield_on(const volatile int32_t *word, int32_t seen) {
     if (!co_cur) { carp__puts("carp_yield_on: not in a blocking stage\n"); carp__abort(); }
     carp_io *io = &((carp_stage *)co_cur->arg)->co_io;
@@ -2724,11 +2448,8 @@ void carp_yield_on(const volatile int32_t *word, int32_t seen) {
 }
 
 void carp_yield(void) {
-    if (co_cur) { co_yield(); return; }         // a blocking stage: run me again later
-    deep *d = cur;
-    if (!d) { carp__puts("carp_yield: not inside carp_deep_call\n"); carp__abort(); }
-    d->suspended = 1;
-    carp__swap(d->ctx.co, d->ctx.caller);
+    if (!co_cur) { carp__puts("carp_yield: not in a blocking stage\n"); carp__abort(); }
+    co_yield();                                 // run me again later
 }
 #endif
 
@@ -2880,13 +2601,11 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
         for (int k = 0; k < s->n_out; k++) { ds->out[k] = s->out[k]->idx; ds->bound[k] = s->bound[k]; }
         ds->batch = s->batch;
         window_write(s->state_eva, s->init, s->state_bytes);
-        if (s->coro) {                     // a blocking stage: its carp_coro and stack
+        if (s->coro) {                     // its carp_coro (sp 0: not started) and stack
             carp_coro c = carp__coro_plan(s->kind);
             c.state = s->state_eva;
             c.stack = alloc(c.bytes, 128);
             ds->coro = alloc(CARP_CORO_BYTES, 32);
-            const uint32_t zero[2] = { 0, 0 };   // not suspended
-            window_write(c.stack, zero, sizeof zero);
             window_write(ds->coro, &c, sizeof c);
         }
     }
@@ -3712,13 +3431,11 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
             dev_write(eva, v->init, v->state_bytes);
             dc->s[i] = v->d;
             dc->s[i].state = eva;
-            if (v->src && v->src->coro) {  // a blocking stage: its carp_coro and stack
+            if (v->src && v->src->coro) {  // its carp_coro (sp 0: not started) and stack
                 carp_coro co = carp__coro_plan(v->src->kind);
                 co.state = eva;
                 co.stack = run_alloc(c, co.bytes, 128);
                 dc->s[i].coro = run_alloc(c, CARP_CORO_BYTES, 32);
-                const uint32_t zero[2] = { 0, 0 };   // not suspended
-                dev_write(co.stack, zero, sizeof zero);
                 dev_write(dc->s[i].coro, &co, sizeof co);
             }
         }
