@@ -7,3 +7,8 @@ bench/manycore/*/*.a
 bench/manycore/*/*.log
 bench/manycore/*/bsg_link.ld
 bench/manycore/*/main.riscv
+tests/*/*.o
+tests/*/*.a
+tests/*/*.log
+tests/*/bsg_link.ld
+tests/*/main.riscv

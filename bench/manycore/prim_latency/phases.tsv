@@ -1,0 +1,20 @@
+0	local load chain (loop cost)
+1	DRAM hit, bank 0 (north x0)
+2	DRAM hit, bank 1 (north x1)
+3	DRAM hit, bank 2 (south x0)
+4	DRAM hit, bank 3 (south x1)
+5	amoadd, bank 0
+6	amoadd, bank 1
+7	amoadd, bank 2
+8	amoadd, bank 3
+9	DRAM miss, bank 0
+10	DRAM miss, bank 1
+11	DRAM miss, bank 2
+12	DRAM miss, bank 3
+13	store+fence, bank 0
+14	store+fence, bank 1
+15	store+fence, bank 2
+16	store+fence, bank 3
+17	remote load chain, tile (1,0)
+18	remote load chain, tile (1,1)
+19	fence alone

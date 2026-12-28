@@ -1,0 +1,3 @@
+0	value in consumer memory, no fence
+1	value in DRAM bank 3, no fence
+2	value in DRAM bank 3, fence
