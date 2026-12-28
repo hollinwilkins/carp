@@ -52,10 +52,10 @@ int main() {
     int id = __bsg_y * 2 + __bsg_x, round = 0;
     char *heap = (char *)CARP_HEAP_BASE;
     carp_mpmc *q = (carp_mpmc *)heap;
-    carp_stage *st = (carp_stage *)(heap + 4096);
+    carp_rt_stage *st = (carp_rt_stage *)(heap + 4096);
     a_state *as = (a_state *)(heap + 8192);
     b_state *bs = (b_state *)(heap + 12288);
-    carp_graph g = { 4, st, &done_count };
+    carp_rt_graph g = { 4, st, &done_count };
 
     for (int ph = 0; ph < 2; ph++) {
         if (id == 0) {
@@ -63,10 +63,10 @@ int main() {
             bs->sum = 0; bs->count = 0;
             done_count = 0;
             // stage 0 = B (downstream first), stages 1-3 = A instances
-            st[0] = (carp_stage){ .step = step_b, .state = bs, .n_in = 1, .in = { q } };
+            st[0] = (carp_rt_stage){ .step = step_b, .state = bs, .n_in = 1, .in = { q } };
             for (int i = 0; i < 3; i++) {
                 as[i] = (a_state){ i * (N_ITEMS / 3), (i + 1) * (N_ITEMS / 3), ph == 1, q };
-                st[1 + i] = (carp_stage){ .step = step_a, .state = &as[i], .n_out = 1,
+                st[1 + i] = (carp_rt_stage){ .step = step_a, .state = &as[i], .n_out = 1,
                                           .out = { q }, .bound = { ph == 1 ? 0 : 16 } };
             }
             carp_fence();
