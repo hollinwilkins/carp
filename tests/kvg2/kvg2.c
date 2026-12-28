@@ -763,7 +763,9 @@ static int run(const config *c, int print_png) {
             order_t st = { .pool = d_pool[f], .join = d_join[f], .n_groups = n_groups };
             os[f] = carp_stage_new(g, kvg_order, &st, sizeof st);
             carp_input(os[f], q[0][f]);
-            carp_output(os[f], oq[f], 18 * REC);
+            // whole records; a queue that crosses cells carries at most
+            // CARP_BRIDGE_MAX_BATCH words a step
+            carp_output(os[f], oq[f], band_cell(f) != 0 ? 9 * REC : 18 * REC);
         }
     } else {
         for (int k = 0; k < G; k++)

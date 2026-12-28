@@ -1222,3 +1222,101 @@ shapes-256-256: 311 draws, 7,003 lines; `-DKVG2_L=`; logs
 - DRAMSim3's `dramsim3epoch.json` doesn't measure progress either. It
   covers 8 channels that saw almost no traffic, even while the program
   loaded.
+
+### R15: out-of-order work and in-order joins
+
+#### B24. carp_order.h and tests/order
+
+(2026-12-28, [R15](research/r15-ordered-queues.md) plan step 1; log
+`logs/hb-board-order.order.2x2-20261228-082437.log`.) `carp/include/carp_order.h`
+has a ticket counter, a chunk pool with a reserve for the head ticket, the
+concatenation join and `CARP_MJOIN_DEFINE`, the monoid join that merges a
+ticket with its neighbours' runs. `carp.h` gained `carp_atomic_add` and
+`carp_mem_fence` for stage code (an `amoadd` and a fence on the tiles, plain
+operations under `carp_run_host`).
+
+`tests/order`, 400 tickets, 3 producers each holding two tickets and
+favouring the younger, against sequential results:
+
+| Run | Workers | Cycles | Out of order | Pool misses | Errors |
+|---|---|---|---|---|---|
+| scan (affine maps, not commutative), window 8 | 1 / 2 / 3 / 4 | 879K / 441K / 274K / 265K | 350 / 288 / 337 / 350 | n/a | 0 |
+| concatenation, 8 chunks of 16 words, reserve 2 | 1 / 2 / 3 / 4 | 3.62M / 1.98M / 1.38M / 1.07M | n/a | 27 / 855 / 1,392 / 1,803 | 0 |
+
+- PASS on x86 and the board. "Out of order": inserts whose ticket wasn't
+  the head. "Pool misses": takes that found no chunk outside the reserve.
+- **A join stage must set `io->pending` when it stops for room.** The first
+  board run hung at 3 workers: the join had chunks left to emit, its output
+  was full, and no new descriptor arrived, so the scheduler (which runs a
+  stage only with input or `pending`, `worker.c:232`) never ran it again.
+  On x86 more input happened to arrive. Any stage that holds output it
+  couldn't emit needs the flag.
+- A macro that expands to several declarations doesn't survive the carp
+  plugin's rewrite of the main file (it blanked the line), so the monoid
+  instance is in a header (`tests/order/order_monoid.h`).
+
+#### B25. kvg2 with tickets and joins (KVG2_ORDER=1)
+
+(2026-12-28, R15 plan step 2; logs `build/kvg2/order/*.log`.) Geoms take
+draw groups from a counter; each band's tile records go into chunks of that
+band's pool (64 chunks of 36 records, reserve 4, window 32 groups); one
+`order` stage per band joins them into draw order and streams records and
+end-of-group markers to the band, which is unchanged. F + F queues instead
+of G×F. Byte-identical on x86 (shapes-16-256, -64-256, -256-512,
+-1024-512, skew-256-512) and on the board (every run below).
+
+Board cycles, 4 workers, the old `path % G` split and G×F queues against
+tickets and joins:
+
+| Scene | G×F | path % G | ordered | Change |
+|---|---|---|---|---|
+| shapes-16-256 | 2×2 | 27.3M | 24.7M | −10% |
+| | 1×4 | 16.2M | 16.1M | −1% |
+| | 4×4 | 15.6M | 14.7M | −6% |
+| shapes-1024-512 | 1×4 | 1,028M | 1,017M | −1% |
+| | 2×4 | 957M | 876M | −8% |
+| | 4×4 | 942M | 842M | −11% |
+| | 4×2 | 1,554M | 1,397M | −10% |
+| | 3×3 | 1,129M | 976M | −14% |
+| skew-256-512 | 1×4 | 1,390M | 1,363M | −2% |
+| | 2×4 | 1,378M | 1,087M | −21% |
+| | 4×4 | 1,381M | 1,054M | −24% |
+| | 4×2 | 2,018M | 1,723M | −15% |
+| | 3×3 | 1,572M | 1,174M | −25% |
+
+- On shapes-16-256 every one of the 16 streaming sweep configs is 1-10%
+  faster (`build/kvg2/order/shapes-16-256.order{0,1}.log`).
+- **skew-N** (`kvg-tool scene skew-N`, new): every fourth shape is big (96
+  points, radius 0.2-0.4 of the image). Under `path % G` all of them land
+  on geom 0, so G = 1, 2 and 4 take the same time (1.38-1.39G). With
+  tickets, the big paths spread over the geoms and G = 2 or 4 is 21-24%
+  faster.
+- With G = 1 the two differ only in the extra hop and the band's simpler
+  merge: 1-2%.
+- "starved" counts pool takes that failed: up to 2.9M at G4F2 on skew, i.e.
+  geoms ahead of the head spinning for chunks. It costs steps, not
+  correctness; a bigger pool or a backoff would cut it (R15-Q1).
+
+#### B26. kvg2 with tickets and joins across four cells in simulation
+
+(2026-12-28, R15 plan step 3; `pod_X2Y2_ruche_X4Y2_hbm`, `tests/kvg2` with
+`-DKVG_SPREAD=1 -DKVG_CONFIGS=2 -DKVG2_ORDER=1`, shapes-16 at 64×64; log
+`logs/hb-multicell-carp-kvg2omc.pod_X2Y2_ruche_X4Y2_hbm-20261228-084244.log`.)
+G = 2, F = 3, 4 workers per cell. The geoms, the counter, the pools, the
+joins and the three `order` stages are in cell 0; band *f* is in cell 1 + *f*.
+Each order stage's output queue crosses cells through a bridge, so there are
+3 bridges instead of B23's 6.
+
+- **Byte-identical**: every row matches, and the printed PNG
+  (`build/kvg2/order/shapes-16-64.cells4.png`) is identical to B23's, which
+  matched koivg's reference.
+- 3.11M manycore cycles in 350 steps, against 3.35M in 457 steps for B23's
+  G×F graph: 7% fewer cycles, 23% fewer steps. 58 descriptors arrived
+  before their group was the head.
+- **The bridges' 64-word frame limit applies.** The first run stopped at
+  once: `carp_run: a bound on a queue between cells is over
+  CARP_BRIDGE_MAX_BATCH`. An order stage feeding a band in another cell
+  now emits at most 9 records (63 words) a step, 18 in one cell.
+- 4,407 s wall, peak 8.2 GB and 2.5 GB of swap: an unrelated compile ran on
+  the workstation for most of the run and was paused near the end, so this
+  wall time says nothing about the simulator's speed.

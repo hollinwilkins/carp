@@ -1,6 +1,6 @@
 # carp plan: overview
 
-Status: M1–M5 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on carp, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one carp graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `carp_yield`, byte-identical on x86, on the board and across four cells. Next: larger scenes across cells on a cloud instance (*from user*, R12).
+Status: M1–M5 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on carp, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one carp graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `carp_yield`, byte-identical on x86, on the board and across four cells. After M5, ordered queues ([R15](../research/r15-ordered-queues.md), *from user*): tickets, a chunk pool and monoid/concatenation joins in `carp_order.h`; kvg2 on them is byte-identical and up to 25% faster when paths are uneven. Next: larger scenes across cells on a cloud instance (*from user*, R12); per-curve flattening with the path-monoid and line-count scans (R15 step 4).
 
 **Provenance and status labels used in this plan**
 

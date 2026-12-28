@@ -1,6 +1,6 @@
 # R15: out-of-order work, in-order joins, and monoid joins
 
-**Status:** first pass (2026-12-28), from carp's code, koivg's source, GRAMPS and cuRE. Line numbers are in our `third_party/koivg/koivg.h` and the carp tree. Nothing here has been built.
+**Status:** plan steps 1-3 built and measured (2026-12-28): `carp/include/carp_order.h`, `tests/order`, and kvg2's `KVG2_ORDER=1`. Results in [bringup.md B24-B26](../bringup.md#r15-out-of-order-work-and-in-order-joins): the joins pass on x86 and the board at 1-4 workers; kvg2 on tickets and joins is byte-identical everywhere, 1-14% faster than `path % G` on the shapes scenes, 21-25% faster on a skewed scene with 2-4 geoms, and 7% faster across four cells in simulation. Line numbers are in our `third_party/koivg/koivg.h` and the carp tree.
 
 **Question** (*from the user*, after M5):
 - "We need to have queues that can run out of order operations, and then a way to join back together in order."
@@ -185,11 +185,16 @@ counter ──tickets──> geom[G] ──chunks of tile records, by band──
 
 ## Across cells
 
-- **Joins in the consumer's cell.** A band in cell C must read chunks in C's DRAM. Chunks written in cell P are unreachable from C, so a cross-cell join needs a bridge that moves chunk contents, tagged with their ticket, into C's pool.
-- **The bridge's ring is FIFO.** If its front frame belongs to a younger ticket and C's pool is down to the head's reserve, recv can't place it, and the head's frames behind it are stuck. So recv must either have its own reserve per sending cell, or the cells must join their own tickets first: each producer cell runs a join that puts its tickets in order, the bridge carries that ordered stream, and C merges the cells' ordered streams by ticket.
-- **Tickets can't come from one counter across cells.** No cell can `amoadd` another cell's memory. Either tickets are split statically between cells (as draws are split between geoms now) and dynamically within a cell, or one cell hands out tickets over a request bridge, at a round trip per claim. The merge in C must also know which cell holds the next ticket. That is a table written by the claiming cell, or a static split.
+Atomics never cross a cell: a tile's DRAM addresses reach only its own cell, and tile memory takes remote loads and stores but no `amoadd` (`carp/device/carp_bridge.c:6-14`). What crosses is a bridge, a single-producer single-consumer ring in one tile's memory in the receiving cell, where `send` writes the frames and `tail` and `recv` writes `head`, each word with one writer (`carp_bridge.c:369-414`). So:
 
-The first version should keep tickets dynamic within a cell and split statically between cells, with the per-cell join (R15-Q4).
+- **Tickets are dynamic within a cell and split statically between cells.** Each cell that runs producers has its own counter. Its local numbers 0, 1, 2, … map to global tickets by a fixed split the host computes before the run: blocks of *K* draw groups dealt round robin to the producer cells (with two producer cells and *K* = 4: groups 0-3 to cell 0, 4-7 to cell 1, 8-11 to cell 0, …). Interleaving, not contiguous ranges, keeps every cell near the ticket the consumers need next; *K* trades how far the cells drift apart against per-block overhead. Blocks could also be cut by estimated cost (path tags) rather than count.
+- **Each producer cell joins its own tickets before they cross.** A cell runs one join per consumer; its output, that cell's tickets in order, is an ordinary queue that crosses through a bridge. The join's owner can be the bridge's `send`, fused, to save a stage.
+- **The consumer merges ordered streams by the fixed split.** Ticket *t* comes from cell (*t* / *K*) mod *cells*, so the consumer reads that cell's stream until *t*'s end marker. This is R11's ordered merge, with its proof ([R11](r11-koivg-cpu-backend.md#why-the-merge-cant-deadlock)), at cell granularity.
+- **Rings stay plain FIFOs.** Only already-ordered streams cross, so the front of a ring is never a younger ticket waiting on pool space while the head is stuck behind it (the problem a pool in the consumer's cell would have).
+- **Wiring is all-to-all.** Every producer cell has a ring to every consumer (any path can touch any row): *P* × *C* rings and, in each consumer's cell, *P* recvs. With carp's 12 stages per cell that fits one band per band cell up to 10 or so producer cells; more bands per cell need one ring per (producer cell, consumer cell) pair with frames tagged by band, demultiplexed by one recv. Much larger machines would want a two-level exchange.
+- **Balance between cells is static.** A slow block in one cell stalls every consumer at that block once the other cells' windows and rings fill.
+
+With one producer cell (kvg2's `KVG_SPREAD`: geoms in cell 0, bands in cells 1-3) no split is needed: every ticket is dynamic in cell 0, the order stages live in cell 0, and their output queues are bridged to the bands like any other cross-cell queue. That is what plan step 3 builds.
 
 ## Plan
 
@@ -200,6 +205,11 @@ The first version should keep tickets dynamic within a cell and split statically
 2. **kvg2 on ordered queues**: ticketed geoms and F joins, byte-identical against the current kvg2 and koivg, on x86 and the board. Compare cycles with G×F, and per-scene imbalance (a scene with one large path).
 3. **Across cells**: per-cell joins and a static split between cells, in the simulator.
 4. **Later**: per-curve flattening with path-monoid and line-count scans ([milestone5.md](../planning/milestone5.md) M5-I3, done with tickets instead of counted markers).
+
+What was built differs from the plan in small ways:
+- the concatenation join walks per-ticket chunk lists from the head (no run merging is needed when the value is a list released in order); run merging is in the monoid join;
+- every join's owner is a separate stage (option B) in kvg2, so the same graph works across cells, where the band can't read cell 0's pool;
+- a join's window size is written by the host with h, because producers read it before the owner's first step.
 
 ## Open questions
 
