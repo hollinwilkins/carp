@@ -47,6 +47,9 @@
 #ifndef KVG2_L
 #define KVG2_L 32                  // the line window (R14-Q1)
 #endif
+#ifndef KVG2_SKIP
+#define KVG2_SKIP 0                // measurement only (the image is then wrong): 1 no encode, 2 no blend, 3 neither
+#endif
 
 _Static_assert(sizeof(kvg__frame_info) == KVGS_INFO_WORDS * 4, "kvg__frame_info differs from the scene's");
 _Static_assert(sizeof(kvg__coverage_monoid) == 20, "kvg__coverage_monoid differs from the scene's");
@@ -382,21 +385,48 @@ static void band_group(void *p) {
         if (x.temp_used > s->temp_hwm) s->temp_hwm = (uint32_t)x.temp_used;
         if (x.alphas_n > s->alphas_hwm) s->alphas_hwm = x.alphas_n;
         if (x.strips_n > s->strips_hwm) s->strips_hwm = x.strips_n;
-        for (uint32_t i = 0; i < x.strips_n; i++) band_blend(s, x.strips[i], x.alphas, dr->color);
+        if (!(KVG2_SKIP & 2))
+            for (uint32_t i = 0; i < x.strips_n; i++) band_blend(s, x.strips[i], x.alphas, dr->color);
     }
 }
 
-// Tile row tr to RGBA8, as kvg_encode (sRGB, dithered, koivg.h:46571)
+#ifndef KVG2_MEMO
+#define KVG2_MEMO 1                // band_encode reuses the last pixel's sRGB transfer (bit-exact; 0: koivg's call per pixel)
+#endif
+
+// Tile row tr to RGBA8, as kvg_encode (sRGB, dithered, koivg.h:46571).
+// kvg__encode_pixel (koivg.h:40757) is, per color channel, the sRGB transfer
+// (kvg__encode_channel, a powf) plus the pixel's dither; alpha passes
+// through. The transfer depends on the channel value only, so with
+// KVG2_MEMO a pixel whose color equals the previous pixel's (bit for bit)
+// reuses its transfer: the same operations on the same inputs, so the same
+// bytes. On the tiles the powf was ~70% of the frame (bringup.md B19).
 static void band_encode(band_t *s, uint32_t tr) {
     const kvgs_header *hd = (const kvgs_header *)carp_ptr(s->scene);
     const float *target = (const float *)carp_ptr(s->target);
     uint32_t *out = (uint32_t *)carp_ptr(s->out);
     const uint32_t W = hd->width, y1 = tr * 4u + 4u < hd->height ? tr * 4u + 4u : hd->height;
+    uint32_t last[3] = { 0, 0, 0 };
+    float e[3] = { 0, 0, 0 };
+    int have = 0;
     for (uint32_t y = tr * 4u; y < y1; y++)
         for (uint32_t x = 0; x < W; x++) {
             const float *p = target + ((size_t)y * W + x) * 4u;
-            const koi_f32_4 c = kvg__encode_pixel(koi_f32_4_make(p[0], p[1], p[2], p[3]), kvg_encoding_srgb, x, y, 255.0f, 0u);
-            const float v[4] = { c.x, c.y, c.z, c.w };
+            float v[4];
+            if (KVG2_MEMO) {
+                uint32_t bits[3];
+                memcpy(bits, p, sizeof bits);
+                if (!have || bits[0] != last[0] || bits[1] != last[1] || bits[2] != last[2]) {
+                    for (int k = 0; k < 3; k++) { e[k] = kvg__encode_channel(p[k], kvg_encoding_srgb); last[k] = bits[k]; }
+                    have = 1;
+                }
+                const float d = kvg__encode_dither(x, y, 255.0f);
+                for (int k = 0; k < 3; k++) v[k] = e[k] + d;
+                v[3] = p[3];
+            } else {
+                const koi_f32_4 c = kvg__encode_pixel(koi_f32_4_make(p[0], p[1], p[2], p[3]), kvg_encoding_srgb, x, y, 255.0f, 0u);
+                v[0] = c.x; v[1] = c.y; v[2] = c.z; v[3] = c.w;
+            }
             uint32_t word = 0;
             for (int k = 0; k < 4; k++) word |= (uint32_t)(uint8_t)(fminf(fmaxf(v[k], 0.0f), 1.0f) * 255.0f + 0.5f) << (8 * k);
             out[(size_t)y * W + x] = word;
@@ -462,7 +492,7 @@ __stage__ carp_status kvg_band(band_t *s, carp_io *io) {
         s->row = s->f;
     }
     if (s->row < rows) {                   // a tile row a step
-        band_encode(s, s->row);
+        if (!(KVG2_SKIP & 1)) band_encode(s, s->row);
         s->row += s->F;
     }
     if (s->row < rows) { io->pending = 1; return CARP_CONTINUE; }

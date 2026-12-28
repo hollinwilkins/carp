@@ -22,6 +22,18 @@
 /* Same float libm on tiles, BlackParrot and the x86 reference. */
 #define KVG_MATH_REPLACE
 #include "kvg_math.h"
+/* fminf and fmaxf as the F extension's fmin.s and fmax.s. The tiles' GCC 9.2
+   lowers neither (it calls newlib's, which calls __fpclassifyf twice: kvg2's
+   encode was ~40% clamps; bringup.md B19). The instructions return the
+   other operand for one NaN, as C does; for (+0, -0) they order -0 below +0
+   where newlib returns its second operand. Every use here clamps or bounds,
+   and the rows' CRCs check it. */
+#if defined(__riscv) && defined(__riscv_flen)
+static inline float kvgm_fminf(float a, float b) { float r; __asm__("fmin.s %0, %1, %2" : "=f"(r) : "f"(a), "f"(b)); return r; }
+static inline float kvgm_fmaxf(float a, float b) { float r; __asm__("fmax.s %0, %1, %2" : "=f"(r) : "f"(a), "f"(b)); return r; }
+#define fminf kvgm_fminf
+#define fmaxf kvgm_fmaxf
+#endif
 
 /* ------------------------------------------------------------ koivg.h:15-60 */
 
