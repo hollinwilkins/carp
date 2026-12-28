@@ -27,3 +27,28 @@ hb_prebuild_mc() {
     cp "$dir/main.riscv" "$dest/$prog.riscv32"
     echo "== built ${dir#$HB_REPO/} (${tx}x${ty}${HB_BENCH_ARGS:+, $HB_BENCH_ARGS})"
 }
+
+# hb_prebuild_bp BP_PROG MC_PROG OUTDIR
+#   If tests/BP_PROG/bp/main.c exists, build it for BlackParrot as
+#   OUTDIR/BP_PROG.riscv and print OUTDIR (pass it to Makefile.collateral as
+#   ZP_RISCV_DIR, where %.riscv64 finds BP programs). The tile program's
+#   carp_mbox address (from MC_PROG's ELF) goes into OUTDIR/BP_PROG/mbox.h.
+#   Prints nothing for an upstream BP program (e.g. hello_world).
+hb_prebuild_bp() {
+    local bp="$1" mc="$2" out="$3"
+    local src="$HB_REPO/tests/$bp/bp"
+    [[ -f "$src/main.c" ]] || return 0
+    local elf="$HB_REPO/tests/$mc/main.riscv"
+    [[ -f "$elf" ]] || elf="$HB_REPO/bench/manycore/$mc/main.riscv"
+    local bin="$ZP_DIR/install/bin"
+    mkdir -p "$out/$bp"
+    "$bin/riscv64-unknown-elf-nm" "$elf" |
+        awk '$3 == "carp_mbox" { printf "#define CARP_MBOX 0x%sU\n", $1; f = 1 }
+             END { if (!f) print "#error carp_mbox not in the tile program" }' > "$out/$bp/mbox.h"
+    "$bin/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d \
+        --specs=dramfs.specs --specs=perch.specs \
+        -I"$out/$bp" -I"$HB_REPO/carp/host/bp" -I"$src" \
+        -o "$out/$bp.riscv" "$src"/*.c 2>&1 | grep -v "RWX permissions" >&2 || true
+    [[ -f "$out/$bp.riscv" ]] || { echo "bp build failed: $src" >&2; return 1; }
+    echo "$out"
+}

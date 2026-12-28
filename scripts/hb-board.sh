@@ -25,7 +25,9 @@ export IGNORE_CADENV=1
 BOARD="${HB_BOARD:-kv260}"
 APP=hammerblade
 HB_TIMEOUT="${HB_TIMEOUT:-120}"
-UDMABUF_BYTES="${UDMABUF_BYTES:-134217728}"
+# 512 MB: bsg_cache_to_axi gives each of the 8 DMA ids a 64 MB window
+# ({cache_id, addr[25:0]} + dram_base, top_zynq.sv:691-695).
+UDMABUF_BYTES="${UDMABUF_BYTES:-536870912}"
 EX="$ZP_DIR/cosim/hammerblade-example"
 VIV="$EX/vivado"
 OUT="$REPO/build/kv260"
@@ -93,10 +95,25 @@ do_run() {
     mkdir -p "$REPO/logs"
     # Same collateral flow as hb-sim.sh (skip_zeros=0), built in the
     # verilator directory, which has the NBF rules (Makefile.collateral).
-    (cd "$EX/verilator" && rm -f ./*.nbf combined.riscv ./*.riscv32 ./*.rv64o &&
+    # A BlackParrot program in tests/BP/bp is built after the tile program
+    # (it needs the tile ELF's carp_mbox) and found through ZP_RISCV_DIR.
+    (cd "$EX/verilator" && rm -f ./*.nbf combined.riscv ./*.riscv32 ./*.riscv64 ./*.rv64o &&
         hb_prebuild_mc "$MC" "$TX" "$TY" "$EX/verilator" &&
-        make -s "$nbf" NBF_FILE="$nbf" bsg_tiles_X="$TX" bsg_tiles_Y="$TY" skip_zeros=0) >/dev/null
+        bpdir="$(hb_prebuild_bp "$BP" "$MC" "$REPO/build/bp")" &&
+        make -s "$nbf" NBF_FILE="$nbf" bsg_tiles_X="$TX" bsg_tiles_Y="$TY" skip_zeros=0 \
+            ${bpdir:+ZP_RISCV_DIR="$bpdir"}) >/dev/null
     scp -q "$EX/verilator/$nbf" "$BOARD:${REMOTE_DIR#\~/}/"
+    # BlackParrot's caches keep their contents across ps.cpp's reset: with
+    # the bitstream left loaded, BlackParrot runs the previous run's program
+    # (seen in M1 P6). Reload the bitstream whenever the BlackParrot image
+    # changes. The board remembers the last image's checksum.
+    local bpsum
+    bpsum="$(md5sum < "$EX/verilator/$BP.rv64o" | cut -d' ' -f1)"
+    if [[ "$(ssh "$BOARD" "cat ~/hb/last_bp.md5 2>/dev/null")" != "$bpsum" ]]; then
+        echo "== BlackParrot image changed: reloading the bitstream"
+        do_load >/dev/null
+        ssh "$BOARD" "echo $bpsum > ~/hb/last_bp.md5"
+    fi
     echo "== $nbf (${TX}x${TY}) on $BOARD, log $LOG"
     local start rc
     start=$(date +%s.%N)
