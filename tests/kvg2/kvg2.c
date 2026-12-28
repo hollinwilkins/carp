@@ -10,14 +10,13 @@
 // geom g owns every path with path mod G = g. For each group of draws that
 // share one flatten (a draw and the following draws of the same path that
 // reuse its lines, as M3's draw stage reuses them), it runs koivg's
-// kvg__cpu_flatten_path unchanged on its DRAM stack. Lines go to a window of
-// L lines (kvg_dev_line_put, through extract.py's hook on kvg__line_put);
-// when the window is full the flattener calls carp_yield(), and the step
-// tile-walks the window's lines (kvg__tile_walk, inside each draw's clip as
-// kvg__cpu_draw_path does) and sends each tile, with its line, to the band
-// that owns the tile's row (rows r with r mod F = b). The next step resumes
-// the flattener where it stopped, on whichever tile runs it. After the
-// group: an end-of-group marker to every band.
+// kvg__cpu_flatten_path unchanged, on the stage's stack in DRAM. Lines go to
+// a window of L lines (kvg_dev_line_put, through extract.py's hook on
+// kvg__line_put); when the window is full the hook tile-walks its lines
+// (kvg__tile_walk, inside each draw's clip as kvg__cpu_draw_path does) and
+// sends each tile, with its line, to the band that owns the tile's row (rows
+// r with r mod F = b), then the flattener goes on. After the group: an
+// end-of-group marker to every band.
 //
 // band b merges groups in draw order (the group of draw d comes from
 // q[owner[d]][b]), collects the group's tiles in its scratch, then for each
@@ -57,7 +56,6 @@
 #define MAX_F 4
 #define END_OF_GROUP 0xffffffffu
 #define REC 7                      // words per tile record
-#define BAND_RECORDS 32            // records a band step pops at most
 #define DRAWN(dr) (((dr)->flags & (KVGS_DRAW_PATH | KVGS_DRAW_SKIP)) == KVGS_DRAW_PATH)
 #ifndef KVG2_L
 #define KVG2_L 32                  // the line window (R14-Q1)
@@ -86,34 +84,25 @@ _Static_assert(sizeof(kvg__tile) == 12 && sizeof(kvg__line) == 24, "koivg's tile
 // States hold only 32-bit words: BlackParrot (RV64) writes them, the tiles
 // (RV32) and x86 read them.
 typedef struct {
-    carp_dptr scene, owner, scratch, stack;
-    uint32_t stack_bytes;
+    carp_dptr scene, owner, scratch;
     uint32_t seg_bytes;        // scratch: the flattener's segments, then the window, then the tiles
     uint32_t L, tiles_cap;     // window lines; tiles one window makes at most
     uint32_t g, F;
     uint32_t d, e;             // the group: draws d..e-1 (global indices)
-    uint32_t phase;            // 0: find the next group; 1: flatten (start or resume); 2: send the window's tiles; 3: markers
-    uint32_t suspended;        // the last carp_deep_call yielded: more lines to come
-    uint32_t tn, tc;           // tiles in the buffer, sent so far
-    uint32_t marks;            // markers sent (a bit per band)
     uint32_t error, overflow;
-    uint32_t groups, yields, lines, tiles, words, tiles_hwm;
+    uint32_t groups, yields, lines, tiles, words, tiles_hwm;   // yields: windows sent mid-flatten
     // KVG2_ORDER
     carp_dptr counter, group_start, pool[MAX_F], join[MAX_F];
-    uint32_t n_groups, ticket, has_ticket, starved;
-    uint32_t ta, tb;           // KVG2_CURVES: the ticket's tags (0, 0: the whole path)
-    int32_t chunk[MAX_F];
+    uint32_t n_groups, ticket, starved;
+    int32_t chunk[MAX_F];      // the chunk each band's records go to (-1: none)
     uint32_t fill[MAX_F];
 } geom_t;
 
 typedef struct {
-    carp_dptr scene, owner, target, out, scratch, stack;
-    uint32_t stack_bytes;
+    carp_dptr scene, owner, target, out, scratch;
     uint32_t rec_words, temp_cap, alphas_cap, strips_cap;   // scratch: records, then kvg__cpu_scratch's
     uint32_t f, F;
-    uint32_t d, e;             // the next draw to merge; the end of its group
-    uint32_t phase;            // 0: clear its rows; 1: merge; 2: encode
-    uint32_t row;              // encode cursor (tile row)
+    uint32_t d, e;             // the group being merged: draws d..e-1
     uint32_t rec_n;            // words of the current group's records
     uint32_t error, overflow;
     uint32_t groups, rec_hwm, temp_hwm, alphas_hwm, strips_hwm;
@@ -159,21 +148,27 @@ static kvg__bbox draw_clip(const kvg__cpu_batch *b, uint32_t local) {
 
 /* ------------------------------------------------------------ geom */
 
-// The window the flattener's lines go to. A tile global: geom sets it before
-// every carp_deep_call, on whichever tile runs the step.
-__device__ static window *geom_win;
+// The window the flattener's lines go to, and the tiles its lines make, in
+// geom's scratch after the segments
+static window *geom_window(const geom_t *s) { return (window *)((uint8_t *)carp_ptr(s->scratch) + s->seg_bytes); }
+static kvg__tile *geom_tiles(const geom_t *s, window *w) {
+    return (kvg__tile *)((uint8_t *)w + align16((uint32_t)sizeof(window) + s->L * (uint32_t)sizeof(kvg__line)));
+}
 
+static void geom_drain(geom_t *s, carp_io *io);
+
+// koivg's flattener calls this for every line (extract.py's hook). A full
+// window is sent first; the flattener then goes on where it was.
 static void kvg_dev_line_put(unsigned line_i, koi_f32_2 p0, koi_f32_2 p1, unsigned coverage_index) {
-    window *w = geom_win;
+    geom_t *s = (geom_t *)carp_state();
+    window *w = geom_window(s);
     if (w->n == w->cap) {
-        carp_yield();          // the step sends the window and empties it
-        w = geom_win;
+        s->yields++;
+        geom_drain(s, carp_stage_io());
     }
     if (line_i != w->base + w->n) w->error = 1;
     w->lines[w->n++] = (kvg__line){ .p0 = p0, .p1 = p1, .coverage_index = coverage_index };
 }
-
-typedef struct { uint32_t *sc; kvg__segment *segs; uint32_t seg_cap, d, ta, tb; } flat_args;
 
 // KVG2_CURVES: kvg__cpu_flatten_path (koivg.h:44505) for tags [ta, tb) of
 // the path only, with the same lines, bit for bit, numbered from 0. The
@@ -293,28 +288,26 @@ static kvg_u32 flatten_range(
 
 
 // The group's path flattened (kvg__cpu_flatten_path, as tests/kvg's
-// draw_strips calls it). Runs on geom's DRAM stack and may yield; the
-// arguments are copied first, because the step's frame is gone after a yield.
-static void geom_flatten(void *p) {
-    const flat_args a = *(const flat_args *)p;
-    const kvgs_header *hd = (const kvgs_header *)a.sc;
-    const kvgs_draw *dr = (const kvgs_draw *)(a.sc + hd->draws_off) + a.d;
-    const kvgs_batch *kb = (const kvgs_batch *)(a.sc + hd->batches_off) + dr->batch;
+// draw_strips calls it); its lines go to kvg_dev_line_put.
+static void geom_flatten(uint32_t *sc, kvg__segment *segs, uint32_t seg_cap, uint32_t d, uint32_t ta, uint32_t tb, window *w) {
+    const kvgs_header *hd = (const kvgs_header *)sc;
+    const kvgs_draw *dr = (const kvgs_draw *)(sc + hd->draws_off) + d;
+    const kvgs_batch *kb = (const kvgs_batch *)(sc + hd->batches_off) + dr->batch;
     kvg__cpu_batch b;
-    scene_batch(a.sc, dr->batch, &b);
-    const kvg__coverage_monoid *cm = (const kvg__coverage_monoid *)(a.sc + kb->coverage_monoids);
-    const kvg__path_monoid *pm = (const kvg__path_monoid *)(a.sc + kb->path_monoids);
-    const kvg__path_entry *entries = (const kvg__path_entry *)(a.sc + kb->entries);
-    const uint32_t *path_first = a.sc + kb->path_first;
-    if (2u * b.tags_n > a.seg_cap) { geom_win->error |= 2u; return; }
+    scene_batch(sc, dr->batch, &b);
+    const kvg__coverage_monoid *cm = (const kvg__coverage_monoid *)(sc + kb->coverage_monoids);
+    const kvg__path_monoid *pm = (const kvg__path_monoid *)(sc + kb->path_monoids);
+    const kvg__path_entry *entries = (const kvg__path_entry *)(sc + kb->entries);
+    const uint32_t *path_first = sc + kb->path_first;
+    if (2u * b.tags_n > seg_cap) { w->error |= 2u; return; }
     const uint32_t path = kvg__coverage_tag_prefix_tag_monoid_inclusive(b.coverage_words, cm, dr->local).path_index - 1u;
     kvg_bool failed = kvg_false;
     if (KVG2_CURVES)
-        flatten_range(&b, cm, pm, entries[path], path_first[path], path_first[path + 1u], a.ta, a.tb, a.segs, &failed);
+        flatten_range(&b, cm, pm, entries[path], path_first[path], path_first[path + 1u], ta, tb, segs, &failed);
     else
         kvg__cpu_flatten_path(&b, cm, pm, entries[path], path_first[path], path_first[path + 1u],
-                              a.segs, KVG_NULL, 0x7fffffffu, &failed);
-    if (failed) geom_win->error |= 4u;
+                              segs, KVG_NULL, 0x7fffffffu, &failed);
+    if (failed) w->error |= 4u;
 }
 
 // The window's lines tile-walked into the tile buffer: each line inside its
@@ -346,14 +339,12 @@ static uint32_t geom_walk(geom_t *s, uint32_t *sc, const window *w, kvg__tile *t
     return n;
 }
 
-// Sends the buffer's tiles from the cursor on, each to its row's band.
-// Returns 0 when an output is out of room (in order: a band's records stay
-// in line order).
-static int geom_send(geom_t *s, carp_io *io, const window *w, const kvg__tile *tiles) {
-    for (; s->tc < s->tn; s->tc++) {
-        const kvg__tile t = tiles[s->tc];
+// Sends the tiles, each to its row's band, in order (a band's records stay
+// in line order). q[g][b] has one producer, so a record's words stay together.
+static void geom_send(geom_t *s, carp_io *io, const window *w, const kvg__tile *tiles, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        const kvg__tile t = tiles[i];
         const int q = (int)(kvg__tile_y(t.xy) % s->F);
-        if (carp_room(io, q) < REC) return 0;
         const kvg__line ln = w->lines[kvg__tile_line_index(t.line) - w->base];
         carp_emit(io, q, (int)t.coverage_index);
         carp_emit(io, q, (int)t.xy);
@@ -364,34 +355,35 @@ static int geom_send(geom_t *s, carp_io *io, const window *w, const kvg__tile *t
         carp_emit(io, q, (int)fbits(ln.p1.y));
         s->words += REC;
     }
-    return 1;
 }
 
-// KVG2_ORDER: band f's chunk sent to order[f] (descriptor {ticket, chunk}).
-static int geom_flush(geom_t *s, carp_io *io, uint32_t f) {
-    if (carp_room(io, (int)f) < 2) return 0;
+// KVG2_ORDER: band f's chunk sent to order[f] (descriptor {ticket, chunk};
+// every geom sends to order[f], so a record).
+static void geom_flush(geom_t *s, carp_io *io, uint32_t f) {
     carp_pool *p = (carp_pool *)carp_ptr(s->pool[f]);
     carp_chunk(p, s->chunk[f])[0] = s->fill[f];
-    carp_emit(io, (int)f, (int)s->ticket);
-    carp_emit(io, (int)f, s->chunk[f]);
+    carp_emit_n(io, (int)f, (const int[]){ (int)s->ticket, s->chunk[f] }, 2);
     s->chunk[f] = -1;
-    return 1;
 }
 
-// KVG2_ORDER: geom_send's records into each band's chunks. Returns 0 when it
-// must stop (no chunk free, or no room for a descriptor); *any: it placed some.
-static int geom_send_ordered(geom_t *s, carp_io *io, const window *w, const kvg__tile *tiles, int *any) {
-    for (; s->tc < s->tn; s->tc++) {
-        const kvg__tile t = tiles[s->tc];
+// KVG2_ORDER: geom_send's records into each band's chunks. Out of chunks, it
+// waits: the head group's geom for a chunk to come back (it may take the
+// reserve), any other for the head to move.
+static void geom_send_ordered(geom_t *s, carp_io *io, const window *w, const kvg__tile *tiles, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        const kvg__tile t = tiles[i];
         const uint32_t f = kvg__tile_y(t.xy) % s->F;
         carp_pool *p = (carp_pool *)carp_ptr(s->pool[f]);
-        if (s->chunk[f] >= 0 && s->fill[f] + REC > ORD_CW && !geom_flush(s, io, f)) return 0;
-        if (s->chunk[f] < 0) {
+        if (s->chunk[f] >= 0 && s->fill[f] + REC > ORD_CW) geom_flush(s, io, f);
+        while (s->chunk[f] < 0) {
             const carp_join_head *j = (const carp_join_head *)carp_ptr(s->join[f]);
-            const int32_t c = carp_pool_take(p, carp_join_h(j) == s->ticket ? 0u : ORD_KEEP);
-            if (c < 0) { s->starved++; return 0; }
-            s->chunk[f] = c;
-            s->fill[f] = 0;
+            const int32_t h = j->h, avail = p->avail;   // before the take: a later change wakes us
+            const int head = (uint32_t)h == s->ticket;
+            const int32_t c = carp_pool_take(p, head ? 0u : ORD_KEEP);
+            if (c >= 0) { s->chunk[f] = c; s->fill[f] = 0; break; }
+            s->starved++;
+            if (head) carp_yield_on(&p->avail, avail);
+            else carp_yield_on(&j->h, h);
         }
         const kvg__line ln = w->lines[kvg__tile_line_index(t.line) - w->base];
         uint32_t *q = carp_chunk(p, s->chunk[f]) + CARP_CHUNK_HEAD + s->fill[f];
@@ -399,166 +391,134 @@ static int geom_send_ordered(geom_t *s, carp_io *io, const window *w, const kvg_
         q[3] = fbits(ln.p0.x); q[4] = fbits(ln.p0.y); q[5] = fbits(ln.p1.x); q[6] = fbits(ln.p1.y);
         s->fill[f] += REC;
         s->words += REC;
-        *any = 1;
     }
-    return 1;
 }
 
-__stage__ carp_status kvg_geom(geom_t *s, carp_io *io) {
+// The window's lines walked and sent; the window then starts after them.
+static void geom_drain(geom_t *s, carp_io *io) {
+    window *w = geom_window(s);
+    kvg__tile *tiles = geom_tiles(s, w);
+    const uint32_t n = geom_walk(s, (uint32_t *)carp_ptr(s->scene), w, tiles);
+    if (KVG2_ORDER) geom_send_ordered(s, io, w, tiles, n);
+    else geom_send(s, io, w, tiles, n);
+    w->base += w->n;
+    w->n = 0;
+}
+
+__stage__ void kvg_geom(geom_t *s, carp_io *io) {
     uint32_t *sc = (uint32_t *)carp_ptr(s->scene);
     const kvgs_header *hd = (const kvgs_header *)sc;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
     const uint32_t *owner = (const uint32_t *)carp_ptr(s->owner);
-    uint8_t *base = (uint8_t *)carp_ptr(s->scratch);
-    window *w = (window *)(base + s->seg_bytes);
-    kvg__tile *tiles = (kvg__tile *)((uint8_t *)w + align16((uint32_t)sizeof(window) + s->L * (uint32_t)sizeof(kvg__line)));
-    if (s->phase == 0u && KVG2_ORDER) {        // the next draw group by ticket, once every join admits it
-        if (!s->has_ticket) {
+    window *w = geom_window(s);
+    uint32_t d = 0;
+    for (;;) {
+        uint32_t ta = 0, tb = 0;               // KVG2_CURVES: the ticket's tags (0, 0: the whole path)
+        if (KVG2_ORDER) {                      // the next draw group by ticket, once every join admits it
             s->ticket = carp_ticket_take(s->counter);
-            if (s->ticket >= s->n_groups) return CARP_DONE;
-            s->has_ticket = 1;
-        }
-        for (uint32_t f = 0; f < s->F; f++)
-            if (!carp_join_admits((const carp_join_head *)carp_ptr(s->join[f]), s->ticket)) return CARP_BLOCKED;
-        if (KVG2_CURVES) {                     // units: {first draw, ta, tb, e or 0}
-            const uint32_t *u = (const uint32_t *)carp_ptr(s->group_start) + 4u * s->ticket;
-            s->d = u[0]; s->ta = u[1]; s->tb = u[2];
+            if (s->ticket >= s->n_groups) return;
+            for (uint32_t f = 0; f < s->F; f++) {
+                const carp_join_head *j = (const carp_join_head *)carp_ptr(s->join[f]);
+                for (;;) {
+                    const int32_t h = j->h;    // before the check: a later change wakes us
+                    if (carp_join_admits(j, s->ticket)) break;
+                    carp_yield_on(&j->h, h);
+                }
+            }
+            if (KVG2_CURVES) {                 // units: {first draw, ta, tb, e or 0}
+                const uint32_t *u = (const uint32_t *)carp_ptr(s->group_start) + 4u * s->ticket;
+                d = u[0]; ta = u[1]; tb = u[2];
+            } else {
+                d = ((const uint32_t *)carp_ptr(s->group_start))[s->ticket];
+            }
         } else {
-            s->d = ((const uint32_t *)carp_ptr(s->group_start))[s->ticket];
-        }
-    }
-    if (s->phase == 0u) {
-        if (!KVG2_ORDER) {
-            while (s->d < hd->draws_n && !(owner[s->d] == s->g && DRAWN(&draws[s->d]))) s->d++;
-            if (s->d == hd->draws_n) return CARP_DONE;
+            while (d < hd->draws_n && !(owner[d] == s->g && DRAWN(&draws[d]))) d++;
+            if (d == hd->draws_n) return;
         }
         // the group: the draws after d that reuse d's lines (tests/kvg's
         // draw_strips flattens again unless the previous-tag is set and the
         // path is the same)
-        const kvgs_draw *d0 = &draws[s->d];
+        const kvgs_draw *d0 = &draws[d];
         const kvgs_batch *kb = (const kvgs_batch *)(sc + hd->batches_off) + d0->batch;
         const uint32_t *cw = sc + kb->coverage_words;
-        s->e = s->d + 1u;
-        while (s->e < hd->draws_n && draws[s->e].batch == d0->batch && draws[s->e].path == d0->path &&
-               (kvg__tag_byte(cw, draws[s->e].local) & kvg__coverage_tag_previous) != 0u)
-            s->e++;
+        uint32_t e = d + 1u;
+        while (e < hd->draws_n && draws[e].batch == d0->batch && draws[e].path == d0->path &&
+               (kvg__tag_byte(cw, draws[e].local) & kvg__coverage_tag_previous) != 0u)
+            e++;
+        s->d = d;
+        s->e = e;
         w->base = w->n = w->error = 0;
         w->cap = s->L;
-        s->phase = 1;
-    }
-    int flattened = 0;
-    if (s->phase == 1u) {
-        flattened = 1;
-        // the flattener runs until the window is full (it yields) or it
-        // ends; a finished carp_deep_call leaves the stack not suspended, so
-        // the next group's call starts geom_flatten afresh
-        geom_win = w;
-        flat_args a = { sc, (kvg__segment *)base, s->seg_bytes / (uint32_t)sizeof(kvg__segment), s->d, s->ta, s->tb };
-        s->suspended = (uint32_t)carp_deep_call(geom_flatten, &a, s->stack, s->stack_bytes);
-        if (s->suspended) s->yields++;
+        geom_flatten(sc, (kvg__segment *)carp_ptr(s->scratch), s->seg_bytes / (uint32_t)sizeof(kvg__segment), d, ta, tb, w);
+        geom_drain(s, io);                     // the last window
         if (w->error) s->error |= w->error;
-        s->tn = geom_walk(s, sc, w, tiles);
-        s->tc = 0;
-        s->phase = 2;
-    }
-    if (s->phase == 2u) {
-        if (KVG2_ORDER) {
-            int any = 0;
-            if (!geom_send_ordered(s, io, w, tiles, &any)) return any || flattened ? CARP_CONTINUE : CARP_BLOCKED;
-        } else if (!geom_send(s, io, w, tiles)) return CARP_CONTINUE;
-        w->base += w->n;
-        w->n = 0;
-        if (s->suspended) { s->phase = 1; return CARP_CONTINUE; }
-        s->marks = 0;
-        s->phase = 3;
-    }
-    for (uint32_t f = 0; f < s->F; f++) {
-        if (s->marks & (1u << f)) continue;
-        if (KVG2_ORDER) {                      // the last chunk, then the close: {ticket, CLOSE | e}
-            if (s->chunk[f] >= 0 && !geom_flush(s, io, f)) continue;
-            if (carp_room(io, (int)f) < 2) continue;
-            carp_emit(io, (int)f, (int)s->ticket);
-            // (KVG2_CURVES: the block's line count; order looks up the group's end)
-            carp_emit(io, (int)f, (int)(CARP_CJOIN_CLOSE | (KVG2_CURVES ? w->base : s->e)));
-        } else {
-            if (carp_room(io, (int)f) < 2) continue;
-            carp_emit(io, (int)f, (int)END_OF_GROUP);
-            carp_emit(io, (int)f, (int)s->e);
+        for (uint32_t f = 0; f < s->F; f++) {
+            if (KVG2_ORDER) {                  // the last chunk, then the close: {ticket, CLOSE | e}
+                if (s->chunk[f] >= 0) geom_flush(s, io, f);
+                // (KVG2_CURVES: the block's line count; order looks up the group's end)
+                carp_emit_n(io, (int)f, (const int[]){ (int)s->ticket, (int)(CARP_CJOIN_CLOSE | (KVG2_CURVES ? w->base : e)) }, 2);
+            } else {
+                carp_emit_n(io, (int)f, (const int[]){ (int)END_OF_GROUP, (int)e }, 2);
+            }
+            s->words += 2;
         }
-        s->marks |= 1u << f;
-        s->words += 2;
-    }
-    if (s->marks == (1u << s->F) - 1u) {
-        s->d = s->e;
+        d = e;
         s->groups++;
-        s->phase = 0;
-        s->has_ticket = 0;
     }
-    return CARP_CONTINUE;
 }
 
 /* ------------------------------------------------------------ order (KVG2_ORDER) */
 
 typedef struct {
     carp_dptr pool, join, units;   // units: KVG2_CURVES's table (geom's group_start)
-    uint32_t n_groups, started, released, error, ahead;
+    uint32_t n_groups, released, error, ahead;
     uint32_t base;                 // KVG2_CURVES: lines of the group's blocks released so far
 } order_t;
 
 // Band b's join (carp_cjoin): descriptors from every geom in any order in,
-// band b's records out in draw-group order, whole records only, each
-// group's end-of-group marker after its last record.
-__stage__ carp_status kvg_order(order_t *s, carp_io *io) {
+// band b's records out in draw-group order, each group's end-of-group marker
+// after its last record. order[b] is band b's only producer, so records stay
+// whole.
+__stage__ void kvg_order(order_t *s, carp_io *io) {
     carp_pool *p = (carp_pool *)carp_ptr(s->pool);
     carp_cjoin *j = (carp_cjoin *)carp_ptr(s->join);
-    if (!s->started) { carp_cjoin_init(j, ORD_W); s->started = 1; }
-    int progress = 0, stuck = 0, t[2];
-    while (carp_pop(io, 0, t, 2) == 2) {
+    carp_cjoin_init(j, ORD_W);
+    int t[2];
+    while (carp_pop_n(io, 0, t, 2) == 2) {
         if ((uint32_t)t[0] != carp_join_h(&j->hd)) s->ahead++;
         carp_cjoin_insert(j, p, (uint32_t)t[0], (uint32_t)t[1]);
-        progress = 1;
-    }
-    for (;;) {
-        uint32_t n, e;
-        const uint32_t *w = carp_cjoin_peek(j, p, &n);
-        if (n) {
-            uint32_t k = (uint32_t)carp_room(io, 0) / REC * REC;
-            if (k == 0) { io->pending = 1; break; }
-            if (k > n) k = n;
-            // chunks hold whole records, so w starts at one; KVG2_CURVES: a
-            // block's lines, numbered from 0, follow the group's earlier blocks'
-            for (uint32_t i = 0; i < k; i++)
-                carp_emit(io, 0, (int)(KVG2_CURVES && i % REC == 2u ? w[i] + (s->base << 1) : w[i]));
-            carp_cjoin_consume(j, p, k);
-            progress = 1;
-        } else if (carp_cjoin_head_done(j, &e)) {
-            if (KVG2_CURVES) {                 // e: the block's lines; its group's end if it is the last block
-                const uint32_t ge = ((const uint32_t *)carp_ptr(s->units))[4u * carp_join_h(&j->hd) + 3u];
-                if (ge) {
-                    if (carp_room(io, 0) < 2) { io->pending = 1; break; }
-                    carp_emit(io, 0, (int)END_OF_GROUP);
-                    carp_emit(io, 0, (int)ge);
-                    s->base = 0;
+        for (;;) {                             // all of the head's that has come
+            uint32_t n, e;
+            const uint32_t *w = carp_cjoin_peek(j, p, &n);
+            if (n) {
+                // chunks hold whole records, so w starts at one; KVG2_CURVES: a
+                // block's lines, numbered from 0, follow the group's earlier blocks'
+                for (uint32_t i = 0; i < n; i++)
+                    carp_emit(io, 0, (int)(KVG2_CURVES && i % REC == 2u ? w[i] + (s->base << 1) : w[i]));
+                carp_cjoin_consume(j, p, n);
+            } else if (carp_cjoin_head_done(j, &e)) {
+                if (KVG2_CURVES) {             // e: the block's lines; its group's end if it is the last block
+                    const uint32_t ge = ((const uint32_t *)carp_ptr(s->units))[4u * carp_join_h(&j->hd) + 3u];
+                    if (ge) {
+                        carp_emit(io, 0, (int)END_OF_GROUP);
+                        carp_emit(io, 0, (int)ge);
+                        s->base = 0;
+                    } else {
+                        s->base += e;
+                    }
                 } else {
-                    s->base += e;
+                    carp_emit(io, 0, (int)END_OF_GROUP);
+                    carp_emit(io, 0, (int)e);
                 }
+                carp_cjoin_release(j);
+                s->released++;
             } else {
-                if (carp_room(io, 0) < 2) { io->pending = 1; break; }
-                carp_emit(io, 0, (int)END_OF_GROUP);
-                carp_emit(io, 0, (int)e);
+                break;                         // the head's next chunk or close hasn't come
             }
-            carp_cjoin_release(j);
-            s->released++;
-            progress = 1;
-        } else {
-            stuck = 1;
-            break;
         }
     }
     s->error |= j->hd.error;
-    if (s->released == s->n_groups) return CARP_DONE;
-    if (io->final && stuck) { s->error |= 2u; return CARP_DONE; }
-    return progress ? CARP_CONTINUE : CARP_BLOCKED;
+    if (s->released != s->n_groups) s->error |= 2u;
 }
 
 /* ------------------------------------------------------------ band */
@@ -566,7 +526,7 @@ __stage__ carp_status kvg_order(order_t *s, carp_io *io) {
 // One strip blended into the target (M3's fine_blend, tests/kvg/kvg.c, on a
 // whole strip: kvg__cpu_fine_strips' solid, normal-mix path,
 // koivg.h:45410-45447; the same operations per lane)
-static void band_blend(const band_t *s, const kvg__strip p, const uint32_t *alphas, const float *color) {
+static __attribute__((noinline)) void band_blend(const band_t *s, const kvg__strip p, const uint32_t *alphas, const float *color) {
     const kvgs_header *hd = (const kvgs_header *)carp_ptr(s->scene);
     float *target = (float *)carp_ptr(s->target);
     const uint32_t sx = p.xy & 0xffffu, y0 = p.xy >> 16;
@@ -574,8 +534,6 @@ static void band_blend(const band_t *s, const kvg__strip p, const uint32_t *alph
     const uint32_t W = hd->width, h = hd->height - y0 < 4u ? hd->height - y0 : 4u;
     const uint32_t hmask = (1u << h) - 1u, rm = rows & hmask;
     const int full = rm == hmask, opaque = color[3] == 1.0f;
-    const float row_mask[4] = { (rm & 1u) ? 1.0f : 0.0f, (rm & 2u) ? 1.0f : 0.0f,
-                                (rm & 4u) ? 1.0f : 0.0f, (rm & 8u) ? 1.0f : 0.0f };
     for (uint32_t i = 0; i < m + solid; i++) {
         const uint32_t aw = i < m ? alphas[p.alpha + i] : 0u;
         const uint32_t x = sx + i;
@@ -587,22 +545,19 @@ static void band_blend(const band_t *s, const kvg__strip p, const uint32_t *alph
             continue;
         }
         for (uint32_t r = 0; r < h; r++, t += (size_t)W * 4u) {
-            const float a = i < m ? ((float)((aw >> (8u * r)) & 0xffu) * (1.0f / 255.0f)) * row_mask[r] : row_mask[r];
+            const float row_mask = (rm >> r) & 1u ? 1.0f : 0.0f;   // (no array: it would sit on the stack, in DRAM)
+            const float a = i < m ? ((float)((aw >> (8u * r)) & 0xffu) * (1.0f / 255.0f)) * row_mask : row_mask;
             const float inv = 1.0f - color[3] * a;
             for (uint32_t k = 0; k < 4u; k++) t[k] = color[k] * a + t[k] * inv;
         }
     }
 }
 
-typedef struct { band_t *s; uint32_t *sc; } band_args;
-
 // The group's draws, in order: each one's tiles from the records (its lines
 // renumbered in order, so the sort is the same), sorted as
 // kvg__cpu_draw_path sorts them (koivg.h:44480-44497), its strips
-// (kvg__cpu_draw_strips), blended. Runs on band's DRAM stack (no yields).
-static void band_group(void *p) {
-    band_t *s = ((band_args *)p)->s;
-    uint32_t *sc = ((band_args *)p)->sc;
+// (kvg__cpu_draw_strips), blended.
+static void band_group(band_t *s, uint32_t *sc) {
     const kvgs_header *hd = (const kvgs_header *)sc;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
     const kvgs_batch *kb = (const kvgs_batch *)(sc + hd->batches_off) + draws[s->d].batch;
@@ -688,7 +643,7 @@ static void band_group(void *p) {
 // KVG2_MEMO a pixel whose color equals the previous pixel's (bit for bit)
 // reuses its transfer: the same operations on the same inputs, so the same
 // bytes. On the tiles the powf was ~70% of the frame (bringup.md B19).
-static void band_encode(band_t *s, uint32_t tr) {
+static __attribute__((noinline)) void band_encode(band_t *s, uint32_t tr) {
     const kvgs_header *hd = (const kvgs_header *)carp_ptr(s->scene);
     const float *target = (const float *)carp_ptr(s->target);
     uint32_t *out = (uint32_t *)carp_ptr(s->out);
@@ -701,13 +656,14 @@ static void band_encode(band_t *s, uint32_t tr) {
             const float *p = target + ((size_t)y * W + x) * 4u;
             float v[4];
             if (KVG2_MEMO) {
-                uint32_t bits[3];
-                memcpy(bits, p, sizeof bits);
+                const uint32_t bits[3] = { fbits(p[0]), fbits(p[1]), fbits(p[2]) };
                 if (!have || bits[0] != last[0] || bits[1] != last[1] || bits[2] != last[2]) {
+#pragma GCC unroll 3
                     for (int k = 0; k < 3; k++) { e[k] = kvg__encode_channel(p[k], kvg_encoding_srgb); last[k] = bits[k]; }
                     have = 1;
                 }
                 const float d = kvg__encode_dither(x, y, 255.0f);
+#pragma GCC unroll 3
                 for (int k = 0; k < 3; k++) v[k] = e[k] + d;
                 v[3] = p[3];
             } else {
@@ -715,75 +671,59 @@ static void band_encode(band_t *s, uint32_t tr) {
                 v[0] = c.x; v[1] = c.y; v[2] = c.z; v[3] = c.w;
             }
             uint32_t word = 0;
+#pragma GCC unroll 4
             for (int k = 0; k < 4; k++) word |= (uint32_t)(uint8_t)(fminf(fmaxf(v[k], 0.0f), 1.0f) * 255.0f + 0.5f) << (8 * k);
             out[(size_t)y * W + x] = word;
         }
 }
 
-__stage__ carp_status kvg_band(band_t *s, carp_io *io) {
+__stage__ void kvg_band(band_t *s, carp_io *io) {
     uint32_t *sc = (uint32_t *)carp_ptr(s->scene);
     const kvgs_header *hd = (const kvgs_header *)sc;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
     const uint32_t *owner = (const uint32_t *)carp_ptr(s->owner);
     const uint32_t rows = (hd->height + 3u) / 4u;
-    int progress = 0;
-    if (s->phase == 0u) {                  // its rows cleared (the target's clear color)
-        float *target = (float *)carp_ptr(s->target);
-        for (uint32_t tr = s->f; tr < rows; tr += s->F) {
-            const uint32_t y1 = tr * 4u + 4u < hd->height ? tr * 4u + 4u : hd->height;
-            for (size_t i = (size_t)tr * 4u * hd->width; i < (size_t)y1 * hd->width; i++)
-                for (int k = 0; k < 4; k++) target[i * 4u + k] = hd->clear[k];
-        }
-        s->phase = 1;
-        progress = 1;
+    float *target = (float *)carp_ptr(s->target);
+    for (uint32_t tr = s->f; tr < rows; tr += s->F) {   // its rows cleared (the target's clear color)
+        const uint32_t y1 = tr * 4u + 4u < hd->height ? tr * 4u + 4u : hd->height;
+        for (size_t i = (size_t)tr * 4u * hd->width; i < (size_t)y1 * hd->width; i++)
+            for (int k = 0; k < 4; k++) target[i * 4u + k] = hd->clear[k];
     }
-    if (s->phase == 1u) {
-        uint32_t *rec = (uint32_t *)carp_ptr(s->scratch);
-        for (int n = 0; n < BAND_RECORDS;) {
-            while (s->d < hd->draws_n && !DRAWN(&draws[s->d])) s->d++;
-            if (s->d == hd->draws_n) break;
-            const int in = (int)owner[s->d];
-            int w0;
-            if (!carp_pop(io, in, &w0, 1)) break;
-            progress = 1;
-            n++;
-            if ((uint32_t)w0 == END_OF_GROUP) {
-                int e;
-                carp_pop(io, in, &e, 1);
-                s->popped[in] += 2;
-                s->e = (uint32_t)e;
-                band_args a = { s, sc };
-                carp_deep_call(band_group, &a, s->stack, s->stack_bytes);
-                if (s->rec_n > s->rec_hwm) s->rec_hwm = s->rec_n;
-                s->rec_n = 0;
-                s->d = (uint32_t)e;
-                s->groups++;
-                break;                     // a group's strips a step
-            }
-            s->popped[in] += REC;
-            if (s->rec_n + REC > s->rec_words) {   // dropped: counted as overflow
-                int drop[REC - 1];
-                carp_pop(io, in, drop, REC - 1);
-                s->overflow |= 8u;
-                continue;
-            }
-            rec[s->rec_n] = (uint32_t)w0;
-            carp_pop(io, in, (int *)&rec[s->rec_n + 1u], REC - 1);
-            s->rec_n += REC;
+    uint32_t *rec = (uint32_t *)carp_ptr(s->scratch);
+    for (uint32_t d = 0;;) {                   // the groups in draw order
+        while (d < hd->draws_n && !DRAWN(&draws[d])) d++;
+        if (d == hd->draws_n) break;
+        const int in = (int)owner[d];
+        int w0;
+        if (!carp_pop(io, in, &w0, 1)) { s->error = 1; return; }   // a geom stage stopped early
+        if ((uint32_t)w0 == END_OF_GROUP) {
+            int e;
+            carp_pop_n(io, in, &e, 1);
+            s->popped[in] += 2;
+            s->d = d;
+            s->e = (uint32_t)e;
+            band_group(s, sc);
+            if (s->rec_n > s->rec_hwm) s->rec_hwm = s->rec_n;
+            s->rec_n = 0;
+            d = (uint32_t)e;
+            s->groups++;
+            continue;
         }
-        if (s->d < hd->draws_n) {
-            if (io->final) { s->error = 1; return CARP_DONE; }   // a geom stage stopped early
-            return progress ? CARP_CONTINUE : CARP_BLOCKED;
+        s->popped[in] += REC;
+        if (s->rec_n + REC > s->rec_words) {   // dropped: counted as overflow
+            int drop[REC - 1];
+            carp_pop_n(io, in, drop, REC - 1);
+            s->overflow |= 8u;
+            continue;
         }
-        s->phase = 2;
-        s->row = s->f;
+        rec[s->rec_n] = (uint32_t)w0;
+        carp_pop_n(io, in, (int *)&rec[s->rec_n + 1u], REC - 1);
+        s->rec_n += REC;
     }
-    if (s->row < rows) {                   // a tile row a step
-        if (!(KVG2_SKIP & 1)) band_encode(s, s->row);
-        s->row += s->F;
+    for (uint32_t row = s->f; row < rows; row += s->F) {
+        if (!(KVG2_SKIP & 1)) band_encode(s, row);
+        carp_yield();                          // a tile row at a time, as the step version
     }
-    if (s->row < rows) { io->pending = 1; return CARP_CONTINUE; }
-    return CARP_DONE;
 }
 
 /* ------------------------------------------------------------ BlackParrot */
@@ -798,7 +738,6 @@ __stage__ carp_status kvg_band(band_t *s, carp_io *io) {
 #define TEMP_BYTES (1u << 20)       // band: kvg__cpu_scratch's temp, alphas, strips
 #define ALPHA_WORDS (128u << 10)
 #define STRIPS_N (32u << 10)
-#define STACK_BYTES (16u << 10)     // each instance's DRAM stack
 #define STREAM_CAP 256              // a queue's words, streaming
 
 typedef struct { int G, F, workers, bulk; } config;
@@ -832,7 +771,7 @@ static const kvgs_header *hd;
 // bands write the target and image rows, in their own cell's DRAM (cell 0
 // only, unless KVG_SPREAD).
 static carp_dptr d_scene[MAX_CELLS], d_owner[MAX_CELLS], d_target[MAX_CELLS], d_out[MAX_CELLS];
-static carp_dptr d_gscratch[MAX_G], d_gstack[MAX_G], d_bscratch[MAX_F], d_bstack[MAX_F];
+static carp_dptr d_gscratch[MAX_G], d_bscratch[MAX_F];
 static carp_dptr d_counter, d_groups, d_pool[MAX_F], d_join[MAX_F];   // KVG2_ORDER, in cell 0
 static uint32_t n_groups;
 static int n_cells = 1, cur_F = 1;
@@ -910,11 +849,6 @@ static void build_groups(void) {
     carp_write(d_groups, start, n_groups * (KVG2_CURVES ? 16u : 4u));
 }
 
-static void zero_ctx(carp_dptr stack) {
-    static const uint32_t zero[CARP_DEEP_CTX_BYTES / 4];
-    carp_write(stack, zero, sizeof zero);           // not suspended (carp_deep_call)
-}
-
 static int run(const config *c, int print_png) {
     const int G = c->G, F = c->F, bound = 128 / F;
     static uint32_t owner[4096];
@@ -949,9 +883,7 @@ static int run(const config *c, int print_png) {
                 q[k][f] = carp_queue_new(g, c->bulk ? (int)popped[k][f] + bound : STREAM_CAP);
     }
     for (int k = 0; k < G; k++) {
-        zero_ctx(d_gstack[k]);
-        geom_t st = { .scene = d_scene[0], .owner = d_owner[0], .scratch = d_gscratch[k], .stack = d_gstack[k],
-                      .stack_bytes = STACK_BYTES, .seg_bytes = SEG_BYTES, .L = KVG2_L, .tiles_cap = TILES_CAP,
+        geom_t st = { .scene = d_scene[0], .owner = d_owner[0], .scratch = d_gscratch[k], .seg_bytes = SEG_BYTES, .L = KVG2_L, .tiles_cap = TILES_CAP,
                       .g = (uint32_t)k, .F = (uint32_t)F,
                       .counter = d_counter, .group_start = d_groups, .n_groups = n_groups };
         for (int f = 0; f < F; f++) { st.pool[f] = d_pool[f]; st.join[f] = d_join[f]; st.chunk[f] = -1; }
@@ -960,9 +892,8 @@ static int run(const config *c, int print_png) {
     }
     for (int f = 0; f < F; f++) {
         const int c = band_cell(f);
-        zero_ctx(d_bstack[f]);
         band_t st = { .scene = d_scene[c], .owner = d_owner[c], .target = d_target[c], .out = d_out[c],
-                      .scratch = d_bscratch[f], .stack = d_bstack[f], .stack_bytes = STACK_BYTES,
+                      .scratch = d_bscratch[f],
                       .rec_words = REC_WORDS, .temp_cap = TEMP_BYTES, .alphas_cap = ALPHA_WORDS, .strips_cap = STRIPS_N,
                       .f = (uint32_t)f, .F = (uint32_t)F };
         bs[f] = carp_stage_new(g, kvg_band, &st, sizeof st);
@@ -1052,11 +983,9 @@ int main(void) {
                             TILES_CAP * (uint32_t)sizeof(kvg__tile);
     for (int k = 0; k < MAX_G; k++) {
         d_gscratch[k] = carp_alloc(gbytes);
-        d_gstack[k] = carp_alloc(STACK_BYTES);
     }
     for (int f = 0; f < MAX_F; f++) {      // in the cell band f runs in
         d_bscratch[f] = carp_alloc_in(band_cell(f), 4u * REC_WORDS + TEMP_BYTES + 4u * ALPHA_WORDS + STRIPS_N * (uint32_t)sizeof(kvg__strip));
-        d_bstack[f] = carp_alloc_in(band_cell(f), STACK_BYTES);
     }
     if (KVG2_ORDER) {
         d_counter = carp_alloc(32);

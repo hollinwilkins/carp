@@ -642,8 +642,10 @@ static inline void carp_emit_n(carp_io *io, int o, const int *v, int n) {
     io->count[o] += n;
 }
 static inline int carp_room(const carp_io *io, int o) { return io->bound[o] - io->count[o]; }
-// A blocking stage's State (for code called without it, such as a hook).
+// A blocking stage's State and carp_io (for code called without them, such
+// as a hook inside a library the stage calls).
 static inline void *carp_state(void) { return carp__state; }
+carp_io *carp_stage_io(void);
 // Pops exactly n items from input i, waiting for each; fewer only if the
 // input closes. Returns how many.
 int carp_pop_n(carp_io *io, int i, int *out, int n);
@@ -722,6 +724,7 @@ void carp_emit(carp_io *io, int o, int v);
 void carp_emit_n(carp_io *io, int o, const int *v, int n);
 int carp_room(const carp_io *io, int o);
 void *carp_state(void);
+carp_io *carp_stage_io(void);
 // A carp_alloc'd address as a pointer: its host copy.
 void *carp_ptr(carp_dptr d);
 // fn(arg) on its own host stack; carp_yield suspends it (as on the tiles).
@@ -1395,6 +1398,8 @@ void carp_yield(void) {
     io.wait = 1;
     carp__yield();
 }
+
+carp_io *carp_stage_io(void) { return &io; }    // one carp_io per tile, at the same address on each
 
 void carp_yield_on(const volatile int32_t *word, int32_t seen) {
     if (!running) bsg_fail();                   // only a blocking stage waits
@@ -2292,14 +2297,19 @@ void carp_emit_n(carp_io *io, int o, const int *v, int n) {
 
 int carp_room(const carp_io *io, int o) { return io->h->s->bound[o] - io->h->count[o]; }
 
-// The running blocking stage's State, per thread (the CPU runtime). Read
-// through a call: a stage that waited may go on on another thread.
+// The running blocking stage's State and carp_io, per thread (the CPU
+// runtime). Read through a call: a stage that waited may go on on another
+// thread.
 #if defined(__x86_64__) || defined(__aarch64__)
 static _Thread_local void *cur_state;
+static _Thread_local carp_io *cur_io;
 __attribute__((noinline)) void *carp_state(void) { return cur_state; }
+__attribute__((noinline)) carp_io *carp_stage_io(void) { return cur_io; }
 #else
 static void *cur_state;
+static carp_io *cur_io;
 void *carp_state(void) { return cur_state; }
+carp_io *carp_stage_io(void) { return cur_io; }
 #endif
 
 static void coro_entry(void *p) {
@@ -2310,10 +2320,13 @@ static void coro_entry(void *p) {
 carp_status carp__coro_resume(carp_stage *s) {
     s->co_io.wait = 0;
     void *prev = cur_state;
+    carp_io *prev_io = cur_io;
     cur_state = s->host_state;
+    cur_io = &s->co_io;
     if (!s->co) s->co = carp__co_new(coro_entry, s);
     int suspended = carp__co_resume(s->co);
     cur_state = prev;
+    cur_io = prev_io;
     if (!suspended) {
         carp__co_free(s->co);
         s->co = NULL;
