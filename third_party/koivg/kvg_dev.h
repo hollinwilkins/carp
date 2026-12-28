@@ -94,6 +94,13 @@ static inline unsigned kvg__dev_fetch_or(unsigned *p, unsigned v) { unsigned o =
 
 typedef struct kvg__cpu kvg__cpu;
 
+/* With KVG_DEV_LINE_PUT defined, kvg__line_put hands each line to the
+   device program's kvg_dev_line_put instead of storing it in the lines
+   array (tools/kvg/extract.py's hook; milestone5.md 4.3). */
+#ifdef KVG_DEV_LINE_PUT
+static void kvg_dev_line_put(unsigned line_i, koi_f32_2 p0, koi_f32_2 p1, unsigned coverage_index);
+#endif
+
 #include "kvg_dev_gen.h"
 
 #undef _Atomic

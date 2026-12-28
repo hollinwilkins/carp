@@ -1040,7 +1040,12 @@ static void kvg__line_put(
     sink->y1 = fmaxf(sink->y1, fmaxf(p0.y, p1.y));
     if (line_i < sink->capacity)
     {
+#ifdef KVG_DEV_LINE_PUT
+        (void)lines;
+        kvg_dev_line_put(line_i, p0, p1, sink->coverage_index);
+#else
         lines[line_i] = (kvg__line){ .p0 = p0, .p1 = p1, .coverage_index = sink->coverage_index };
+#endif
     }
 }
 
