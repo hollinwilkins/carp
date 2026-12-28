@@ -17,14 +17,10 @@ struct carp_hq {
     uint32_t hwm;
 };
 
-struct carp_hio {
-    carp_stage *s;
-    int count[CARP_STAGE_IO];   // emitted this step, per output
-};
-
 uint32_t carp__hq_hwm(struct carp_hq *hq) { return hq ? hq->hwm : 0; }
 
 int carp_pop(carp_io *io, int i, int *out, int max) {
+    if (io->h->pop) return io->h->pop(io->h, i, out, max);
     struct carp_hq *q = io->h->s->in[i]->hq;
     int n = q->count < max ? q->count : max;
     for (int k = 0; k < n; k++) out[k] = q->slot[(q->head + k) % q->cap];
@@ -39,6 +35,7 @@ void carp_emit(carp_io *io, int o, int v) {
         carp__puts("carp_run_host: a step emitted more than its bound on an output\n");
         carp__abort();
     }
+    if (io->h->buf[o]) { io->h->buf[o][io->h->count[o]++] = v; return; }
     struct carp_hq *q = s->out[o]->hq;
     q->slot[(q->head + q->count) % q->cap] = v;
     q->count++;
@@ -55,6 +52,7 @@ carp_run_stats carp__run_host(carp_graph *g, int bulk) {
     int order[CARP_MAX_STAGES], done[CARP_MAX_STAGES] = { 0 }, pending[CARP_MAX_STAGES] = { 0 };
     if (!carp__check(g) || !carp__order_stages(g, order)) { st.error = (uint32_t)-1; return st; }
     g->ran_on_host = 1;
+    g->ran_cpu = 0;
     carp__ran_on_host = 1;
     for (int q = 0; q < g->n_queues; q++) {
         carp_queue *cq = &g->queues[q];

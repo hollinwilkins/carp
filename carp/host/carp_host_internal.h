@@ -1,6 +1,7 @@
 // Host-side graph objects, shared by carp_graph.c (building), carp_emu.c
 // (carp_run_host) and each platform's runtime: carp/host/bp (BlackParrot,
-// runs on the tiles) and carp/host/x86 (x86, carp_run_host only).
+// runs on the tiles) and carp/host/x86 (x86: carp_run_host and the
+// multithreaded CPU runtime, carp_cpu.c).
 #ifndef CARP_HOST_INTERNAL_H
 #define CARP_HOST_INTERNAL_H
 #include "carp.h"
@@ -14,6 +15,7 @@ struct carp_queue {
     int producers, consumers;
     uint32_t eva;
     struct carp_hq *hq;          // carp_run_host's queue
+    uint32_t cpu_hwm;            // the CPU runtime's high-water mark (carp_cpu.c)
 };
 
 struct carp_stage {
@@ -36,7 +38,19 @@ struct carp_graph {
     carp_stage stages[CARP_MAX_STAGES];
     carp_queue queues[CARP_MAX_QUEUES];
     int error;                   // a build error was reported
-    int ran_on_host;             // the last run was carp_run_host
+    int ran_on_host;             // the last run was carp_run_host or the CPU runtime
+    int ran_cpu;                 // the last run was the CPU runtime (x86 carp_run)
+};
+
+// What a host step's carp_io points at. carp_run_host leaves buf and pop
+// NULL: emits go straight into its rings. The CPU runtime (carp_cpu.c) sets
+// them: emits go to a reserved buffer, pops to a carp_mpmc.
+struct carp_hio {
+    carp_stage *s;
+    int count[CARP_STAGE_IO];               // emitted this step, per output
+    int *buf[CARP_STAGE_IO];
+    int (*pop)(struct carp_hio *h, int i, int *out, int max);
+    void *rt;
 };
 
 int carp__order_stages(carp_graph *g, int *order);   // downstream first; 0 on a cycle
@@ -51,5 +65,6 @@ void carp__abort(void) __attribute__((noreturn));
 // carp_run_host. carp_host_ptr finds a device address's host copy.
 void *carp__host_ptr(carp_dptr d);
 carp_run_stats carp__run_host(carp_graph *g, int bulk);  // carp_run_host, optionally in bulk mode
+carp_run_stats carp__run_cpu(carp_graph *g, carp_run_opts opts);   // x86: the CPU runtime
 extern int carp__ran_on_host;                        // the last run was carp_run_host
 #endif

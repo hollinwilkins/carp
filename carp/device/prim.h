@@ -5,7 +5,9 @@
 #define CARP_PRIM_H
 
 #include <stdint.h>
+#ifndef CARP_CPU
 #include "bsg_manycore.h"
+#endif
 
 // DRAM addresses have bit 31 set. A 32-byte line goes to vcache
 // (addr >> 5) & 3: 0 north x0, 1 north x1, 2 south x0, 3 south x1
@@ -19,6 +21,20 @@
 #define CARP_HEAP_BASE 0x81800000u
 #define CARP_HEAP_BYTES 0x00800000u
 
+#ifdef CARP_CPU
+// The CPU runtime (carp/host/x86/carp_cpu.c) runs this file's queues on
+// pthreads: the same operations as compiler atomics, every one sequentially
+// consistent (the tiles' amo* and fence are no weaker in what carp relies on).
+static inline int carp_amoadd(volatile int *p, int v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+static inline int carp_amoswap(volatile int *p, int v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+static inline int carp_amoor(volatile int *p, int v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
+static inline void carp_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static inline int carp_wait_change(volatile int *p, int old) {
+    int v;
+    while ((v = *p) == old) { }
+    return v;
+}
+#else
 static inline int carp_amoadd(volatile int *p, int v) {
     int r;
     __asm__ __volatile__("amoadd.w %0, %2, 0(%1)" : "=r"(r) : "r"(p), "r"(v) : "memory");
@@ -49,6 +65,8 @@ static inline int carp_wait_change(volatile int *p, int old) {
         if (v != old) return v;
     }
 }
+
+#endif  // CARP_CPU
 
 // A pointer to word `local` in tile (x, y)'s memory, from any tile.
 #define carp_tile_ptr(x, y, local) ((volatile int *)bsg_remote_ptr((x), (y), (local)))

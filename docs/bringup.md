@@ -1320,3 +1320,95 @@ Each order stage's output queue crosses cells through a bridge, so there are
 - 4,407 s wall, peak 8.2 GB and 2.5 GB of swap: an unrelated compile ran on
   the workstation for most of the run and was paused near the end, so this
   wall time says nothing about the simulator's speed.
+
+## The CPU runtime: carp on threads for testing (2026-12-28)
+
+#### B27. carp_run on x86 runs the tiles' worker loop on threads
+
+(*From user:* "a CPU runtime for carp that we can use for testing".) Until
+now x86 `carp_run` was `carp_run_host`: one thread, which always scans
+downstream first and always picks the first producer. That order hid B25's
+hang (a join out of room without `pending`), which showed only on the board
+at w = 3.
+
+- **`carp/host/x86/carp_cpu.c`**: `carp_run` starts `opts.workers` threads.
+  Each runs worker.c's loop: scan downstream first, claim a stage with an
+  atomic swap, check input (or `pending`, or closed inputs) and room,
+  reserve `bound` credits, step, commit, close the outputs on `CARP_DONE`,
+  and give the credits back on `CARP_BLOCKED`. The queues are the tiles'
+  own Q3 mpmc code (`carp/device/carp_queue.h`), built with `CARP_CPU`, so
+  `prim.h`'s amoadd, amoswap and fence become sequentially consistent
+  compiler atomics. The stage code is the host pass's, as before; only
+  `carp_pop` and `carp_emit` go through `carp_hio`'s new `pop`/`buf`.
+- **Per-tile state is per thread.** `__device__` globals (one copy per tile
+  on the board) are `_Thread_local` on x86 (`carp.h`). `carp_atomic_add`
+  and `carp_mem_fence` are real atomics on x86 (`carp_order.h`'s tickets
+  and pools). `carp_deep_call` and `carp_yield` (`carp_deep.c`) keep the
+  current context per thread and lock the stack table: a stage that yields
+  on one thread resumes on whichever thread claims it next, as on the tiles.
+- **For tests**: a watchdog stops a run when no step has finished for
+  `CARP_CPU_TIMEOUT` s (default 5). It returns error −2 and prints each
+  stage's done/pending flags and each queue's ready/credits/open counts.
+  `CARP_CPU_WORKERS=N` overrides the thread count (1–64).
+  `CARP_CPU_JITTER=1` with `CARP_CPU_SEED` starts each scan at a random
+  stage and yields the CPU at random between steps. `CARP_X86_SERIAL=1`
+  restores `carp_run_host`. Cycles are nanoseconds, from launch to the
+  last stage done.
+- `scripts/carp-cpu-test.sh` builds order, g1_carp, yield, kvg, kvg2 and kvg2
+  with `KVG2_ORDER=1` for x86. Each runs once as written, then with jitter
+  for `SEEDS` seeds at 2, 3 and 8 threads.
+
+What it found and checked:
+
+- **A bug only threads show**: kvg2's `geom_win`, a `__device__` global,
+  was one process global on x86. With two geoms on two threads, one geom's
+  flattener wrote lines into the other's window: G = 2 configs lost 26–30
+  of 502 lines and failed (`geom: error 1`). The board was never affected,
+  since each tile has its own copy. Fixed by the `_Thread_local` above.
+- **A bug in the tiles' Q3 queue** (`carp_queue.h`). g1_carp at 8 threads
+  under jitter hung in about one run in five. The watchdog's report showed
+  one worker in `carp_pop` holding 8 tickets of q1, with every item
+  committed (tail = head) and the other stages starved. Credits bound how
+  many items are in flight, but not which slots. A consumer stalled between
+  taking ticket *t* and reading it lets the others read and refund ahead,
+  and a producer reuses slot *t* for ticket *t + cap*. The stalled consumer
+  then waits forever for `seq == t + 1`, and ticket *t*'s item is lost. R5's
+  design had a free mark but no producer wait; the code had neither.
+  - Fix: slot *i* starts free for ticket *i* (`seq = i`).
+  - The consumer marks it free for ticket *t + cap* after reading, with a
+    fence before the marks.
+  - A producer (`carp_mpmc_commit`, `try_push`) waits for `seq == t` before
+    writing. That wait is bounded, because ticket *t − cap* has already
+    been taken.
+  - On a 2×2 board the stall would have to outlast about 120 other items,
+    so it is unlikely there but possible on bigger meshes. After the fix:
+    60 of 60 jitter runs pass at 8 threads, and the full suite passes with
+    6 seeds.
+  - Cost on the board (`build/cpu/board/`, the old queue rebuilt from HEAD
+    as the baseline, same session). kvg2's shapes-16-256 sweep is within
+    noise: mean +0.6% with ORDER=0 and −0.5% with ORDER=1, every config
+    within ±4%. All runs PASS and are byte-identical.
+  - g1_carp, which does nothing but queue traffic, pays for the producer's
+    free-mark loads: stream 441→520 cycles/item at w=1 and 109→129 at w=4
+    (+18%); bulk +7–13%. tests/order is +11–22%.
+  - The four loads of a group go out before any compare. The consumer's
+    marks need only a compiler barrier on the tiles: a remote load whose
+    data has come back has been performed. Dropping the fence saved under
+    1%, so the remaining cost is the producer's wait.
+- The watchdog also reports a worker that never returns after the stop (one
+  spinning in a queue or a step): it prints the dump with each busy
+  worker's stage and place (in a step, in `carp_pop`, committing), then
+  exits.
+- **B25 again, on the workstation**: tests/order with `pending` removed from
+  `c_reorder` passes under `CARP_X86_SERIAL=1`. On threads it deadlocks at
+  w = 3 and 4, and the watchdog reports it after 5 s with `errors=1002`,
+  which matches the board.
+- Pass on threads: tests/order (and 30 jitter seeds × 2/4/8/16 threads),
+  g1_carp, yield (stacks resumed across threads), kvg, kvg2 with ORDER 0 and 1
+  on shapes-16-256, and with `KVG_CONFIGS=3` on skew-256-512 and 1024-512
+  (with ORDER 0 and 1, bad_rows = 0). Under jitter: 3 and 16 threads on skew.
+  The `--hb` and BlackParrot builds still compile.
+- Speed: kvg2 on 1024-512 (ORDER=1, the five 4-worker configs) takes
+  0.35 s wall on threads, against 0.69 s under `CARP_X86_SERIAL=1`. The
+  whole `carp-cpu-test.sh` (6 tests × 13 runs, builds included) takes about
+  3.5 min, most of it building.

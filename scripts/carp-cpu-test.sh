@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# carp's tests on the CPU runtime (carp/host/x86/carp_cpu.c, bringup.md B27):
+# each test built for x86, run once as written (1-4 workers), then with
+# CARP_CPU_JITTER for several seeds and 2, 3 and 8 threads.
+#
+#   scripts/carp-cpu-test.sh [TEST...]   (default: order g1_carp yield kvg kvg2 kvg2-order)
+#
+# Environment: SEEDS (default 4), SCENE (default shapes-16-256, from
+# build/kvg/sweep; made with kvg-sweep.sh --prepare if missing). Builds go to
+# build/cpu/<test>. Exits non-zero if any run fails.
+set -euo pipefail
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TESTS=("$@")
+[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_carp yield kvg kvg2 kvg2-order)
+SEEDS="${SEEDS:-4}" SCENE="${SCENE:-shapes-16-256}"
+SD="$REPO/build/kvg/sweep/$SCENE"
+CC="$REPO/carp/driver/carpcc"
+KVG=(-I"$REPO/third_party/koivg" -I"$REPO/tests/kvg" -I"$SD" -DKVG_PNG=0)
+fails=0
+
+build() {   # build NAME SOURCE ARGS...
+    local name="$1" src="$2"; shift 2
+    local out="$REPO/build/cpu/$name"
+    mkdir -p "$out"
+    if ! "$CC" "$src" --x86 -o "$out" "$@" > "$out/build.log" 2>&1; then
+        echo "$name: build failed ($out/build.log)"; return 1
+    fi
+    BIN="$(ls "$out"/*.x86)"
+}
+
+check() {   # check NAME [ENV...]: runs $BIN, which must print "<x>: PASS" last
+    local name="$1"; shift
+    local last
+    last="$(env "$@" timeout 600 "$BIN" 2>&1 | tail -1)" || true
+    if [[ "$last" != *": PASS" ]]; then
+        echo "FAIL $name $* : $last"; fails=$((fails + 1))
+    fi
+}
+
+for t in "${TESTS[@]}"; do
+    case "$t" in
+        order)      build order "$REPO/tests/order/order.c" -I"$REPO/tests/order" || { fails=$((fails + 1)); continue; } ;;
+        kvg|kvg2|kvg2-order)
+            [[ -f "$SD/kvg_scene_data.h" ]] || "$REPO/scripts/kvg-sweep.sh" --prepare "$SCENE"
+            case "$t" in
+                kvg)        build kvg "$REPO/tests/kvg/kvg.c" "${KVG[@]}" ;;
+                kvg2)       build kvg2 "$REPO/tests/kvg2/kvg2.c" "${KVG[@]}" ;;
+                kvg2-order) build kvg2-order "$REPO/tests/kvg2/kvg2.c" "${KVG[@]}" -DKVG2_ORDER=1 ;;
+            esac || { fails=$((fails + 1)); continue; } ;;
+        *)          build "$t" "$REPO/tests/$t/$t.c" || { fails=$((fails + 1)); continue; } ;;
+    esac
+    n0=$fails
+    check "$t"
+    for seed in $(seq 1 "$SEEDS"); do
+        for w in 2 3 8; do check "$t" CARP_CPU_JITTER=1 CARP_CPU_SEED="$seed" CARP_CPU_WORKERS="$w"; done
+    done
+    ((fails == n0)) && echo "$t: PASS ($((1 + 3 * SEEDS)) runs)"
+done
+((fails == 0)) || { echo "carp-cpu-test: $fails failed"; exit 1; }
+echo "carp-cpu-test: PASS"

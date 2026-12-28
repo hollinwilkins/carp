@@ -40,9 +40,21 @@ typedef struct {
 
 static deep deeps[MAX_DEEP];
 static int n_deeps;
+#if defined(__x86_64__)
+// The CPU runtime (x86/carp_cpu.c) runs stages on several threads, and a
+// stage that yielded on one thread may resume on another, as on the tiles:
+// the current context is per thread, and the table is locked.
+#include <pthread.h>
+static __thread deep *cur;
+static pthread_mutex_t deeps_lock = PTHREAD_MUTEX_INITIALIZER;
+// Not inlined: a context resumed on another thread must read that thread's cur.
+static __attribute__((noinline)) deep *current(void) { return cur; }
+#else
 static deep *cur;
+static deep *current(void) { return cur; }
+#endif
 
-static deep *find(carp_dptr stack) {
+static deep *find_locked(carp_dptr stack) {
     for (int i = 0; i < n_deeps; i++)
         if (deeps[i].stack == stack) return &deeps[i];
     if (n_deeps == MAX_DEEP) { carp__puts("carp_deep_call: too many stacks\n"); carp__abort(); }
@@ -58,12 +70,25 @@ static deep *find(carp_dptr stack) {
     return d;
 }
 
+static deep *find(carp_dptr stack) {
+#if defined(__x86_64__)
+    pthread_mutex_lock(&deeps_lock);
+    deep *d = find_locked(stack);
+    pthread_mutex_unlock(&deeps_lock);
+    return d;
+#else
+    return find_locked(stack);
+#endif
+}
+
 #if defined(__x86_64__)
 
 static void trampoline(void) {
-    cur->fn(cur->arg);
-    cur->finished = 1;
-    swapcontext(&cur->ctx.co, &cur->ctx.caller);
+    deep *d = current();
+    d->fn(d->arg);
+    d = current();              // fn may have yielded and resumed on another thread
+    d->finished = 1;
+    swapcontext(&d->ctx.co, &d->ctx.caller);
 }
 
 int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes) {
@@ -87,7 +112,7 @@ int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t byte
 }
 
 void carp_yield(void) {
-    deep *d = cur;
+    deep *d = current();
     if (!d) { carp__puts("carp_yield: not inside carp_deep_call\n"); carp__abort(); }
     d->suspended = 1;
     swapcontext(&d->ctx.co, &d->ctx.caller);

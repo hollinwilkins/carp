@@ -15,6 +15,12 @@
 #define __stage__  __attribute__((annotate("carp_stage")))
 #define __host__   __attribute__((annotate("carp_host")))
 #define __device__ __attribute__((annotate("carp_device")))
+#elif defined(__x86_64__) || defined(__aarch64__)
+// x86: carp_run's CPU runtime runs each worker on its own thread, so a
+// __device__ global (one copy per tile on the board) is one per thread.
+#define __stage__
+#define __host__
+#define __device__ _Thread_local
 #else
 #define __stage__
 #define __host__
@@ -73,10 +79,15 @@ void carp_yield(void);
 // Words in carp_alloc'd memory that several stage instances share (ticket
 // counters, chunk pools: carp_order.h, docs/research/r15-ordered-queues.md).
 // On the tiles an amoadd at the word's vcache and a fence; on the host
-// (carp_run_host, one thread) plain operations.
+// compiler atomics on x86 (carp_run runs several threads there), plain
+// operations on BlackParrot (carp_run_host, one thread).
 #if __riscv_xlen == 32
 static inline int32_t carp_atomic_add(volatile int32_t *p, int32_t v) { return carp_amoadd((volatile int *)p, v); }
 static inline void carp_mem_fence(void) { carp_fence(); }
+#elif defined(__x86_64__) || defined(__aarch64__)
+// x86: carp_run's CPU runtime runs stages on several threads (carp_cpu.c).
+static inline int32_t carp_atomic_add(volatile int32_t *p, int32_t v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+static inline void carp_mem_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 #else
 static inline int32_t carp_atomic_add(volatile int32_t *p, int32_t v) { int32_t o = *p; *p = o + v; return o; }
 static inline void carp_mem_fence(void) { }

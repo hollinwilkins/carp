@@ -1,8 +1,9 @@
 // carp's host runtime on x86 (docs/planning/milestone3.md 3.2): a carp
-// program built natively runs every graph with carp_run_host, so stage code
-// can be checked (and debugged) on the workstation before the board.
-// carp_run honors bulk and ignores workers (one thread); buffers are host memory with made-up device
-// addresses in the board's buffer range.
+// program built natively runs on the workstation, so stage code can be
+// checked (and debugged) before the board. carp_run is the CPU runtime
+// (carp_cpu.c: opts.workers threads, the tiles' worker loop and queues);
+// carp_run_host the one-thread scheduler (carp_emu.c). Buffers are host
+// memory with made-up device addresses in the board's buffer range.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,14 +41,18 @@ void *carp_ptr(carp_dptr d) { return carp__host_ptr(d); }
 void carp_write(carp_dptr d, const void *src, uint32_t bytes) { if (bytes) memcpy(carp__host_ptr(d), src, bytes); }
 void carp_read(void *dst, carp_dptr d, uint32_t bytes) { if (bytes) memcpy(dst, carp__host_ptr(d), bytes); }
 
+// The CPU runtime (carp_cpu.c): opts.workers threads; CARP_X86_SERIAL=1
+// for carp_run_host instead.
 carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
-    return carp__run_host(g, opts.bulk);
+    const char *serial = getenv("CARP_X86_SERIAL");
+    if (serial && *serial && *serial != '0') { g->ran_cpu = 0; return carp__run_host(g, opts.bulk); }
+    return carp__run_cpu(g, opts);
 }
 
 void carp_state_read(carp_stage *s, void *dst, uint32_t bytes) { memcpy(dst, s->host_state, bytes); }
 
 uint32_t carp__hq_hwm(struct carp_hq *hq);
-uint32_t carp_queue_hwm(carp_queue *q) { return carp__hq_hwm(q->hq); }
+uint32_t carp_queue_hwm(carp_queue *q) { return q->g->ran_cpu ? q->cpu_hwm : carp__hq_hwm(q->hq); }
 
 void carp_stop(void) {}
 void carp_print(const char *s) { fputs(s, stdout); }

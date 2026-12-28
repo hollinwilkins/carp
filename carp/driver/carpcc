@@ -9,8 +9,8 @@
 #   tile/main.riscv                   the tile ELF (manycore GCC, bench.mk)
 #   mbox.h                            the tiles' mailbox address
 #   foo.riscv                         the BlackParrot ELF
-#   foo.x86                           with --x86: the program for x86, every graph
-#                                     run by carp_run_host (milestone3.md 3.2)
+#   foo.x86                           with --x86: the program for x86; carp_run runs
+#                                     a graph on threads (carp/host/x86/carp_cpu.c)
 #   hb/                               with --hb, instead of the tile and BlackParrot
 #                                     programs: a bsg_replicant example directory for
 #                                     the multi-cell simulator (milestone4.md 4.1);
@@ -163,11 +163,13 @@ run "$BIN/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d "${FP[@]}" ${FL
 [[ -f "$OUT/$NAME.riscv" ]] || { echo "carpcc: BlackParrot build failed" >&2; exit 1; }
 stamp blackparrot
 
-# 5. With --x86, the same host code for x86 (every graph runs on carp_run_host).
+# 5. With --x86, the same host code for x86: carp_run is the CPU runtime
+# (carp/host/x86/carp_cpu.c, one thread per worker), carp_run_host the
+# one-thread scheduler.
 if ((X86)); then
     rm -f "$OUT/$NAME.x86"
     run cc -O2 -g "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} ${DEFS[@]+"${DEFS[@]}"} -I"$REPO/carp/include" -I"$REPO/carp/host" \
-        -o "$OUT/$NAME.x86" "$OUT/$NAME.carp.host.c" "$REPO"/carp/host/*.c "$REPO"/carp/host/x86/*.c -lm
+        -o "$OUT/$NAME.x86" "$OUT/$NAME.carp.host.c" "$REPO"/carp/host/*.c "$REPO"/carp/host/x86/*.c -lm -pthread
     stamp x86
 fi
 echo "$OUT"
