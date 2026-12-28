@@ -49,9 +49,9 @@ In order. Each phase ends with something that runs.
 
 | Phase | Status | Where |
 |---|---|---|
-| P1 our copy of koivg, the scene tool and the references | Planned | `third_party/koivg/`, `tools/kvg/` |
-| P2 the device subset and the graph on x86 | Planned | `third_party/koivg/kvg_dev.h`, `tests/kvg/kvg.c`, `carp/host/x86/` |
-| P3 the graph on the board | Planned | `tests/kvg/` |
+| P1 our copy of koivg, the scene tool and the references | Done | `third_party/koivg/`, `tools/kvg/` |
+| P2 the device subset and the graph on x86 | Done (bit-exact) | `third_party/koivg/kvg_dev.h`, `tests/kvg/kvg.c`, `carp/host/x86/` |
+| P3 the graph on the board | Done (bit-exact, PNG identical; [bringup.md B15](../bringup.md)) | `tests/kvg/` |
 | P4 measurements | Planned | `tests/kvg/`, `tools/kvg/` |
 | P5 write-up | Planned | `docs/` |
 

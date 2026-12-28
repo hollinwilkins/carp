@@ -855,3 +855,48 @@ large because `carp_mpmc_try_pop` is inlined with its 4-wide pipelined loads).
   - stages use 0 (`g1_src`), 64, 80 and 128 bytes;
   - so at least 1,472 bytes of the 4 KB are free.
 
+
+### M3: koivg's CPU backend as a carp graph
+
+**B15. First image on the board** (2026-12-27, `tests/kvg/kvg.c`, scene
+`shapes-16` at 256×256: 21 draws, 16 paths, 407 strips, 3,988 alpha words).
+The graph is `draw[D] -> q[k][f] -> fine[F]` ([milestone3.md 4.2](planning/milestone3.md#42-the-graph)).
+BlackParrot loads the scene, runs five configurations, and checks every RGBA8
+row against the CRCs of koivg's own CPU-backend render. It also prints the
+first image as PNG hex; `tools/kvg/png-from-log.py` extracts it.
+
+| Config | Workers | BlackParrot cycles | Steps | Queue words | Rows wrong |
+|---|---|---|---|---|---|
+| stream D=1 F=1 | 1 | 133,427,619 | 153 | 4,411 | 0 |
+| stream D=2 F=2 | 4 | 66,287,924 | 151 | 4,432 | 0 |
+| bulk D=2 F=2 | 4 | 68,704,805 | 141 | 4,432 | 0 |
+| stream D=1 F=3 | 4 | 61,982,302 | 182 | 4,459 | 0 |
+| stream D=3 F=1 | 4 | 117,040,038 | 142 | 4,411 | 0 |
+
+- **Bit-exact everywhere.** On x86 and the board, every row of every
+  configuration matches, and the board's PNG is byte-identical to
+  `kvg-tool`'s. This took three things:
+  - no `-ffast-math`, plus `-ffp-contract=off` and `-fno-math-errno`
+    (carpcc);
+  - one float libm for all three machines: `kvg_math.h`, newlib's fdlibm
+    sources (`tools/kvg/mkmath.py`). glibc's `sinf`/`powf` differ by up to
+    1 ulp;
+  - koivg's portable `kvg__f4` variants on the tiles. GCC 9.2 lacks
+    `__builtin_shufflevector`; lane for lane, the variants are the same IEEE
+    operations.
+- **Stack: koivg is too deep for DMEM.** `kvg__cpu_flatten_path` is an
+  896-byte frame even uninlined, and the chain through the stroker and
+  Euler flattener is 2.7 KB. Only 1.6 KB of DMEM is free under the runtime.
+  `carp_deep_call` runs `draw_strips` on a 16 KB DRAM stack per draw
+  instance; the tile stack of `kvg_draw` is then 144 bytes.
+- **Code: 48.8 KB of tile text** against a 4 KB I-cache (flatten 7.7 KB,
+  strips 7.2 KB, Euler 5.6 KB, fine 2.8 KB).
+- **A hang that x86 missed.** The MPMC queue masks slot indices with
+  `cap - 1`, so capacities must be powers of two. A bulk queue of 1,127
+  hung the board. `carp_queue_new` now rounds up.
+- **Console.** The 263 KB PNG printed as hex in the same 36 s wall run as
+  the five configurations, so console speed (M3-Q1) is not a limit at this
+  size.
+- Scaling with D and F is the subject of P4: F (fine instances) helps,
+  D does not here, because 16 paths give little draw-side parallelism and
+  draw steps are long (DRAM stack).
