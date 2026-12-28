@@ -74,15 +74,17 @@ Layout in DRAM (through the vcaches):
 
 **Produce k items:**
 1. Take credits: `c = amoadd(&credits, -k)`. If `c < k`, refund with `amoadd(&credits, +k)` and don't produce now (yield).
-2. Take tickets: `t = amoadd(&tail, k)`. The slots `t … t+k-1` are now this producer's, and space was guaranteed by step 1.
-3. Write each payload, `fence`, then write each slot's `seq = ticket + 1`.
+2. Take tickets: `t = amoadd(&tail, k)`. The slots `t … t+k-1` are now this producer's.
+3. Wait until each slot's `seq == ticket` (free for this lap). Write each payload, `fence`, then write each slot's `seq = ticket + 1`.
 4. `amoadd(&ready, k)`.
 
 **Consume up to k items:**
 1. Take ready items: `r = amoadd(&ready, -k)`. If `r < k`, refund the shortfall.
 2. Take tickets: `h = amoadd(&head, got)`.
-3. For each slot, wait until `seq == ticket + 1`, read the payload, and set `seq = ticket + N + 1` (free for the next lap).
+3. For each slot, wait until `seq == ticket + 1` and read the payload. `fence`, then set `seq = ticket + N` (free for the next lap).
 4. `amoadd(&credits, got)`.
+
+*Correction (2026-12-28, [bringup.md](../bringup.md) B27):* step 1's credits bound how many items are in flight, not which slots are free. If a consumer stalls between taking ticket *t* and reading it, other consumers can read and refund N credits' worth of later tickets, and a producer then reuses slot *t* for ticket *t + N*. So the producer must wait for the free mark in step 3. That wait is bounded, because ticket *t − N* has already been taken (credits for *t* were refunded only after *t − N + 1* … reads), so its consumer is inside step 3. The first implementation had neither the free mark nor the wait. The CPU runtime caught the overwrite: a consumer spun on a `seq` that had moved on a lap, and an item was lost.
 
 ### Why each slot needs a sequence word
 

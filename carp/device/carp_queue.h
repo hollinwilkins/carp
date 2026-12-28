@@ -95,7 +95,14 @@ static inline int carp_ring_wait(carp_ring_cons *c) {
 
 // In DRAM: the counters each on their own line (their own bank, too, when
 // the struct starts on a 128-byte boundary), then cap slots of
-// {seq, value}. Slot i is filled for ticket t when seq == t + 1.
+// {seq, value}. Slot t & (cap - 1) is free for ticket t when seq == t and
+// filled for it when seq == t + 1; the consumer of t sets seq = t + cap
+// after reading it. Credits alone bound how many items are in flight, not
+// which slots: without the free mark, a consumer slow between taking
+// ticket t and reading it lets the other consumers refund cap credits and a
+// producer overwrite slot t with ticket t + cap (found on the CPU runtime,
+// bringup.md B27). A producer with a reservation waits for that mark only
+// as long as the consumer of t - cap takes to read: that ticket is taken.
 typedef struct {
     volatile int credits;  int _p0[7];
     volatile int tail;     int _p1[7];
@@ -112,8 +119,35 @@ static inline unsigned carp_mpmc_bytes(int cap) { return sizeof(carp_mpmc) + 8u 
 // One tile initializes, then fences before anyone uses it.
 static inline void carp_mpmc_init(carp_mpmc *q, int cap) {
     q->credits = cap; q->tail = 0; q->ready = 0; q->head = 0; q->cap = cap; q->open = 0; q->hwm = 0;
-    for (int i = 0; i < 2 * cap; i++) q->slot[i] = 0;   // seq 0: never filled
+    for (int i = 0; i < cap; i++) { q->slot[2 * i] = i; q->slot[2 * i + 1] = 0; }   // free for ticket i
     carp_fence();
+}
+
+// Waits until slots t..t+n-1 are free (seq == ticket). The four loads of a
+// group go out before any is compared, so their round trips overlap.
+static inline void carp_mpmc_wait_free(carp_mpmc *q, int t, int n, int m) {
+    int j = 0;
+    for (; j + 4 <= n; j += 4) {
+        volatile int *s0 = &q->slot[2 * ((t + j) & m)], *s1 = &q->slot[2 * ((t + j + 1) & m)];
+        volatile int *s2 = &q->slot[2 * ((t + j + 2) & m)], *s3 = &q->slot[2 * ((t + j + 3) & m)];
+        int q0 = s0[0], q1 = s1[0], q2 = s2[0], q3 = s3[0];
+        if ((q0 ^ (t + j)) | (q1 ^ (t + j + 1)) | (q2 ^ (t + j + 2)) | (q3 ^ (t + j + 3)))
+            while (s0[0] != t + j || s1[0] != t + j + 1 || s2[0] != t + j + 2 || s3[0] != t + j + 3) { }
+    }
+    for (; j < n; j++) { volatile int *s = &q->slot[2 * ((t + j) & m)]; while (s[0] != t + j) { } }
+}
+// Marks slots t..t+n-1 free for the next round, after their values are
+// read. On the tiles a load whose data has come back has been performed, and
+// the caller has stored every value to out[] already (which waits for it), so
+// a compiler barrier keeps the marks after the reads; no fence. The CPU's
+// memory model needs the fence (it is free on x86).
+static inline void carp_mpmc_free(carp_mpmc *q, int t, int n, int m) {
+#ifdef CARP_CPU
+    carp_fence();
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+    for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m)] = t + j + q->cap;
 }
 
 // Tries to push k items. Returns k, or 0 if there wasn't room (nothing done).
@@ -121,6 +155,7 @@ static inline int carp_mpmc_try_push(carp_mpmc *q, const int *items, int k) {
     if (carp_amoadd(&q->credits, -k) < k) { carp_amoadd(&q->credits, k); return 0; }
     int t = carp_amoadd(&q->tail, k);
     int m = q->cap - 1;
+    carp_mpmc_wait_free(q, t, k, m);
     for (int j = 0; j < k; j++) q->slot[2 * ((t + j) & m) + 1] = items[j];
     carp_fence();
     for (int j = 0; j < k; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
@@ -155,6 +190,7 @@ static inline int carp_mpmc_try_pop(carp_mpmc *q, int *out, int k) {
         while (s[0] != t + j + 1) { }
         out[j] = s[1];
     }
+    carp_mpmc_free(q, t, got, m);
     carp_amoadd(&q->credits, got);
     return got;
 }
@@ -179,6 +215,7 @@ static inline void carp_mpmc_commit(carp_mpmc *q, const int *items, int n, int b
     if (n > 0) {
         int t = carp_amoadd(&q->tail, n);
         int m = cap - 1;
+        carp_mpmc_wait_free(q, t, n, m);
         for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m) + 1] = items[j];
         carp_fence();
         for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
