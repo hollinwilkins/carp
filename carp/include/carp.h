@@ -70,6 +70,18 @@ int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t byte
 void carp_yield(void);
 #endif
 
+// Words in carp_alloc'd memory that several stage instances share (ticket
+// counters, chunk pools: carp_order.h, docs/research/r15-ordered-queues.md).
+// On the tiles an amoadd at the word's vcache and a fence; on the host
+// (carp_run_host, one thread) plain operations.
+#if __riscv_xlen == 32
+static inline int32_t carp_atomic_add(volatile int32_t *p, int32_t v) { return carp_amoadd((volatile int *)p, v); }
+static inline void carp_mem_fence(void) { carp_fence(); }
+#else
+static inline int32_t carp_atomic_add(volatile int32_t *p, int32_t v) { int32_t o = *p; *p = o + v; return o; }
+static inline void carp_mem_fence(void) { }
+#endif
+
 /* ---------------------------------------------------------- host API
  * Declared on both sides so the plugin pass can parse host code; defined
  * only in BlackParrot's library (carp/host/bp). */
