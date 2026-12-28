@@ -481,6 +481,21 @@ PYNQ. Options tried:
   - The address is below 4 GB, which matters because `ps.cpp` writes it into
     a 32-bit CSR.
 
+**Correction (M1 P6, 2026-12-27): 128 MiB was too small.** `bsg_cache_to_axi`
+puts each DMA client (a vcache) in its own window:
+`{cache_id, addr[25:0]} + dram_base` (`cosim/hammerblade-example/v/top_zynq.sv:691-695`).
+This machine has `num_dma_lp` = 8 ids (`top_zynq.sv:261`), so the windows span
+8 × 64 MiB = 512 MiB from `dram_base`. With a 128 MiB buffer, writebacks
+from the vcaches with ids 2–7 went to physical memory at 0x4ca00000–0x64a00000.
+That memory is inside the kernel's CMA pool (0x44200000–0x761fffff,
+`cma=800M`), which Linux lends to movable pages. So earlier runs may have
+overwritten other processes' pages. Results were still correct, because the
+writes went to real RAM and read back intact. No crash was seen.
+- Fix: `hb-board.sh` now insmods `udmabuf0=536870912` (512 MiB). CMA had
+  675 MiB free. The board was rebooted before the change.
+- A run that clears the buffer with an O_SYNC scan found only one written page,
+  at offset 64 MiB: the start of window id 1. This fits the window layout.
+
 ### 3.6 Board-side control program
 
 - `board/kv260/include/bsg_zynq_pl.h` replaces upstream's zynq
@@ -707,3 +722,86 @@ How the runtime got there:
 - Caching each stage's static descriptor in tile memory gave 140.
 - Preferring full input batches in a first scan, while still taking any work in a second scan, gave 110.
 - Most of the remaining cost is three DRAM-queue hops per sub-item (about 12–20 cycles each with batching) plus the scheduler's scan, which reads remote flags.
+
+### B11–B12. BlackParrot as host (M1 P6, 2026-12-27)
+
+The tile side and BlackParrot's side are built together. `hb-board.sh run MC BP`
+builds `tests/BP/bp/*.c` with the rv64 toolchain (`hb_prebuild_bp` in
+`scripts/hb-bench.sh`). The tile ELF's `carp_mbox` address goes into a generated
+`mbox.h`, and `ZP_RISCV_DIR` points `Makefile.collateral` at `build/bp`.
+The host library is `carp/host/bp/carp_bp.h`.
+
+**How BlackParrot reaches the tiles.**
+- An address with bits [39:38] = `11` is a compute-tile packet: word EPA in
+  bits [2,18), global x in [18,25), global y in [25,32)
+  (`bp_me_manycore_mmio.sv:143-146, 231`).
+- `10` selects the vcache window (`:149-155`, not used yet).
+- Tile (0,0) is global (2,2) (`bsg_bladerunner_pkg.sv:57-58`).
+- A tile's DMEM EPA starts at 0 (`network_rx.sv:86`).
+- `bp_pma.sv` makes these addresses uncached.
+
+**Tiles cannot store into BlackParrot's scratchpad** (this corrects R1). An
+incoming packet's EPA is split into a 4-bit device and 12 address bits
+(`bp_me_manycore_mmio.sv:316-353`). The bridge scratchpad sits at bridge offset
+0x1000 (`bp_me_manycore_bridge.sv:46`), so no tile packet can reach it.
+Completion runs the other way: a tile writes a word in its own DMEM, and
+BlackParrot polls it.
+
+**The ARM starts BlackParrot only after the tiles finish** (`ps.cpp`: MC loop
+until `NUM_MC_FINISH`=1, then `configure_blackparrot`). The tiles therefore
+send the 0xEAD0 finish packet themselves without halting, and then sleep in
+`lr.w.aq` on their mailbox word. Patch 0005 makes `ps.cpp` timestamp tile
+markers and print tile putchars during the BlackParrot phase as well.
+
+**BlackParrot runs a stale program unless the bitstream is reloaded.** Every
+BlackParrot run this session printed "Hello World!", whatever program the NBF
+held. That included upstream `l2_uncached` and our own `bp_mmio`.
+- After a board reboot (a fresh bitstream), `bp_mmio` ran correctly.
+- The next run, `g1_bp`, ran `bp_mmio` again: the build output and the NBF
+  were both checked and correct.
+- After `xmutil unloadapp/loadapp`, `g1_bp` ran correctly.
+
+BlackParrot's caches keep their contents across `ps.cpp`'s reset (presumably
+valid L1/L2 tags; not traced in RTL). `hb-board.sh run` now reloads the
+bitstream whenever the BlackParrot image's md5 differs from the last run's,
+which it records in `~/hb/last_bp.md5` on the board.
+
+**B11. BlackParrot ↔ tile MMIO costs** (`tests/bp_mmio`; BlackParrot's
+`rdcycle`, which shares the manycore clock):
+
+| Operation | Cycles |
+|---|---|
+| MMIO load from a tile's DMEM (tiles 0–3) | 24.2, 26.0, 22.0, 24.0 |
+| MMIO store, back-to-back ×200 + fence, per store | 18.9 |
+| Ping-pong (store ping → tile wakes from `lr.w.aq` → stores pong → BlackParrot polls), tiles 0–3 | 55, 66, 70, 73 |
+| Polls per ping-pong | 2.00 |
+| Ping all 4 tiles, then wait for all 4 pongs | 216 |
+
+Tile row 1 (global y = 3) is nearest BlackParrot (y = 6), which is why tile 2
+is the fastest. BlackParrot's uncached stores are not pipelined: one per
+~19 cycles.
+
+**B12. G1 launched by BlackParrot** (`tests/g1_bp`, the same phases as B10).
+BlackParrot stores a command to all 4 tiles, then polls tile 0's done word
+every ~256 cycles.
+
+| Phase | BlackParrot: cycles/sub-item, end to end | ARM markers: scheduler only | Errors |
+|---|---|---|---|
+| stream w=1 | 453.1 | 452.3 | 0 |
+| stream w=2 | 231.2 | 230.4 | 0 |
+| stream w=3 | 152.5 | 151.8 | 0 |
+| stream w=4 | 110.4 | 109.6 | 0 |
+| bulk w=1 | 594.0 | 453.3 | 0 |
+| bulk w=2 | 384.1 | 243.4 | 0 |
+| bulk w=3 | 361.0 | 220.3 | 0 |
+| bulk w=4 | 340.9 | 200.3 | 0 |
+
+- Launch (4 command stores) takes 64 cycles.
+- Streaming end to end is within 1% of the scheduler-only time.
+- Bulk end to end adds about 2.0 M cycles (≈140 cycles per sub-item). That is
+  tile 0 initializing 4,096 + 5 × 32,768 queue slots, about 12 cycles per slot.
+  **Bulk mode's worst-case queues cost as much to set up as the work itself**,
+  a second cost of bulk mode next to its 100× memory.
+- The ARM-hosted G1 after the `g1_run.c` refactor and the 512 MiB fix:
+  452/230/152/109 and 453/243/220/199, unchanged.
+

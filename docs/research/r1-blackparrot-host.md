@@ -1,6 +1,13 @@
 # R1: BlackParrot as the host
 
 **Status:** complete from source reading (2026-12-27). Nothing measured yet. Per Q3 (User), the ARM drives launches in M1, so this research feeds M2.
+
+> **Measured in M1 P6 (2026-12-27): corrections and answers.** See [bringup.md B11–B12](../bringup.md#b11b12-blackparrot-as-host-m1-p6-2026-12-27).
+> - **Correction: tiles cannot reach the scratchpad.** An incoming packet keeps 12 address bits per device (`bp_me_manycore_mmio.sv:316-353`), and the scratchpad is at bridge offset 0x1000 (`bp_me_manycore_bridge.sv:46`). Statements below that tiles can store into the scratchpad are wrong. Completion uses a word in a tile's DMEM that BlackParrot polls (B11: 55–73-cycle round trip). A CLINT wake-up (device 3, offset < 0x1000) is still reachable but is untested.
+> - **R1-Q1 answered.** Tile window: bits [39:38] = `11`; word EPA in [2,18), x in [18,25), y in [25,32). Vcache window: `10` (`bp_me_manycore_mmio.sv:143-155, 231-232`). Tile (0,0) is global (2,2).
+> - **R1-Q4 answered.** MMIO load 22–26 cycles, store about 19 cycles (not pipelined).
+> - **New: BlackParrot's caches survive `ps.cpp`'s reset.** Reload the bitstream whenever the BlackParrot program changes (`hb-board.sh` does this).
+> - **New: the ARM starts BlackParrot only after `NUM_MC_FINISH` tile finish packets.** Tiles send one early, then wait for BlackParrot.
 **Question:** Can the BlackParrot core act as `__host__` for the manycore? That means loading and launching tile programs, reading results, and doing it without the ARM in the loop. What stands in the way?
 **Answer:** Yes. The hardware already gives BlackParrot what the ARM has, and more:
 - **Uncached access to any tile.** BlackParrot's physical addresses with the top bit set go out as manycore packets. They can be remote loads or stores to any tile's local memory, or uncached accesses to a vcache.

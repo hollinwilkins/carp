@@ -1,6 +1,6 @@
 # Milestone 1: the runtime in C, and microbenchmarks
 
-Status: designed, not started. Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes M1's decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **complete** (2026-12-27): every phase runs on the board; results in [bringup.md B2–B12](../bringup.md#b2b10-m1-microbenchmarks-2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes M1's decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -47,12 +47,12 @@ In order. Each phase ends with something that runs on the board.
 
 | Phase | Status | Where |
 |---|---|---|
-| P1 measurement harness | Not started | `bench/manycore/common/`, `scripts/hb-bench-run.sh` |
-| P2 primitive costs | Not started | `bench/manycore/prim_*` |
-| P3 queues | Not started | `carp/device/queue_*.c`, `bench/manycore/q*_` |
-| P4 workers, scheduler, progress | Not started | `carp/device/worker.c`, `bench/manycore/deadlock`, `bench/manycore/scan_lookback` |
-| P5 hand-written graph | Not started | `tests/g1/` |
-| P6 BlackParrot as host | Not started | `carp/host/bp/`, `tests/g1_bp/` |
+| P1 measurement harness | Done | `bench/manycore/common/`, `scripts/hb-bench-run.sh` |
+| P2 primitive costs | Done | `bench/manycore/prim_*` |
+| P3 queues | Done | `carp/device/carp_queue.h`, `bench/manycore/q_*` |
+| P4 workers, scheduler, progress | Done | `carp/device/worker.c`, `bench/manycore/{deadlock,park_cost,scan_lookback}` |
+| P5 hand-written graph | Done | `tests/g1/` |
+| P6 BlackParrot as host | Done | `carp/host/bp/`, `tests/bp_mmio/`, `tests/g1_bp/` |
 
 ### 3.1 P1: measurement harness
 
@@ -100,7 +100,7 @@ G1 ([4.5](#45-the-test-graph-g1)) written directly against the M1 runtime:
 ### 3.6 P6: BlackParrot as host
 
 Answer [R1](../research/r1-blackparrot-host.md)'s questions on the board (M1-I11 to M1-I13), then:
-- a small BlackParrot C library (`carp/host/bp/`) that writes tile configuration words with uncached stores and waits on a completion word in its own scratchpad;
+- a small BlackParrot C library (`carp/host/bp/`) that writes tile configuration words with uncached stores and waits on a completion word. *Changed in P6:* the word is in tile 0's memory, polled by BlackParrot, because tiles cannot reach BlackParrot's scratchpad (M1-I12);
 - a BlackParrot program that sets G1's parameters, starts the workers and reads the result.
 
 ## 4. Design
@@ -195,22 +195,27 @@ The expected sums are computed on the host from the same hash. G1 has no join, s
 
 ## 5. Investigations
 
-| ID | Investigation | Phase | Research link |
-|---|---|---|---|
-| M1-I1 | Remote load, `amoadd`, `fence` latency per vcache, hit and miss | P2 | R3, R5 B2 |
-| M1-I2 | DRAM address → vcache mapping | P2 | R3-Q3 |
-| M1-I3 | Same-path store ordering (data then flag, no fence) | P2 | R3-Q1, R5-Q1 |
-| M1-I4 | Instruction-cache miss cost | P2 | R3-Q4 |
-| M1-I5 | Remote load latency to another tile's memory | P2 | R3 |
-| M1-I6 | Q1 throughput vs batch `k`, with and without the fence | P3 | R5 B3 |
-| M1-I7 | Q2 lanes, Q3 MPMC and Q4 counter throughput | P3 | R5 B4–B6 |
-| M1-I8 | Deadlock reproduction and the rules removing it | P4 | R4-Q4 |
-| M1-I9 | Park/resume cost vs `State` size; stage-switch instruction refill | P4 | R4-Q5 |
-| M1-I10 | Decoupled look-back scan with 1–4 workers | P4 | R4 |
-| M1-I11 | BlackParrot MMIO base addresses; one store to a tile | P6 | R1-Q1 |
-| M1-I12 | Tile → BlackParrot scratchpad store; BlackParrot polling it | P6 | R1 |
-| M1-I13 | BlackParrot → tile store cost vs the ARM path | P6 | R1-Q4 |
-| M1-I14 | G1: pinned vs floating schedules; queue capacity vs time | P5 | — |
+| ID | Investigation | Phase | Research link | Result (bringup.md) |
+|---|---|---|---|---|
+| M1-I1 | Remote load, `amoadd`, `fence` latency per vcache, hit and miss | P2 | R3, R5 B2 | B2: load hit 10–14, `amoadd` 14–18, miss 40–44 cycles |
+| M1-I2 | DRAM address → vcache mapping | P2 | R3-Q3 | B2: bank = (addr >> 5) & 3, confirmed |
+| M1-I3 | Same-path store ordering (data then flag, no fence) | P2 | R3-Q1, R5-Q1 | B3: 0 stale reads |
+| M1-I4 | Instruction-cache miss cost | P2 | R3-Q4 | B4: about 17 cycles per line |
+| M1-I5 | Remote load latency to another tile's memory | P2 | R3 | B2: 9–11 cycles |
+| M1-I6 | Q1 throughput vs batch `k`, with and without the fence | P3 | R5 B3 | B5: 36 → 12.4 cycles per item; fence costs little |
+| M1-I7 | Q2 lanes, Q3 MPMC and Q4 counter throughput | P3 | R5 B4–B6 | B6–B8: MPMC 12.2 cycles per item at batch 16 |
+| M1-I8 | Deadlock reproduction and the rules removing it | P4 | R4-Q4 | B9: rules off deadlocks, rules on completes |
+| M1-I9 | Park/resume cost vs `State` size; stage-switch instruction refill | P4 | R4-Q5 | B9: 32–1232 cycles (16 B–1 KB) |
+| M1-I10 | Decoupled look-back scan with 1–4 workers | P4 | R4 | B9: correct, 31 → 13 cycles per element |
+| M1-I11 | BlackParrot MMIO base addresses; one store to a tile | P6 | R1-Q1 | B11: bits [39:38] = 11; tile (0,0) = global (2,2) |
+| M1-I12 | Tile → BlackParrot scratchpad store; BlackParrot polling it | P6 | R1 | B11: **not possible** (12-bit device offset); BlackParrot polls tile DMEM instead |
+| M1-I13 | BlackParrot → tile store cost vs the ARM path | P6 | R1-Q4 | B11: store about 19, load 22–26, ping-pong 55–73 cycles. ARM path not measured |
+| M1-I14 | G1: pinned vs floating schedules; queue capacity vs time | P5 | — | B10: floating only. Pinned tile rings were not built: the DRAM MPMC matches the ring per item once batched (12.2 vs 12.4), so M2 defaults to DRAM queues. Streaming vs bulk: 110 vs 199 cycles, 100× less memory |
+
+**Found during M1** (*from Claude*), each recorded in bringup.md:
+- The u-dma-buf must be 512 MiB: vcache DMA windows span 8 × 64 MiB (section 3.5 correction).
+- BlackParrot's caches survive reset, so the bitstream must be reloaded when its program changes (B11–B12).
+- Bulk mode's worst-case queues take about 2 M cycles to initialize for G1, as much as the work itself (B12).
 
 ## 6. Open questions
 
