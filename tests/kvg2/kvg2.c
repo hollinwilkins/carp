@@ -39,6 +39,13 @@
 // records, with the same end-of-group markers, to band b:
 //
 //   counter -> geom[G] --chunks--> order[b] --records, in order--> band[b]
+//
+// KVG2_CURVES=K (with KVG2_ORDER): a ticket is a block of K path tags of a
+// draw group, not the whole group, so one long path is flattened by several
+// geoms at once. A block's lines are numbered from 0. order[b] adds a running
+// line count (a scan of the blocks' line counts, which each block's close
+// descriptor carries) to each record's line as it releases the blocks in
+// order, and sends the end-of-group marker after a group's last block.
 #define KVG_DEV_LINE_PUT 1
 #include "carp.h"
 #include "carp_order.h"
@@ -59,7 +66,13 @@
 #ifndef KVG2_ORDER
 #define KVG2_ORDER 0               // 1: tickets and joins (R15) instead of path mod G and G x F queues
 #endif
-#define ORD_W 32                   // join window: draw groups in flight
+#ifndef KVG2_CURVES
+#define KVG2_CURVES 0              // with KVG2_ORDER: > 0 splits a path into blocks of this many tags, one ticket each (R15 step 4)
+#endif
+#if KVG2_CURVES && !KVG2_ORDER
+#error "KVG2_CURVES needs KVG2_ORDER=1"
+#endif
+#define ORD_W 32                   // join window: tickets in flight
 #define ORD_CW (36 * REC)          // chunk words: whole records
 #define ORD_POOL 64                // chunks per band
 #define ORD_KEEP 4                 // chunks only the head group's geom may take
@@ -89,6 +102,7 @@ typedef struct {
     // KVG2_ORDER
     carp_dptr counter, group_start, pool[MAX_F], join[MAX_F];
     uint32_t n_groups, ticket, has_ticket, starved;
+    uint32_t ta, tb;           // KVG2_CURVES: the ticket's tags (0, 0: the whole path)
     int32_t chunk[MAX_F];
     uint32_t fill[MAX_F];
 } geom_t;
@@ -160,7 +174,124 @@ static void kvg_dev_line_put(unsigned line_i, koi_f32_2 p0, koi_f32_2 p1, unsign
     w->lines[w->n++] = (kvg__line){ .p0 = p0, .p1 = p1, .coverage_index = coverage_index };
 }
 
-typedef struct { uint32_t *sc; kvg__segment *segs; uint32_t seg_cap, d; } flat_args;
+typedef struct { uint32_t *sc; kvg__segment *segs; uint32_t seg_cap, d, ta, tb; } flat_args;
+
+// KVG2_CURVES: kvg__cpu_flatten_path (koivg.h:44505) for tags [ta, tb) of
+// the path only, with the same lines, bit for bit, numbered from 0. The
+// stroke's ends are made for the whole path (joins read the next tag's and a
+// closed subpath its first's). Tags tag_first..ta-1 are replayed without
+// lines: the same operations carry the offset, the subpath and the fill's
+// last end to ta as the whole-path loop would.
+static kvg_u32 flatten_range(
+    const kvg__cpu_batch * const b, const kvg__coverage_monoid * const cm, const kvg__path_monoid * const pm,
+    const kvg__path_entry entry, const kvg_u32 tag_first, const kvg_u32 tag_end, const kvg_u32 ta, const kvg_u32 tb,
+    kvg__segment * const segments, kvg_bool * const failed)
+{
+    const kvg_u32 * const words = b->tag_words;
+    const kvg_point * const points = b->points;
+    const kvg_bool fill = entry.fill != KVG__NOT_FOUND;
+    const kvg_bool stroke = entry.stroke != KVG__NOT_FOUND;
+    const kvg_transform fill_transform = kvg__path_transform(entry, b->transforms);
+    const unsigned projections_n = b->projections != KVG_NULL ? b->transforms_n : 0u;
+    const kvg__projection fill_projection = kvg__transform_projection(b->projections, projections_n, entry.transform_index);
+    kvg__projection stroke_projection = fill_projection;
+    kvg_transform stroke_transform = kvg__transform_identity();
+    kvg__style style = {0};
+    const unsigned capacity = 0x7fffffffu;
+    kvg__line * const lines = KVG_NULL;
+    if (stroke)
+    {
+        const kvg__coverage_monoid scm = kvg__entry_monoid(b->coverage_words, cm, entry.stroke);
+        stroke_projection = kvg__transform_projection(b->projections, projections_n, scm.transform_index);
+        stroke_transform = kvg__entry_transform(scm, b->transforms);
+        style = b->styles[b->stroke_base + scm.stroke_style_index - 1u];
+    }
+    const kvg_u32 first_offset = kvg__path_tag_prefix_tag_monoid(words, pm, tag_first).segment_offset;
+    kvg__segment * const mapped = segments + b->tags_n;
+    if (stroke)
+    {
+        kvg__line_sink sink = kvg__line_sink_make(0u, entry.stroke);
+        kvg__line_sink_project(&sink, stroke_projection);
+        const float half = 0.5f * style.line_width;
+        kvg_u32 offset = first_offset;
+        for (kvg_u32 t = tag_first; t < tag_end; t++)
+        {
+            const kvg_u32 tag = kvg__tag_byte(words, t);
+            const kvg_u32 seg = tag & kvg__path_tag_segment_mask;
+            if (seg == 0u) continue;
+            const koi_f32_2 p0 = kvg__point_load(points, offset);
+            const koi_f32_2 n = kvg__stroke_normal(kvg__tangent_or_x(kvg__segment_start_tangent(points, offset, seg)), half);
+            segments[t].stroke_front = kvg__transform_apply(stroke_transform, koi_f32_2_add(p0, n));
+            segments[t].stroke_back = kvg__transform_apply(stroke_transform, koi_f32_2_sub(p0, n));
+            if (sink.w_min > 0.0f)
+            {
+                mapped[t].stroke_front = kvg__map(&sink, segments[t].stroke_front).m;
+                mapped[t].stroke_back = kvg__map(&sink, segments[t].stroke_back).m;
+            }
+            offset += seg + ((tag & kvg__path_tag_subpath_end) != 0u ? 1u : 0u);
+        }
+    }
+
+    kvg__bump bump = {0};
+    kvg__subpath subpath = {0};
+    kvg__line_sink fill_sink = kvg__line_sink_make(capacity, entry.fill);
+    kvg__line_sink_project(&fill_sink, fill_projection);
+    kvg__mapped subpath_start = kvg__mapped_make(koi_f32_2_make(0.0f, 0.0f), koi_f32_2_make(0.0f, 0.0f));
+    kvg__mapped last_end = subpath_start;
+    kvg_u32 offset = first_offset;
+    const kvg_u32 end = tb < tag_end ? tb : tag_end;
+    for (kvg_u32 t = tag_first; t < end && bump.failed == 0u; t++)
+    {
+        const kvg_u32 tag = kvg__tag_byte(words, t);
+        const kvg_u32 seg = tag & kvg__path_tag_segment_mask;
+        if (seg == 0u) continue;
+        const int emit = t >= ta;
+        subpath.is_start = (tag & kvg__path_tag_subpath_start) != 0u;
+        subpath.is_end = (tag & kvg__path_tag_subpath_end) != 0u;
+        if (subpath.is_start)
+        {
+            subpath.start_tag = t;
+            subpath.start_offset = offset;
+            subpath.is_closed = (tag & kvg__path_tag_subpath_closed) != 0u;
+            if (fill) subpath_start = kvg__map(&fill_sink, kvg__transform_apply(fill_transform, kvg__point_load(points, offset)));
+        }
+        const kvg__cubic cubic = kvg__segment_cubic(points, offset, seg);
+        if (fill)
+        {
+            kvg__line_sink sink = fill_sink;
+            const kvg__mapped start = subpath.is_start ? subpath_start : last_end;
+            const kvg__mapped e = subpath.is_end && subpath.is_closed ? subpath_start : kvg__map(&sink, kvg__transform_apply(fill_transform, cubic.p3));
+            last_end = e;
+            if (emit)
+            {
+                if (seg == kvg__path_tag_line_to)
+                {
+                    kvg__line_write(lines, (unsigned *)&bump, &sink, kvg__lines_alloc((unsigned *)&bump, &sink, 1u), start, e);
+                }
+                else
+                {
+                    kvg__flatten_euler(lines, (unsigned *)&bump, &sink, cubic, fill_transform, 0.0f, start, e);
+                }
+                if (subpath.is_end && !subpath.is_closed && !kvg__f2_equal(cubic.p3, kvg__point_load(points, subpath.start_offset)))
+                {
+                    kvg__line_write(lines, (unsigned *)&bump, &sink, kvg__lines_alloc((unsigned *)&bump, &sink, 1u), e, subpath_start);
+                }
+            }
+        }
+        if (stroke && emit)
+        {
+            kvg__line_sink sink = kvg__line_sink_make(capacity, entry.stroke);
+            kvg__line_sink_project(&sink, stroke_projection);
+            kvg__stroke_segment(
+                lines, (unsigned *)&bump, &sink, words, points, segments, mapped, t, seg, offset, subpath, cubic, style, stroke_transform
+            );
+        }
+        offset += seg + (subpath.is_end ? 1u : 0u);
+    }
+    *failed = bump.failed != 0u;
+    return bump.lines;
+}
+
 
 // The group's path flattened (kvg__cpu_flatten_path, as tests/kvg's
 // draw_strips calls it). Runs on geom's DRAM stack and may yield; the
@@ -179,8 +310,11 @@ static void geom_flatten(void *p) {
     if (2u * b.tags_n > a.seg_cap) { geom_win->error |= 2u; return; }
     const uint32_t path = kvg__coverage_tag_prefix_tag_monoid_inclusive(b.coverage_words, cm, dr->local).path_index - 1u;
     kvg_bool failed = kvg_false;
-    kvg__cpu_flatten_path(&b, cm, pm, entries[path], path_first[path], path_first[path + 1u],
-                          a.segs, KVG_NULL, 0x7fffffffu, &failed);
+    if (KVG2_CURVES)
+        flatten_range(&b, cm, pm, entries[path], path_first[path], path_first[path + 1u], a.ta, a.tb, a.segs, &failed);
+    else
+        kvg__cpu_flatten_path(&b, cm, pm, entries[path], path_first[path], path_first[path + 1u],
+                              a.segs, KVG_NULL, 0x7fffffffu, &failed);
     if (failed) geom_win->error |= 4u;
 }
 
@@ -287,7 +421,12 @@ __stage__ carp_status kvg_geom(geom_t *s, carp_io *io) {
         }
         for (uint32_t f = 0; f < s->F; f++)
             if (!carp_join_admits((const carp_join_head *)carp_ptr(s->join[f]), s->ticket)) return CARP_BLOCKED;
-        s->d = ((const uint32_t *)carp_ptr(s->group_start))[s->ticket];
+        if (KVG2_CURVES) {                     // units: {first draw, ta, tb, e or 0}
+            const uint32_t *u = (const uint32_t *)carp_ptr(s->group_start) + 4u * s->ticket;
+            s->d = u[0]; s->ta = u[1]; s->tb = u[2];
+        } else {
+            s->d = ((const uint32_t *)carp_ptr(s->group_start))[s->ticket];
+        }
     }
     if (s->phase == 0u) {
         if (!KVG2_ORDER) {
@@ -315,7 +454,7 @@ __stage__ carp_status kvg_geom(geom_t *s, carp_io *io) {
         // ends; a finished carp_deep_call leaves the stack not suspended, so
         // the next group's call starts geom_flatten afresh
         geom_win = w;
-        flat_args a = { sc, (kvg__segment *)base, s->seg_bytes / (uint32_t)sizeof(kvg__segment), s->d };
+        flat_args a = { sc, (kvg__segment *)base, s->seg_bytes / (uint32_t)sizeof(kvg__segment), s->d, s->ta, s->tb };
         s->suspended = (uint32_t)carp_deep_call(geom_flatten, &a, s->stack, s->stack_bytes);
         if (s->suspended) s->yields++;
         if (w->error) s->error |= w->error;
@@ -340,7 +479,8 @@ __stage__ carp_status kvg_geom(geom_t *s, carp_io *io) {
             if (s->chunk[f] >= 0 && !geom_flush(s, io, f)) continue;
             if (carp_room(io, (int)f) < 2) continue;
             carp_emit(io, (int)f, (int)s->ticket);
-            carp_emit(io, (int)f, (int)(CARP_CJOIN_CLOSE | s->e));
+            // (KVG2_CURVES: the block's line count; order looks up the group's end)
+            carp_emit(io, (int)f, (int)(CARP_CJOIN_CLOSE | (KVG2_CURVES ? w->base : s->e)));
         } else {
             if (carp_room(io, (int)f) < 2) continue;
             carp_emit(io, (int)f, (int)END_OF_GROUP);
@@ -361,8 +501,9 @@ __stage__ carp_status kvg_geom(geom_t *s, carp_io *io) {
 /* ------------------------------------------------------------ order (KVG2_ORDER) */
 
 typedef struct {
-    carp_dptr pool, join;
+    carp_dptr pool, join, units;   // units: KVG2_CURVES's table (geom's group_start)
     uint32_t n_groups, started, released, error, ahead;
+    uint32_t base;                 // KVG2_CURVES: lines of the group's blocks released so far
 } order_t;
 
 // Band b's join (carp_cjoin): descriptors from every geom in any order in,
@@ -385,13 +526,28 @@ __stage__ carp_status kvg_order(order_t *s, carp_io *io) {
             uint32_t k = (uint32_t)carp_room(io, 0) / REC * REC;
             if (k == 0) { io->pending = 1; break; }
             if (k > n) k = n;
-            for (uint32_t i = 0; i < k; i++) carp_emit(io, 0, (int)w[i]);
+            // chunks hold whole records, so w starts at one; KVG2_CURVES: a
+            // block's lines, numbered from 0, follow the group's earlier blocks'
+            for (uint32_t i = 0; i < k; i++)
+                carp_emit(io, 0, (int)(KVG2_CURVES && i % REC == 2u ? w[i] + (s->base << 1) : w[i]));
             carp_cjoin_consume(j, p, k);
             progress = 1;
         } else if (carp_cjoin_head_done(j, &e)) {
-            if (carp_room(io, 0) < 2) { io->pending = 1; break; }
-            carp_emit(io, 0, (int)END_OF_GROUP);
-            carp_emit(io, 0, (int)e);
+            if (KVG2_CURVES) {                 // e: the block's lines; its group's end if it is the last block
+                const uint32_t ge = ((const uint32_t *)carp_ptr(s->units))[4u * carp_join_h(&j->hd) + 3u];
+                if (ge) {
+                    if (carp_room(io, 0) < 2) { io->pending = 1; break; }
+                    carp_emit(io, 0, (int)END_OF_GROUP);
+                    carp_emit(io, 0, (int)ge);
+                    s->base = 0;
+                } else {
+                    s->base += e;
+                }
+            } else {
+                if (carp_room(io, 0) < 2) { io->pending = 1; break; }
+                carp_emit(io, 0, (int)END_OF_GROUP);
+                carp_emit(io, 0, (int)e);
+            }
             carp_cjoin_release(j);
             s->released++;
             progress = 1;
@@ -715,23 +871,44 @@ static uint32_t bad_rows(void) {
 // KVG2_ORDER: the draw groups in draw order (kvg_geom's grouping: a drawn
 // draw and the following draws of its path that reuse its lines), their
 // first draws written for the geoms. A group's ticket is its index here.
+//
+// KVG2_CURVES: a ticket per block of KVG2_CURVES tags of a group's path
+// instead, as units {first draw, first tag, end tag, the group's end if it
+// is its last block, else 0}.
+#define MAX_UNITS 16384
+static uint32_t start[4u * MAX_UNITS];
 static void build_groups(void) {
-    static uint32_t start[4096];
-    const uint32_t *sc = (const uint32_t *)hd;
+    uint32_t *sc = (uint32_t *)hd;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
     n_groups = 0;
     for (uint32_t d = 0; d < hd->draws_n;) {
         if (!DRAWN(&draws[d])) { d++; continue; }
-        start[n_groups++] = d;
         const kvgs_batch *kb = (const kvgs_batch *)(sc + hd->batches_off) + draws[d].batch;
         const uint32_t *cw = sc + kb->coverage_words;
         uint32_t e = d + 1u;
         while (e < hd->draws_n && draws[e].batch == draws[d].batch && draws[e].path == draws[d].path &&
                (kvg__tag_byte(cw, draws[e].local) & kvg__coverage_tag_previous) != 0u)
             e++;
+        if (!KVG2_CURVES) {
+            start[n_groups++] = d;
+        } else {
+            kvg__cpu_batch b;
+            scene_batch(sc, draws[d].batch, &b);
+            const kvg__coverage_monoid *cm = (const kvg__coverage_monoid *)(sc + kb->coverage_monoids);
+            const uint32_t path = kvg__coverage_tag_prefix_tag_monoid_inclusive(b.coverage_words, cm, draws[d].local).path_index - 1u;
+            const uint32_t pf = sc[kb->path_first + path], pe = sc[kb->path_first + path + 1u];
+            uint32_t a = pf;
+            do {
+                const uint32_t z = pe - a > (uint32_t)KVG2_CURVES ? a + (uint32_t)KVG2_CURVES : pe;
+                if (n_groups == MAX_UNITS) { carp_print("kvg2: too many curve blocks\n"); carp_exit(1); }
+                uint32_t *u = start + 4u * n_groups++;
+                u[0] = d; u[1] = a; u[2] = z; u[3] = z == pe ? e : 0u;
+                a = z;
+            } while (a < pe);
+        }
         d = e;
     }
-    carp_write(d_groups, start, n_groups * 4u);
+    carp_write(d_groups, start, n_groups * (KVG2_CURVES ? 16u : 4u));
 }
 
 static void zero_ctx(carp_dptr stack) {
@@ -760,7 +937,7 @@ static int run(const config *c, int print_png) {
             carp_join_setup(d_join[f], ORD_W);
             q[0][f] = carp_queue_new(g, STREAM_CAP);
             oq[f] = carp_queue_new(g, STREAM_CAP);
-            order_t st = { .pool = d_pool[f], .join = d_join[f], .n_groups = n_groups };
+            order_t st = { .pool = d_pool[f], .join = d_join[f], .units = d_groups, .n_groups = n_groups };
             os[f] = carp_stage_new(g, kvg_order, &st, sizeof st);
             carp_input(os[f], q[0][f]);
             // whole records; a queue that crosses cells carries at most
@@ -884,7 +1061,7 @@ int main(void) {
     }
     if (KVG2_ORDER) {
         d_counter = carp_alloc(32);
-        d_groups = carp_alloc(hd->draws_n * 4u + 4u);
+        d_groups = carp_alloc(KVG2_CURVES ? 16u * MAX_UNITS : hd->draws_n * 4u + 4u);
         for (int f = 0; f < MAX_F; f++) {
             d_pool[f] = carp_alloc(carp_pool_bytes(ORD_POOL, ORD_CW));
             d_join[f] = carp_alloc(carp_cjoin_bytes(ORD_W));

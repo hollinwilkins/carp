@@ -1412,3 +1412,57 @@ What it found and checked:
   0.35 s wall on threads, against 0.69 s under `CARP_X86_SERIAL=1`. The
   whole `carp-cpu-test.sh` (6 tests × 13 runs, builds included) takes about
   3.5 min, most of it building.
+
+#### B28. Per-curve flattening: a path split into blocks of tags (R15 step 4)
+
+(2026-12-28, `tests/kvg2` with `-DKVG2_ORDER=1 -DKVG2_CURVES=K`; logs
+`build/kvg2/curves/<scene>.k<K>.log`, K = 0 being B25's ordered kvg2 rerun
+in the same session.) A ticket was a whole draw group, so one long path
+was flattened by one geom while the others waited at the window. Now:
+
+- **Tickets are blocks of K path tags.** The host cuts each group's path
+  tags into blocks of K, giving units `{first draw, first tag, end tag, the
+  group's end if this is its last block}`. A geom flattens only its block's
+  tags (`flatten_range`), which copies `kvg__cpu_flatten_path`,
+  `koivg.h:44505`. It replays tags `tag_first..ta-1` without emitting
+  lines, using the same operations (point offset, subpath start, the fill's
+  last end), so the block's lines are the whole-path loop's lines, bit for
+  bit. A stroke's ends are made for the whole path, because a join reads
+  the next tag's and a closed subpath reads its first tag's.
+- **Line numbers come from a scan in the join.** A block numbers its lines
+  from 0, and its close descriptor carries its line count. `kvg_order`
+  releases blocks in ticket order and adds the group's running count to
+  each record's line, then sends the end-of-group marker after the group's
+  last block. This is R15's line-count scan, done in the concatenation
+  join's release. The band renumbers lines by arrival and needs adjacent
+  lines to differ, so without it, lines at block boundaries would merge.
+- Byte-identical on x86 (K = 4 and 16, every scene; the same lines and
+  tiles: skew has 80,795 lines and 230,088 tiles either way; jitter at 3 and 8
+  threads) and on the board: shapes-16-256's 16-config sweep at K = 4, and
+  everything below.
+
+Board, 4 workers, cycles (millions):
+
+| Scene | G×F | K = 0 (per group) | K = 16 | K = 4 |
+|---|---|---|---|---|
+| skew-256-512 | 1×4 | 1,379 | 1,406 (+2%) | 1,476 (+7%) |
+| | 2×4 | 1,105 | 1,100 | 1,130 |
+| | 4×4 | 1,082 | 984 (−9%) | 1,005 (−7%) |
+| | 4×2 | 1,752 | 1,585 (−10%) | 1,558 (−11%) |
+| | 3×3 | 1,222 | 1,103 (−10%) | 1,099 (−10%) |
+| shapes-1024-512 | 1×4 | 1,019 | 1,021 | |
+| | 2×4 | 883 | 884 | |
+| | 4×4 | 850 | 853 | |
+| | 4×2 | 1,414 | 1,413 | |
+| | 3×3 | 987 | 986 | |
+
+- **R15-Q5's answer: yes, when paths are uneven.** On skew, splitting the
+  big paths takes another 9–10% off ordered kvg2 with 3–4 geoms (on top of
+  B25's 21–25% over `path % G`). On 1024-512 nearly every path fits in one
+  block, so nothing changes (±0.3%).
+- The cost is the replay and the stroke prepass per block: +2% at K = 16
+  and +7% at K = 4 with one geom, where splitting can't help. K = 16 is
+  the better default.
+- "starved" (pool takes refused) drops to 0 at 4×4 with blocks: smaller
+  tickets keep each geom's chunk demand small, so younger geoms rarely run
+  out of pool.

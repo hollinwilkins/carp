@@ -1,6 +1,6 @@
 # R15: out-of-order work, in-order joins, and monoid joins
 
-**Status:** plan steps 1-3 built and measured (2026-12-28): `carp/include/carp_order.h`, `tests/order`, and kvg2's `KVG2_ORDER=1`. Results in [bringup.md B24-B26](../bringup.md#r15-out-of-order-work-and-in-order-joins): the joins pass on x86 and the board at 1-4 workers; kvg2 on tickets and joins is byte-identical everywhere, 1-14% faster than `path % G` on the shapes scenes, 21-25% faster on a skewed scene with 2-4 geoms, and 7% faster across four cells in simulation. Line numbers are in our `third_party/koivg/koivg.h` and the carp tree.
+**Status:** plan steps 1-4 built and measured (2026-12-28; step 4, per-curve flattening by tag blocks with a line-count scan in the join, in [bringup.md B28](../bringup.md)): `carp/include/carp_order.h`, `tests/order`, and kvg2's `KVG2_ORDER=1`. Results in [bringup.md B24-B26](../bringup.md#r15-out-of-order-work-and-in-order-joins): the joins pass on x86 and the board at 1-4 workers; kvg2 on tickets and joins is byte-identical everywhere, 1-14% faster than `path % G` on the shapes scenes, 21-25% faster on a skewed scene with 2-4 geoms, and 7% faster across four cells in simulation. Line numbers are in our `third_party/koivg/koivg.h` and the carp tree.
 
 **Question** (*from the user*, after M5):
 - "We need to have queues that can run out of order operations, and then a way to join back together in order."
@@ -204,7 +204,7 @@ With one producer cell (kvg2's `KVG_SPREAD`: geoms in cell 0, bands in cells 1-3
    - a test that the head always moves with the pool at its reserve.
 2. **kvg2 on ordered queues**: ticketed geoms and F joins, byte-identical against the current kvg2 and koivg, on x86 and the board. Compare cycles with G×F, and per-scene imbalance (a scene with one large path).
 3. **Across cells**: per-cell joins and a static split between cells, in the simulator.
-4. **Later**: per-curve flattening with path-monoid and line-count scans ([milestone5.md](../planning/milestone5.md) M5-I3, done with tickets instead of counted markers).
+4. **Per-curve flattening** (done, B28): tickets for blocks of K path tags; each block replays its path's state up to its first tag (rather than reading it from the path-monoid scan, so the lines are bit-identical to koivg's CPU flatten), and the join's release adds the line-count scan to the records' line numbers.
 
 What was built differs from the plan in small ways:
 - the concatenation join walks per-ticket chunk lists from the head (no run merging is needed when the value is a list released in order); run merging is in the monoid join;
@@ -219,4 +219,4 @@ What was built differs from the plan in small ways:
 | R15-Q2 | Window *W*: how far ahead must geoms run to hide one slow draw group? | Plan step 2 |
 | R15-Q3 | Is an insert on the band's time (option A) cheap enough, or does it need its own stage (B)? | Plan steps 1-2 |
 | R15-Q4 | Across cells: per-cell joins plus a merge, or a reserve per sending cell in one join? Static ticket split, or a ticket bridge? | Plan step 3 |
-| R15-Q5 | Per-curve flattening: does the path-monoid scan plus line-count scan beat per-path flattening once geoms balance by cost? | Plan step 4 |
+| R15-Q5 | Per-curve flattening: does the path-monoid scan plus line-count scan beat per-path flattening once geoms balance by cost? | Answered (B28): yes on uneven paths, 9–10% with 3–4 geoms at K = 16; +2% with one geom; no change when paths fit one block |
