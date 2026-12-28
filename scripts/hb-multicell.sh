@@ -11,7 +11,8 @@
 #
 # MACHINE defaults to pod_X2Y2_ruche_X4Y2_hbm: 2x2 cells (pods) of 4x2 tiles.
 # HB_THREADS sets Verilator's thread count (default: physical cores; on the
-# 8-core workstation 8 beat 4 and 16). Logs go to logs/hb-multicell-*.
+# 8-core workstation 8 beat 4 and 16). Logs go to logs/hb-multicell-*;
+# LOG.mem has the simulator's peak RSS and swap. HB_MIN_FREE_GB: see do_run.
 # The clone is build/replicant/bsg_replicant (from the zynq-parrot submodule's
 # bsg_replicant, same commit), so the submodules stay clean; our changes to
 # it are patches/replicant/*.patch. BaseJump STL and the manycore RTL come
@@ -50,11 +51,18 @@ do_setup() {
 do_run() {
     local ex="$1" machine="${2:-pod_X2Y2_ruche_X4Y2_hbm}"
     eval "$(env_lines)"
+    # EXAMPLE: a bsg_replicant example name, one of ours in tests/multicell/,
+    # or a directory (carpcc --hb's OUT/hb). The example Makefiles find
+    # bsg_replicant with `git rev-parse`, so ours are copied into the clone.
+    local src=""
+    if [[ "$ex" == */* && -d "$ex" ]]; then
+        src="$(cd "$ex" && pwd)"; ex="carp-$(basename "$(dirname "$src")")"
+    elif [[ -d "$REPO/tests/multicell/$ex" ]]; then
+        src="$REPO/tests/multicell/$ex"
+    fi
     local dir="$CLONE/examples/cuda/$ex"
-    # Our own examples live in tests/multicell/EXAMPLE. The example Makefiles
-    # find bsg_replicant with `git rev-parse`, so copy them into the clone.
-    if [[ -d "$REPO/tests/multicell/$ex" ]]; then
-        mkdir -p "$dir"; cp -r "$REPO/tests/multicell/$ex/." "$dir/"
+    if [[ -n "$src" ]]; then
+        mkdir -p "$dir"; cp -r "$src/." "$dir/"
     fi
     [[ -d "$dir" ]] || { echo "no example $ex" >&2; exit 1; }
     local log="$REPO/logs/hb-multicell-$ex.$machine-$(date +%Y%m%d-%H%M%S).log"
@@ -63,11 +71,34 @@ do_run() {
     # Verilator threads: HB_THREADS, else one per physical core. Changing it
     # needs the machine's exec/ model rebuilt (delete it).
     local THREADS="${HB_THREADS:-$(lscpu -p=core | grep -v '^#' | sort -u | wc -l)}"
+    # Memory: the HBM machines keep the whole simulated 8 GB part in RAM
+    # (about 8.4 GB resident for pod_X2Y2_ruche_X4Y2_hbm). Refuse to start
+    # unless HB_MIN_FREE_GB (default 10) is available, so the run never swaps.
+    local need_kb=$(( ${HB_MIN_FREE_GB:-10} * 1024 * 1024 ))
+    local avail_kb; avail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    if (( avail_kb < need_kb )); then
+        echo "hb-multicell: only $((avail_kb / 1024)) MB available, need ${HB_MIN_FREE_GB:-10} GB (HB_MIN_FREE_GB)" >&2
+        exit 1
+    fi
     local t0; t0=$(date +%s)
+    # Sample the simulator's resident and swapped memory every 5 s.
+    local mon="$log.mem"
+    ( peak=0; swap=0
+      while sleep 5; do
+          p=$(pgrep -n -x simsc) || continue
+          r=$(awk '/^VmRSS:/ {print $2}' "/proc/$p/status" 2>/dev/null) || continue
+          w=$(awk '/^VmSwap:/ {print $2}' "/proc/$p/status" 2>/dev/null)
+          (( ${r:-0} > peak )) && peak=$r
+          (( ${w:-0} > swap )) && swap=$w
+          echo "peak_rss_mb=$((peak / 1024)) peak_swap_mb=$((swap / 1024))" > "$mon"
+      done ) &
+    local mon_pid=$!
     make -C "$dir" exec.log BSG_MACHINE_PATH="$CLONE/machines/$machine" RISCV_GNU_PATH="$RISCV_GNU_PATH" \
         BSG_VERILATOR_THREADS="$THREADS" -j"$(nproc)" > "$log.build" 2>&1 || true
+    kill "$mon_pid" 2>/dev/null || true
     cp "$dir/exec.log" "$log" 2>/dev/null || true
-    echo "== $ex on $machine: $(( $(date +%s) - t0 ))s; log $log"
+    echo "== $ex on $machine: $(( $(date +%s) - t0 ))s; $(cat "$mon" 2>/dev/null || echo "memory not sampled"); log $log"
+    if grep -q "peak_swap_mb=[1-9]" "$mon" 2>/dev/null; then echo "hb-multicell: WARNING: the simulator swapped" >&2; fi
     grep -E "BSG REGRESSION TEST|PASSED|FAILED|Abort" "$log" | tail -3
 }
 
