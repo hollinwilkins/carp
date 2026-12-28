@@ -1201,8 +1201,11 @@ shapes-256-256: 311 draws, 7,003 lines; `-DKVG2_L=`; logs
 - **Byte-identical**: every row matches, and the PNG printed by the
   simulation is identical to koivg's reference
   (`build/kvg2/mc/shapes-16-64.cells4.png`).
-- 3.35M manycore cycles, 457 steps, 5 yields. On the board, one cell, G1 F3
-  w4 takes 3.94M.
+- 3.35M manycore cycles, 457 steps, 5 yields. The same config in one cell
+  of the same simulator (`-DKVG_SPREAD=0`, 4 workers, no bridges) takes
+  3.64M cycles in 161 steps. Four cells are only 8% faster, with 4× the
+  workers. On this small scene, geom in cell 0 sets the pace, and the
+  bridges add 296 steps of send and recv.
 - The run took 2,036 s in all, about 1.8K simulated cycles per second with
   16 busy tiles. Peak memory was 8.2 GB, with no swap.
 - **M3's graph across cells was stopped after 3.5 hours** (`tests/kvg`,

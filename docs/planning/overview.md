@@ -1,6 +1,6 @@
 # carp plan: overview
 
-Status: M1, M2 and M3 complete (2026-12-27; [milestone1.md](milestone1.md), [milestone2.md](milestone2.md), [milestone3.md](milestone3.md): koivg on carp, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU). M4 is in progress ([milestone4.md](milestone4.md)): one carp graph across several cells, in simulation. M5 is in progress ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `carp_yield`, byte-identical on x86 and the board.
+Status: M1–M5 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on carp, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one carp graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `carp_yield`, byte-identical on x86, on the board and across four cells. Next: larger scenes across cells on a cloud instance (*from user*, R12).
 
 **Provenance and status labels used in this plan**
 

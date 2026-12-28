@@ -1,6 +1,6 @@
 # Milestone 4: one carp graph across several HammerBlade cells
 
-Status: **in progress** (started 2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **done** (2026-12-28). Open: M4-I1 (store round trip) and M4-I3 at larger scenes need a bigger machine than the workstation (*from user:* the cloud instance, R12). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -42,9 +42,9 @@ Done when:
 | P1 carp on one cell of the simulator: the `hb` host backend | Done ([bringup.md B17](../bringup.md#b17-carp-on-the-simulator-one-cell-then-four)) | `carp/host/hb/`, `carp/device/carp_main.c` (`CARP_CUDA`), `carpcc --hb` |
 | P2 cells: `carp_place`, per-cell descriptors, bridge queues; G1 across cells | Done (4 cells; B17) | `carp/`, `tests/g1_carp/` |
 | P3 koivg across cells, bit-exact | Done with M5's graph (`tests/kvg2`): 4 cells, PNG identical ([B23](../bringup.md)). M3's graph across cells was stopped after 3.5 h of simulation | `tests/kvg/`, `tests/kvg2/` |
-| P4 measurements: sim speed with all tiles busy, bridge queue costs, D/F per cell | Planned | `tests/multicell/`, `bringup.md` |
-| P5 *(tentative)* `carp_yield` | Planned | `carp/device/` |
-| P6 write-up | Planned | `docs/` |
+| P4 measurements: sim speed with all tiles busy, bridge queue costs, D/F per cell | Done in part: G1 per item across cells 216 vs 139 cycles (B17); kvg2 4 cells vs 1, 3.35M vs 3.64M; sim speed 1.8K cycles/s with 16 busy tiles, ~1K with 32 (B23) | `tests/multicell/`, `bringup.md` |
+| P5 *(tentative)* `carp_yield` | Done in M5 P1 ([milestone5.md](milestone5.md)) | `carp/device/` |
+| P6 write-up | Done (B16, B17, B23) | `docs/` |
 
 - **P1.** `tests/g1_carp` (the M2 graph) built with `carpcc --hb` runs on one cell and matches its x86 result. This answers R13-Q1.
 - **P2.** The same graph with its source stages in cell 0 and its sinks in cell 1. Then all 4 cells.
