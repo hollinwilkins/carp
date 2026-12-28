@@ -102,6 +102,7 @@ typedef struct {
     volatile int ready;    int _p2[7];
     volatile int head;     int _p3[7];
     volatile int open;     int _p5[7];   // producer instances still running
+    volatile int hwm;      int _p6[7];   // most slots reserved or filled at once (approximate)
     int cap;               int _p4[7];
     volatile int slot[];   // 2 * cap words
 } carp_mpmc;
@@ -110,7 +111,7 @@ static inline unsigned carp_mpmc_bytes(int cap) { return sizeof(carp_mpmc) + 8u 
 
 // One tile initializes, then fences before anyone uses it.
 static inline void carp_mpmc_init(carp_mpmc *q, int cap) {
-    q->credits = cap; q->tail = 0; q->ready = 0; q->head = 0; q->cap = cap; q->open = 0;
+    q->credits = cap; q->tail = 0; q->ready = 0; q->head = 0; q->cap = cap; q->open = 0; q->hwm = 0;
     for (int i = 0; i < 2 * cap; i++) q->slot[i] = 0;   // seq 0: never filled
     carp_fence();
 }
@@ -129,16 +130,29 @@ static inline int carp_mpmc_try_push(carp_mpmc *q, const int *items, int k) {
 }
 
 // Tries to pop up to k items into out. Returns how many (0 if none ready).
+// Loads go out four at a time so their round trips overlap.
 static inline int carp_mpmc_try_pop(carp_mpmc *q, int *out, int k) {
     int r = carp_amoadd(&q->ready, -k);
     int got = r < k ? (r > 0 ? r : 0) : k;
     if (got < k) carp_amoadd(&q->ready, k - got);
     if (got == 0) return 0;
     int t = carp_amoadd(&q->head, got);
-    int m = q->cap - 1;
-    for (int j = 0; j < got; j++) {
+    int m = q->cap - 1, j = 0;
+    for (; j + 4 <= got; j += 4) {
+        volatile int *s0 = &q->slot[2 * ((t + j) & m)], *s1 = &q->slot[2 * ((t + j + 1) & m)];
+        volatile int *s2 = &q->slot[2 * ((t + j + 2) & m)], *s3 = &q->slot[2 * ((t + j + 3) & m)];
+        int q0 = s0[0], q1 = s1[0], q2 = s2[0], q3 = s3[0];
+        int v0 = s0[1], v1 = s1[1], v2 = s2[1], v3 = s3[1];
+        if (q0 != t + j + 1 || q1 != t + j + 2 || q2 != t + j + 3 || q3 != t + j + 4) {
+            // a producer is mid-commit: bounded wait, then read again
+            while (s0[0] != t + j + 1 || s1[0] != t + j + 2 || s2[0] != t + j + 3 || s3[0] != t + j + 4) { }
+            v0 = s0[1]; v1 = s1[1]; v2 = s2[1]; v3 = s3[1];
+        }
+        out[j] = v0; out[j + 1] = v1; out[j + 2] = v2; out[j + 3] = v3;
+    }
+    for (; j < got; j++) {
         volatile int *s = &q->slot[2 * ((t + j) & m)];
-        while (s[0] != t + j + 1) { }   // a producer is mid-commit: bounded wait
+        while (s[0] != t + j + 1) { }
         out[j] = s[1];
     }
     carp_amoadd(&q->credits, got);
@@ -149,7 +163,12 @@ static inline int carp_mpmc_try_pop(carp_mpmc *q, int *out, int k) {
 // credits, or none. A reservation guarantees the commit below never waits.
 static inline int carp_mpmc_reserve(carp_mpmc *q, int b) {
     if (b == 0) return 1;
-    if (carp_amoadd(&q->credits, -b) < b) { carp_amoadd(&q->credits, b); return 0; }
+    int c = carp_amoadd(&q->credits, -b);
+    if (c < b) { carp_amoadd(&q->credits, b); return 0; }
+#ifdef CARP_STATS
+    int used = q->cap - (c - b);              // racy max: a statistic only
+    if (used > q->hwm) q->hwm = used;
+#endif
     return 1;
 }
 static inline void carp_mpmc_unreserve(carp_mpmc *q, int b) {

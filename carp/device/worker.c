@@ -1,72 +1,125 @@
 // carp worker loop (see carp_runtime.h).
+//
+// Each worker copies the static part of every stage descriptor (step,
+// state, queues, bounds, capacities) into its own memory once, so a scan
+// only loads the words that change: a stage's done, claim and pending flags
+// and its queues' counters.
 #include "carp_runtime.h"
 #include "bsg_set_tile_x_y.h"   // bsg_x, bsg_y for bsg_fail()
 
-// Can stage s run now? Sets io->final. Returns 0 (no), 1 (yes).
-static int has_work(carp_stage *s, carp_io *io) {
+#define CARP_MAX_STAGES 12
+#define CARP_LOCAL_IO 4
+
+typedef struct {
+    carp_stage *s;                   // the DRAM descriptor (flags live there)
+    carp_step_fn step;
+    void *state;
+    int n_in, n_out;
+    carp_mpmc *in[CARP_LOCAL_IO], *out[CARP_LOCAL_IO];
+    int bound[CARP_LOCAL_IO], cap[CARP_LOCAL_IO];
+    int batch;
+} local_stage;
+
+static local_stage ls[CARP_MAX_STAGES];       // this tile's memory
+static int pool[CARP_BUF_WORDS];
+
+// Can stage l run now? Sets io->final. Plain loads; no claim needed.
+// want: the input count that counts as ready (1, or the stage's batch).
+static int has_work(carp_graph *g, local_stage *l, carp_io *io, int want) {
     io->final = 0;
-    if (s->n_in == 0) return 1;                 // a source until it says done
-    int closed = 1;
-    for (int i = 0; i < s->n_in; i++) {
-        carp_mpmc *q = s->in[i];
-        // read open before ready: a producer commits (ready) before it
-        // closes (open), with a fence between (finish_stage)
-        int open = q->open;
-        if (q->ready > 0) return 1;
-        if (open) closed = 0;
+    if (l->n_in == 0 || l->s->pending) return 1;    // a source, or buffered work
+    int closed = 1, ready = 0;
+    for (int i = 0; i < l->n_in; i++) {
+        // open before ready: a producer commits (ready) before it closes
+        // (open), with a fence between (finish_stage)
+        if (l->in[i]->open) closed = 0;
+        int r = l->in[i]->ready;
+        if (r >= want || (r > 0 && closed)) ready = 1;
     }
+    if (g->bulk) {
+        if (!closed) return 0;
+        io->final = !ready;
+        return 1;
+    }
+    if (ready) return 1;
     if (closed) { io->final = 1; return 1; }
     return 0;
 }
 
-static void finish_stage(carp_graph *g, carp_stage *s) {
+static int has_room(local_stage *l) {
+    for (int o = 0; o < l->n_out; o++)
+        if (l->out[o]->credits < l->bound[o]) return 0;
+    return 1;
+}
+
+static void finish_stage(carp_graph *g, local_stage *l) {
     carp_fence();                               // commits land before closing
-    for (int o = 0; o < s->n_out; o++) carp_amoadd(&s->out[o]->open, -1);
-    s->done = 1;
+    for (int o = 0; o < l->n_out; o++) carp_amoadd(&l->out[o]->open, -1);
+    l->s->done = 1;
     carp_fence();
     carp_amoadd(g->done_count, 1);
 }
 
-// Tries one step of s (already claimed). Returns 1 if a step ran.
-static int try_step(carp_graph *g, carp_stage *s, int *pool) {
+// Tries one step of l (already claimed). Returns 1 if a step ran.
+static int try_step(carp_graph *g, local_stage *l) {
     carp_io io;
-    if (!has_work(s, &io)) return 0;
-    io.n_in = s->n_in;
-    io.n_out = s->n_out;
-    for (int i = 0; i < s->n_in; i++) { io.in[i] = s->in[i]; io.in_cap[i] = s->in[i]->cap; }
+    if (!has_work(g, l, &io, 1)) return 0;
+    io.n_in = l->n_in;
+    io.n_out = l->n_out;
+    for (int i = 0; i < l->n_in; i++) io.in[i] = l->in[i];
     int o, used = 0;
-    for (o = 0; o < s->n_out; o++) {
-        io.out[o] = s->out[o];
-        io.bound[o] = s->bound[o];
+    for (o = 0; o < l->n_out; o++) {
+        io.out[o] = l->out[o];
+        io.bound[o] = l->bound[o];
         io.count[o] = 0;
         io.buf[o] = pool + used;
-        used += io.bound[o];
-        if (used > CARP_BUF_WORDS) bsg_fail();     // the stage's bounds are too big
-        io.cap[o] = s->out[o]->cap;
+        io.cap[o] = l->cap[o];
+        used += l->bound[o];
         if (!carp_mpmc_reserve(io.out[o], io.bound[o])) break;
     }
-    if (o < s->n_out) {                         // not enough room: undo, skip
+    if (o < l->n_out) {                         // not enough room: undo, skip
         while (o-- > 0) carp_mpmc_unreserve(io.out[o], io.bound[o]);
         return 0;
     }
-    carp_status st = s->step(s->state, &io);
-    for (o = 0; o < s->n_out; o++)
+    io.pending = 0;
+    carp_status st = l->step(l->state, &io);
+    l->s->pending = io.pending;
+    for (o = 0; o < l->n_out; o++)
         carp_mpmc_commit(io.out[o], io.buf[o], io.count[o], io.bound[o], io.cap[o]);
-    s->steps++;
-    if (st == CARP_DONE) finish_stage(g, s);
+    if (st == CARP_DONE) finish_stage(g, l);
     return 1;
 }
 
 int carp_worker(carp_graph *g) {
-    static int pool[CARP_BUF_WORDS];                // this tile's memory
+    if (g->n > CARP_MAX_STAGES) bsg_fail();
+    for (int j = 0; j < g->n; j++) {
+        carp_stage *s = &g->stages[j];
+        local_stage *l = &ls[j];
+        l->s = s; l->step = s->step; l->state = s->state;
+        l->n_in = s->n_in; l->n_out = s->n_out;
+        l->batch = s->batch > 1 ? s->batch : 1;
+        if (l->n_in > CARP_LOCAL_IO || l->n_out > CARP_LOCAL_IO) bsg_fail();
+        int used = 0;
+        for (int i = 0; i < l->n_in; i++) l->in[i] = s->in[i];
+        for (int o = 0; o < l->n_out; o++) {
+            l->out[o] = s->out[o]; l->bound[o] = s->bound[o]; l->cap[o] = s->out[o]->cap;
+            used += l->bound[o];
+        }
+        if (used > CARP_BUF_WORDS) bsg_fail();     // the stage's bounds are too big
+    }
     int ran_total = 0;
     while (*g->done_count < g->n) {
         int ran = 0;
+        // pass 0 prefers full batches; pass 1 takes any work (work-conserving)
+        for (int pass = 0; pass < 2 && !ran; pass++)
         for (int j = 0; j < g->n && !ran; j++) {
-            carp_stage *s = &g->stages[j];
-            if (s->done) continue;
-            if (carp_amoswap(&s->claim, 1)) continue;   // another worker has it
-            if (!s->done) ran = try_step(g, s, pool);
+            local_stage *l = &ls[j];
+            carp_stage *s = l->s;
+            if (s->done || s->claim) continue;
+            carp_io probe;
+            if (!has_room(l) || !has_work(g, l, &probe, pass ? 1 : l->batch)) continue;
+            if (carp_amoswap(&s->claim, 1)) continue;               // another worker has it
+            if (!s->done) ran = try_step(g, l);
             carp_fence();
             s->claim = 0;
         }

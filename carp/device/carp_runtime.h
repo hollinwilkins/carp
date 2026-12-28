@@ -13,7 +13,7 @@
 #include "carp_queue.h"
 
 #define CARP_MAX_IO 8
-#define CARP_BUF_WORDS 256    // tile-memory buffer shared by a step's outputs: sum of bounds
+#define CARP_BUF_WORDS 128    // tile-memory buffer shared by a step's outputs: sum of bounds
 
 typedef enum { CARP_CONTINUE = 0, CARP_DONE = 1 } carp_status;
 
@@ -21,6 +21,8 @@ typedef struct carp_io {
     int n_in, n_out;
     carp_mpmc *in[CARP_MAX_IO];
     int final;                       // every input is closed and empty: flush
+    int pending;                     // set by the step: it holds buffered work and
+                                     // can run again without new input
     carp_mpmc *out[CARP_MAX_IO];
     int bound[CARP_MAX_IO];          // reserved slots per output this step
     int count[CARP_MAX_IO];          // emitted so far this step
@@ -34,20 +36,25 @@ typedef carp_status (*carp_step_fn)(void *state, carp_io *io);
 typedef struct carp_stage {
     volatile int claim;  int _p0[7];  // 0 free, 1 a worker has it
     volatile int done;   int _p1[7];
+    volatile int pending;             // the last step left buffered work
     carp_step_fn step;
     void *state;                      // in DRAM; used in place
     int n_in, n_out;
     carp_mpmc *in[CARP_MAX_IO];
     carp_mpmc *out[CARP_MAX_IO];
     int bound[CARP_MAX_IO];
-    int steps;                        // statistics: steps run
-    int _pad[3];
+    int batch;                        // preferred input batch: a first scan only runs the
+                                      // stage with this many ready (0 or 1: any); a second
+                                      // scan takes any input, so no work is ever left idle
+    int _pad[2];
 } carp_stage;
 
 typedef struct {
     int n;                            // stage instances
     carp_stage *stages;               // n, in DRAM, downstream first
     volatile int *done_count;         // DRAM word: instances finished
+    int bulk;                         // 1: a stage runs only when all its inputs
+                                      // are closed (one stage at a time, as on a GPU)
 } carp_graph;
 
 // Pops up to max items from input i (never waits). Returns how many.
