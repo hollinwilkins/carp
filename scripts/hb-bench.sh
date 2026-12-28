@@ -9,6 +9,15 @@
 #   N_ITERS=200) come from $HB_BENCH_ARGS.
 hb_prebuild_mc() {
     local prog="$1" tx="$2" ty="$3" dest="$4"
+    # A carp program: tests/PROG/PROG.c with no Makefile, built by carpcc
+    # (both sides; hb_prebuild_bp then picks up the BlackParrot ELF).
+    if [[ -f "$HB_REPO/tests/$prog/$prog.c" && ! -f "$HB_REPO/tests/$prog/Makefile" ]]; then
+        bsg_tiles_X="$tx" bsg_tiles_Y="$ty" "$HB_REPO/carp/driver/carpcc" \
+            "$HB_REPO/tests/$prog/$prog.c" ${HB_BENCH_ARGS:-} >/dev/null || { echo "carpcc failed: $prog" >&2; return 1; }
+        cp "$HB_REPO/build/carp/$prog/tile/main.riscv" "$dest/$prog.riscv32"
+        echo "== built tests/$prog with carpcc (${tx}x${ty})"
+        return 0
+    fi
     local dir="$HB_REPO/bench/manycore/$prog"
     [[ -f "$dir/Makefile" ]] || dir="$HB_REPO/tests/$prog"
     [[ -f "$dir/Makefile" ]] || return 0
@@ -36,6 +45,10 @@ hb_prebuild_mc() {
 #   Prints nothing for an upstream BP program (e.g. hello_world).
 hb_prebuild_bp() {
     local bp="$1" mc="$2" out="$3"
+    if [[ -f "$HB_REPO/build/carp/$bp/$bp.riscv" && "$bp" == "$mc" ]]; then
+        mkdir -p "$out" && cp "$HB_REPO/build/carp/$bp/$bp.riscv" "$out/" && echo "$out"
+        return 0
+    fi
     local src="$HB_REPO/tests/$bp/bp"
     [[ -f "$src/main.c" ]] || return 0
     local elf="$HB_REPO/tests/$mc/main.riscv"

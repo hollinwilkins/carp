@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# carpcc: build one carp source file into a tile program and a BlackParrot
+# program (docs/planning/milestone2.md, 4.1).
+#
+#   carp/driver/carpcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]
+#
+# OUTDIR (default build/carp/foo) gets:
+#   foo.carp.dev.c, foo.carp.host.c   the plugin's output
+#   tile/main.riscv                   the tile ELF (manycore GCC, bench.mk)
+#   mbox.h                            the tiles' mailbox address
+#   foo.riscv                         the BlackParrot ELF
+# -D options go to both builds. Environment: bsg_tiles_X/Y (default 2 2),
+# CARPCC_VERBOSE=1 prints the commands.
+set -euo pipefail
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$REPO/scripts/env.sh" >/dev/null
+SRC="" OUT="" DEFS=()
+while (($#)); do
+    case "$1" in
+        -o) OUT="$2"; shift 2 ;;
+        -D*) DEFS+=("$1"); shift ;;
+        *) SRC="$1"; shift ;;
+    esac
+done
+[[ -f "$SRC" ]] || { echo "usage: carpcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]" >&2; exit 2; }
+SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
+NAME="$(basename "$SRC" .c)"
+OUT="${OUT:-$REPO/build/carp/$NAME}"
+mkdir -p "$OUT/tile"
+OUT="$(cd "$OUT" && pwd)"
+LLVM="${LLVM:-$HOME/.cache/koi-deps/llvm-21.1.8}"
+TX="${bsg_tiles_X:-2}" TY="${bsg_tiles_Y:-2}"
+MACHINE=pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel
+IMP="$ZP_DIR/import"
+BIN="$ZP_DIR/install/bin"
+run() { [[ "${CARPCC_VERBOSE:-0}" == 1 ]] && echo "+ $*" >&2; "$@"; }
+t0=$(date +%s.%N)
+stamp() { [[ "${CARPCC_VERBOSE:-0}" == 1 ]] && printf '  %-12s %.2fs\n' "$1" "$(echo "$(date +%s.%N) - $t0" | bc)" >&2; return 0; }
+
+# The plugin (rebuilt when its source changes).
+make -s -C "$REPO/carp/plugin" OUT="$REPO/build/plugin" >&2
+
+# The tile build's Makefile. Link order: the worker loop and the stage code
+# first, cold code last, so the hot code shares the 4 KB I-cache without
+# overlapping itself (M2 P1).
+cat > "$OUT/tile/Makefile" <<MK
+BENCH_DEFS = -DCARP_STATS -D__CARP_DEVICE__ ${DEFS[*]:-}
+OBJECT_FILES = worker.o $NAME.carp.dev.o carp_main.o
+include $REPO/bench/manycore/common/bench.mk
+vpath %.c \$(CARP_DIR)/device $OUT
+print-opts:
+	@echo \$(RISCV_GCC_OPTS)
+MK
+MAKEVARS=(IGNORE_CADENV=1 RISCV_BIN_DIR="$BIN" BSG_MANYCORE_DIR="$IMP/bsg_manycore"
+          BSG_MACHINE="$MACHINE" BSG_MACHINE_PATH="$IMP/bsg_replicant/machines/$MACHINE"
+          bsg_tiles_X="$TX" bsg_tiles_Y="$TY")
+
+# 1. The plugin pass, with the tile build's own flags (minus GCC-only ones).
+OPTS="$(make -s -C "$OUT/tile" print-opts "${MAKEVARS[@]}" 2>/dev/null | grep -v '^CAD\|^Dimensions\|^Machine' | tail -1)"
+CLANG_OPTS=()
+for o in $OPTS; do
+    case "$o" in
+        -mtune=*|-fweb|-frename-registers|-frerun-cse-after-loop|-static|-ffast-math|-march=*) ;;
+        *) CLANG_OPTS+=("$o") ;;
+    esac
+done
+run "$LLVM/bin/clang" --target=riscv32-unknown-elf -march=rv32imaf -mabi=ilp32f -fsyntax-only \
+    -D__CARP_DEVICE__ "${CLANG_OPTS[@]}" -Wno-unknown-warning-option \
+    -fplugin="$REPO/build/plugin/carp-plugin.so" -Xclang -plugin -Xclang carp \
+    -Xclang -plugin-arg-carp -Xclang dev="$OUT/$NAME.carp.dev.c" \
+    -Xclang -plugin-arg-carp -Xclang host="$OUT/$NAME.carp.host.c" "$SRC"
+stamp plugin
+
+# 2. The tile program.
+rm -f "$OUT/tile/"*.o "$OUT/tile/main.riscv"
+if ! run make -s -C "$OUT/tile" main.riscv "${MAKEVARS[@]}" > "$OUT/tile/build.log" 2>&1; then
+    grep -E "error|Error" "$OUT/tile/build.log" >&2 || tail -20 "$OUT/tile/build.log" >&2
+    exit 1
+fi
+stamp tile
+
+# 3. The tiles' mailbox address, for BlackParrot.
+"$BIN/riscv64-unknown-elf-nm" "$OUT/tile/main.riscv" |
+    awk '$3 == "carp_mbox" { printf "#define CARP_MBOX 0x%sU\n", $1; f = 1 }
+         END { if (!f) print "#error carp_mbox not in the tile program" }' > "$OUT/mbox.h"
+
+# 4. The BlackParrot program.
+rm -f "$OUT/$NAME.riscv"
+run "$BIN/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d \
+    --specs=dramfs.specs --specs=perch.specs -ffunction-sections -Wl,--gc-sections \
+    "${DEFS[@]}" -I"$OUT" -I"$REPO/carp/include" -I"$REPO/carp/host/bp" \
+    -o "$OUT/$NAME.riscv" "$OUT/$NAME.carp.host.c" "$REPO"/carp/host/bp/*.c 2>&1 | grep -v "RWX permissions" >&2 || true
+[[ -f "$OUT/$NAME.riscv" ]] || { echo "carpcc: BlackParrot build failed" >&2; exit 1; }
+stamp blackparrot
+echo "$OUT"

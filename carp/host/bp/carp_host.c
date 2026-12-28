@@ -11,38 +11,11 @@
 #include "carp.h"
 #include "carp_bp.h"
 #include "mbox.h"
+#include "carp_host_internal.h"
 
 #define HEAP_BASE 0x81800000u
 #define HEAP_END  0x82000000u
 #define MB(i) (CARP_MBOX + 4u * (i))
-
-struct carp_queue {
-    carp_graph *g;
-    int idx;
-    int cap;
-    int producers, consumers;
-    uint32_t eva;
-};
-
-struct carp_stage {
-    carp_graph *g;
-    int idx;
-    int kind;
-    uint32_t state_bytes;
-    uint32_t *init;              // initial State, copied at carp_stage_new
-    uint32_t state_eva;
-    int n_in, n_out;
-    carp_queue *in[CARP_STAGE_IO], *out[CARP_STAGE_IO];
-    int bound[CARP_STAGE_IO];
-    int batch;
-};
-
-struct carp_graph {
-    int n_stages, n_queues;
-    carp_stage stages[CARP_MAX_STAGES];
-    carp_queue queues[CARP_MAX_QUEUES];
-    int error;                   // a build error was reported
-};
 
 static uint32_t run_seq;
 
@@ -69,7 +42,8 @@ carp_stage *carp_stage_new_(carp_graph *g, carp_any_fn fn, const void *state, ui
     for (int k = 0; k < carp__n_kinds; k++)
         if (carp__host_kinds[k].fn == fn) kind = k;
     if (kind < 0) { fail(g, "carp_stage_new: not a __stage__ function"); return NULL; }
-    if (bytes != carp__host_kinds[kind].state_bytes) {
+    // 0xffffffff: the stage's State is void *, so its size is unknown
+    if (carp__host_kinds[kind].state_bytes != 0xffffffffu && bytes != carp__host_kinds[kind].state_bytes) {
         carp_bp_puts("carp: stage "); carp_bp_puts(carp__host_kinds[kind].name);
         fail(g, ": State size differs from the stage function's");
     }
@@ -97,7 +71,7 @@ void carp_output(carp_stage *s, carp_queue *q, int bound) {
 void carp_batch(carp_stage *s, int n) { s->batch = n; }
 
 // Downstream first: reverse topological order. Returns 0 on a cycle.
-static int order_stages(carp_graph *g, int *order) {
+int carp__order_stages(carp_graph *g, int *order) {
     int indeg[CARP_MAX_STAGES] = {0}, n = 0, topo[CARP_MAX_STAGES];
     for (int t = 0; t < g->n_stages; t++)
         for (int i = 0; i < g->stages[t].n_in; i++)
@@ -122,7 +96,7 @@ static int order_stages(carp_graph *g, int *order) {
     return 1;
 }
 
-static int check(carp_graph *g) {
+int carp__check(carp_graph *g) {
     if (g->error) return 0;
     for (int s = 0; s < g->n_stages; s++) {
         carp_stage *st = &g->stages[s];
@@ -164,12 +138,13 @@ static void window_write(uint32_t eva, const void *src, uint32_t bytes) {
 carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
     carp_run_stats st = { 0 };
     int order[CARP_MAX_STAGES];
-    if (!check(g) || !order_stages(g, order)) {
+    if (!carp__check(g) || !carp__order_stages(g, order)) {
         if (!g->error) fail(g, "the graph has a cycle (R4: no progress guarantee)");
         st.error = (uint32_t)-1;
         return st;
     }
     if (opts.workers < 1 || opts.workers > CARP_TILES) opts.workers = CARP_TILES;
+    g->ran_on_host = 0;
 
     // Layout: descriptor, worker stage table, done counter, queues, States.
     static carp_desc d;
@@ -221,6 +196,7 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
 }
 
 void carp_state_read(carp_stage *s, void *dst, uint32_t bytes) {
+    if (s->g->ran_on_host) { memcpy(dst, s->host_state, bytes); return; }
     uint32_t words = (bytes + 3) / 4, tmp;
     uint8_t *d = dst;
     for (uint32_t i = 0; i < words; i++) {
@@ -230,10 +206,21 @@ void carp_state_read(carp_stage *s, void *dst, uint32_t bytes) {
     }
 }
 
+uint32_t carp__hq_hwm(struct carp_hq *hq);
 uint32_t carp_queue_hwm(carp_queue *q) {
+    if (q->g->ran_on_host) return carp__hq_hwm(q->hq);
     return *carp_bp_dram_ptr(q->eva + CARP_MPMC_HWM_OFFSET);
 }
 
 void carp_stop(void) {
     for (int t = 0; t < CARP_TILES; t++) carp_bp_store(t & 1, t >> 1, MB(CARP_MB_GO), (uint32_t)-1);
+}
+
+void carp_print(const char *s) { carp_bp_puts(s); }
+void carp_print_u(uint64_t v) { carp_bp_putu(v); }
+void carp_print_fix(uint64_t v, uint64_t d) { carp_bp_putfix(v, d ? d : 1); }
+uint64_t carp_cycles(void) { return carp_bp_cycles(); }
+void carp_exit(int code) {
+    carp_stop();
+    bp_finish(code ? 1 : 0);
 }
