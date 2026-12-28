@@ -900,3 +900,48 @@ first image as PNG hex; `tools/kvg/png-from-log.py` extracts it.
 - Scaling with D and F is the subject of P4: F (fine instances) helps,
   D does not here, because 16 paths give little draw-side parallelism and
   draw steps are long (DRAM stack).
+
+### Multi-cell HammerBlade in Verilator, on the workstation
+
+**B16. Four cells in one simulation** (2026-12-27,
+`scripts/hb-multicell.sh`, [R13](research/r13-multi-cell.md)).
+bsg_replicant's `bigblade-verilator` platform simulates a whole multi-pod
+machine. An x86 host program drives it over DPI through the cuda-lite API;
+there is no BlackParrot. The machine `pod_X2Y2_ruche_X4Y2_hbm` is 2×2 cells
+(pods), each 4×2 tiles with its own vcaches and HBM channel: 32 tiles.
+
+- **Setup.** The script clones the submodule's bsg_replicant into
+  `build/replicant` at the same commit and applies `patches/replicant/`.
+  The submodule itself stays clean. Verilator 5.032 from the system is used
+  as bladerunner's. Building the 4-cell model takes about 2 minutes.
+- **Three fixes were needed** (`patches/replicant/README.md`):
+  - libdramsim3 built at -O0 trips a libstdc++ assertion that this GCC 15
+    enables at -O0 only. The cause is upstream DRAMSim3 code that `reserve()`s
+    a `vector<bool>` and then indexes it.
+  - BaseJump's DPI clock generator pops past the end of its priority queue
+    whenever all clocks have an edge at the same time
+    (`basejump_stl/bsg_test/bsg_nonsynth_dpi_clock_gen.cpp:31-41`). The
+    multi-pod machines have two clocks, 666 ps and 1,000 ps, so they hit it
+    at the first common edge. The platform now builds a fixed copy.
+  - The Verilator thread count is now a variable (upstream fixed it at 16).
+- **Speed**, on an idle machine, from timestamps on `test_empty_parallel`:
+  about 5 s to reset and load, then:
+
+  | Verilator threads | Pod-clock cycles/s (all 4 cells simulated) |
+  |---|---|
+  | 4 | ≈ 2.5 K |
+  | 8 (one per core) | ≈ 2.8 K |
+  | 16 (SMT) | ≈ 2.4 K |
+
+  Under load from other jobs, the same run took 4–10 times longer. The
+  model's threads spin, so they need the cores to themselves.
+- **Cells really talk.** `tests/multicell/interpod` runs one tile per cell.
+  Each tile stores 16 words and a flag into the next cell's tile DMEM with
+  `bsg_global_pod_ptr`, then waits on its own flag. All four cells launch
+  together (`hb_mc_device_pods_kernels_execute`). The ring would deadlock if
+  they ran one after another, and cell 0 did spin 314 times waiting for
+  cell 3. All four cells received the right words. 12 s wall.
+- **What a koivg frame would cost here.** M3's 256×256 scene takes about
+  66 M cycles on four tiles. At about 2.8 K cycles/s, a few tens of millions
+  of cycles is a few hours. So small multi-cell frames are overnight jobs on
+  the workstation, and the big CPU is for sweeps and bigger cells.
