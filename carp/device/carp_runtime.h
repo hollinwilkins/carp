@@ -13,7 +13,9 @@
 #include "carp_queue.h"
 
 #define CARP_MAX_IO 8
-#define CARP_BUF_WORDS 128    // tile-memory buffer shared by a step's outputs: sum of bounds
+#define CARP_BUF_WORDS 128          // tile-memory buffer shared by a step's outputs: sum of bounds
+#define CARP_WORKER_MAX_STAGES 12   // stages the worker caches in tile memory
+#define CARP_LOCAL_IO 4             // inputs or outputs per stage it caches
 
 typedef enum { CARP_CONTINUE = 0, CARP_DONE = 1 } carp_status;
 
@@ -33,7 +35,7 @@ typedef struct carp_io {
 
 typedef carp_status (*carp_step_fn)(void *state, carp_io *io);
 
-typedef struct carp_stage {
+typedef struct carp_rt_stage {
     volatile int claim;  int _p0[7];  // 0 free, 1 a worker has it
     volatile int done;   int _p1[7];
     volatile int pending;             // the last step left buffered work
@@ -47,15 +49,15 @@ typedef struct carp_stage {
                                       // stage with this many ready (0 or 1: any); a second
                                       // scan takes any input, so no work is ever left idle
     int _pad[2];
-} carp_stage;
+} carp_rt_stage;
 
 typedef struct {
     int n;                            // stage instances
-    carp_stage *stages;               // n, in DRAM, downstream first
+    carp_rt_stage *stages;               // n, in DRAM, downstream first
     volatile int *done_count;         // DRAM word: instances finished
     int bulk;                         // 1: a stage runs only when all its inputs
                                       // are closed (one stage at a time, as on a GPU)
-} carp_graph;
+} carp_rt_graph;
 
 // Pops up to max items from input i (never waits). Returns how many.
 static inline int carp_pop(carp_io *io, int i, int *out, int max) {
@@ -76,6 +78,6 @@ static inline void carp_queue_init(carp_mpmc *q, int cap, int producers) {
 
 // Runs the graph on this tile until every instance is done. Returns the
 // number of steps this worker ran.
-int carp_worker(carp_graph *g);
+int carp_worker(carp_rt_graph *g);
 
 #endif

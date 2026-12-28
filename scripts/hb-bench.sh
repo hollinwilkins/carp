@@ -45,10 +45,15 @@ hb_prebuild_bp() {
     "$bin/riscv64-unknown-elf-nm" "$elf" |
         awk '$3 == "carp_mbox" { printf "#define CARP_MBOX 0x%sU\n", $1; f = 1 }
              END { if (!f) print "#error carp_mbox not in the tile program" }' > "$out/$bp/mbox.h"
+    # bp/flags: extra compiler flags for this program ($HB_REPO is expanded)
+    local flags=""
+    [[ -f "$src/flags" ]] && flags="$(eval echo "$(cat "$src/flags")")"
+    rm -f "$out/$bp.riscv"
+    # shellcheck disable=SC2086
     "$bin/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d \
-        --specs=dramfs.specs --specs=perch.specs \
-        -I"$out/$bp" -I"$HB_REPO/carp/host/bp" -I"$src" \
-        -o "$out/$bp.riscv" "$src"/*.c 2>&1 | grep -v "RWX permissions" >&2 || true
+        --specs=dramfs.specs --specs=perch.specs -ffunction-sections -Wl,--gc-sections \
+        -I"$out/$bp" -I"$HB_REPO/carp/host/bp" -I"$HB_REPO/carp/include" -I"$src" $flags \
+        -o "$out/$bp.riscv" "$src"/*.c "$HB_REPO"/carp/host/bp/*.c 2>&1 | grep -v "RWX permissions" >&2 || true
     [[ -f "$out/$bp.riscv" ]] || { echo "bp build failed: $src" >&2; return 1; }
     echo "$out"
 }

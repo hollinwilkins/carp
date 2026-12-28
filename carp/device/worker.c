@@ -7,11 +7,11 @@
 #include "carp_runtime.h"
 #include "bsg_set_tile_x_y.h"   // bsg_x, bsg_y for bsg_fail()
 
-#define CARP_MAX_STAGES 12
-#define CARP_LOCAL_IO 4
+
+
 
 typedef struct {
-    carp_stage *s;                   // the DRAM descriptor (flags live there)
+    carp_rt_stage *s;                   // the DRAM descriptor (flags live there)
     carp_step_fn step;
     void *state;
     int n_in, n_out;
@@ -20,12 +20,12 @@ typedef struct {
     int batch;
 } local_stage;
 
-static local_stage ls[CARP_MAX_STAGES];       // this tile's memory
+static local_stage ls[CARP_WORKER_MAX_STAGES];       // this tile's memory
 static int pool[CARP_BUF_WORDS];
 
 // Can stage l run now? Sets io->final. Plain loads; no claim needed.
 // want: the input count that counts as ready (1, or the stage's batch).
-static int has_work(carp_graph *g, local_stage *l, carp_io *io, int want) {
+static int has_work(carp_rt_graph *g, local_stage *l, carp_io *io, int want) {
     io->final = 0;
     if (l->n_in == 0 || l->s->pending) return 1;    // a source, or buffered work
     int closed = 1, ready = 0;
@@ -52,7 +52,7 @@ static int has_room(local_stage *l) {
     return 1;
 }
 
-static void finish_stage(carp_graph *g, local_stage *l) {
+static void finish_stage(carp_rt_graph *g, local_stage *l) {
     carp_fence();                               // commits land before closing
     for (int o = 0; o < l->n_out; o++) carp_amoadd(&l->out[o]->open, -1);
     l->s->done = 1;
@@ -61,7 +61,7 @@ static void finish_stage(carp_graph *g, local_stage *l) {
 }
 
 // Tries one step of l (already claimed). Returns 1 if a step ran.
-static int try_step(carp_graph *g, local_stage *l) {
+static int try_step(carp_rt_graph *g, local_stage *l) {
     carp_io io;
     if (!has_work(g, l, &io, 1)) return 0;
     io.n_in = l->n_in;
@@ -90,10 +90,10 @@ static int try_step(carp_graph *g, local_stage *l) {
     return 1;
 }
 
-int carp_worker(carp_graph *g) {
-    if (g->n > CARP_MAX_STAGES) bsg_fail();
+int carp_worker(carp_rt_graph *g) {
+    if (g->n > CARP_WORKER_MAX_STAGES) bsg_fail();
     for (int j = 0; j < g->n; j++) {
-        carp_stage *s = &g->stages[j];
+        carp_rt_stage *s = &g->stages[j];
         local_stage *l = &ls[j];
         l->s = s; l->step = s->step; l->state = s->state;
         l->n_in = s->n_in; l->n_out = s->n_out;
@@ -114,7 +114,7 @@ int carp_worker(carp_graph *g) {
         for (int pass = 0; pass < 2 && !ran; pass++)
         for (int j = 0; j < g->n && !ran; j++) {
             local_stage *l = &ls[j];
-            carp_stage *s = l->s;
+            carp_rt_stage *s = l->s;
             if (s->done || s->claim) continue;
             carp_io probe;
             if (!has_room(l) || !has_work(g, l, &probe, pass ? 1 : l->batch)) continue;

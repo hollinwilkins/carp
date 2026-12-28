@@ -2,7 +2,7 @@
 //   source -> expand (x2) -> bin (x2) -> accumulate[4]
 #ifndef G1_H
 #define G1_H
-#include "carp_runtime.h"
+#include "carp.h"
 
 #define G1_SINKS 4
 #define G1_BUCKETS 16
