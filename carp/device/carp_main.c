@@ -28,8 +28,12 @@ _Static_assert(CARP_BUF_WORDS == CARP_OUT_BUF_WORDS, "carp_desc.h: CARP_OUT_BUF_
 //   [112, 216) fn's, saved by carp_yield
 // carp__deep_ctx is this tile's current context; deep calls don't nest.
 volatile uint32_t carp__deep_ctx;
+// In .text.carp_deep, which bsg_link.ld's *(.text.*) puts after every
+// object's and libc's .text: adding this code then moves nothing else in
+// the 4 KB I-cache (bringup.md B18: placed in .text it moved memcpy, ceilf,
+// fmaxf, fminf and slowed kvg by ~10%).
 __asm__(
-        ".text\n"
+        ".pushsection .text.carp_deep,\"ax\",@progbits\n"
         ".globl carp_deep_call\n"
         ".type carp_deep_call, @function\n"
         "carp_deep_call:\n"
@@ -169,7 +173,7 @@ __asm__(
         "    sw   t1, 0(a2)\n"
         "    li   a0, 1\n"
         "    j    2b\n"
-        ".size carp_yield, .-carp_yield\n"
+        ".popsection\n"
         );
 
 #ifndef CARP_CUDA

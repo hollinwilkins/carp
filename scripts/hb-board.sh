@@ -105,12 +105,14 @@ do_run() {
     scp -q "$EX/verilator/$nbf" "$BOARD:${REMOTE_DIR#\~/}/"
     # BlackParrot's caches keep their contents across ps.cpp's reset: with
     # the bitstream left loaded, BlackParrot runs the previous run's program
-    # (seen in M1 P6). Reload the bitstream whenever the BlackParrot image
-    # changes. The board remembers the last image's checksum.
+    # (seen in M1 P6), and so do the tiles, through the manycore's caches
+    # (bringup.md B18). Reload the bitstream whenever the NBF (both programs)
+    # changes, and after a failed run. The board remembers the last NBF's
+    # checksum.
     local bpsum
-    bpsum="$(md5sum < "$EX/verilator/$BP.rv64o" | cut -d' ' -f1)"
+    bpsum="$(md5sum < "$EX/verilator/$nbf" | cut -d' ' -f1)"
     if [[ "$(ssh "$BOARD" "cat ~/hb/last_bp.md5 2>/dev/null")" != "$bpsum" ]]; then
-        echo "== BlackParrot image changed: reloading the bitstream"
+        echo "== NBF changed: reloading the bitstream"
         do_load >/dev/null
         ssh "$BOARD" "echo $bpsum > ~/hb/last_bp.md5"
     fi
@@ -122,6 +124,7 @@ do_run() {
     rc=${PIPESTATUS[0]}
     set -e
     echo "== rc=$rc, $(printf '%.2f' "$(echo "$(date +%s.%N) - $start" | bc)")s wall" | tee -a "$LOG"
+    [[ $rc -eq 0 ]] || ssh "$BOARD" "rm -f ~/hb/last_bp.md5"
     [[ $rc -eq 0 ]] && grep -q "BSG PASS" "$LOG"
 }
 

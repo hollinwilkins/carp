@@ -977,3 +977,38 @@ unchanged worker loop as a cuda-lite kernel on the cell's 4×2 tile group.
 - The cross-cell run costs more per item (216 against 139 cycles): every
   item is copied twice more, and the 4 accumulators wait on the bridges.
   Measuring the bridge itself is P4.
+
+### M5: carp_yield, code layout and stale tile programs
+
+**B18. kvg is 3–10% slower when libc moves in the I-cache** (2026-12-27,
+`tests/kvg` on shapes-16-256 with the sweep configs, compared with
+`build/kvg/sweep/shapes-16-256.txt`).
+- `carp_yield` (cee2177) added 0x1e0 bytes of assembly to `carp_main.c`'s
+  `.text`. Every function below 0xaf00 kept its address. `memcpy`,
+  `memset`, `ceilf`, `fmaxf` and `fminf` moved up by 0x1e0, and kvg got
+  about 10% slower in every config (D2F2 w1: 133.6M → 147M cycles).
+- Moving the assembly to its own section, `.text.carp_deep`, puts it after
+  libc: `bsg_link.ld` puts `*(.text)` before `*(.text.*)`. libc then sits
+  0x30 below its M3 address, because the old 0x30-byte `carp_deep_call`
+  left `.text`. kvg runs 1.8–3.2% slower than M3.
+- Padding `.text` back by 0x30 bytes, a scratch experiment not kept, gives
+  M3's layout exactly. kvg is then within ±0.5% of M3 in all 19 configs. So
+  the whole slowdown is code placement: the tile I-cache is 4 KB, and the
+  hot code is about 0xb000 bytes.
+- Decision: keep `.text.carp_deep` and add no padding. A pad would only fit
+  this binary. Compare kvg variants built from the same carp runtime, and
+  treat differences of a few percent between builds as layout noise unless
+  a layout-matched build confirms them.
+
+**Tiles run a stale program unless the bitstream is reloaded.** This is
+B12's BlackParrot problem, seen in the tiles. `hb-board.sh` reloaded only
+when the BlackParrot image changed. Two kvg builds that differed only in
+tile code, run back to back, gave "draw: scratch overflow": first in the
+last config, then in the first config of every later run, whichever of the
+two builds ran. After `hb-board.sh load` the same build passed. Tile code
+and data are fetched through the manycore's caches, which presumably keep
+lines across `ps.cpp`'s reset (not traced in RTL). `hb-board.sh run` now
+reloads whenever the NBF's md5 changes, since the NBF holds both programs,
+and after any failed run. The M3 sweep and the regressions before this ran
+after BlackParrot-image changes, which forced a reload, so they are
+unaffected.
