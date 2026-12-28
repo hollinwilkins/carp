@@ -603,3 +603,107 @@ Observations:
 - Verilator (N = 200) gives the same functional behaviour; its wall-clock
   timestamps are meaningless.
 - A cycle-level breakdown is still to do (Verilator waveform or trace).
+
+### B2–B10. M1 microbenchmarks (2026-12-27)
+
+All on the KV260, manycore at 20 MHz, timed with the marker packets of B1.
+The harness is new:
+- `bench/manycore/common/bench.h` and `bench.mk` give every benchmark the same markers and build.
+- `scripts/hb-bench-run.sh PROG [VAR=VALUE]` builds the program, runs it on the board, and prints cycles per operation, with phase names from `PROG/phases.tsv`.
+
+The design these feed is [milestone1.md](planning/milestone1.md).
+
+**B2. Primitive latency from tile (0,0)** (`prim_latency`, M1-I1/I2/I5). Every number is a chain of 20,000 dependent operations, so it includes about 3 cycles of loop:
+
+| Operation | Bank 0 (north x0) | Bank 1 (north x1) | Bank 2 (south x0) | Bank 3 (south x1) |
+|---|---|---|---|---|
+| DRAM load, vcache hit | 9.98 | 11.98 | 11.98 | 13.98 |
+| `amoadd` (next address depends on the result) | 13.98 | 15.98 | 15.98 | 17.98 |
+| DRAM load, vcache miss | 40.15 | 42.19 | 42.19 | 44.21 |
+| store + `fence` | 12.98 | 14.99 | 14.99 | 16.99 |
+
+| Other | Cycles |
+|---|---|
+| Local load chain (the loop's own cost) | 2.92 |
+| Remote load chain into tile (1,0) / (1,1) | 8.99 / 10.98 |
+| `fence` with nothing outstanding | 2.98 |
+
+Findings:
+- **The DRAM-to-bank mapping is as read from the source** (`bsg_manycore_dram_hash_function.sv`, IPOLY off): bank = (address >> 5) & 3. The latencies grow by 2 cycles per extra hop exactly as the bank's position predicts.
+- An `amoadd` costs 4 cycles more than a load. A vcache miss to DDR adds about 30 cycles, because DDR is fast next to a 20 MHz fabric.
+
+**B3. Store ordering** (`prim_order`, M1-I3). 100,000 rounds each of "value, then flag, no fence":
+- with the value in the consumer's own memory (the same destination as the flag): **0 stale reads**;
+- with the value in DRAM bank 3, the most adverse path (3 hops from the producer, 1 hop from the consumer): also **0 stale reads**.
+
+With a fence the round costs 49 cycles instead of 35. Same-destination order follows from dimension-ordered routing. The DRAM case is only observed, not guaranteed, so the queues keep their fences.
+
+**B4. Instruction-cache miss** (`prim_icache`, M1-I4):
+- straight-line code that fits runs at 1.01 cycles per instruction;
+- 8 KB of straight-line code runs at 5.27;
+- so **a line miss costs about 17 cycles** when the line is in a vcache.
+
+Refilling a whole 4 KB instruction cache costs about 4,400 cycles. That's the worst case for a worker switching to a stage whose code isn't cached.
+
+**B5. Q1, the tile-memory ring** (`q_ring`, M1-I6). Producer (0,0) to consumer (1,0), 65,536 items; the checksums are right:
+
+| Batch k | 1 | 4 | 16 | 64 |
+|---|---|---|---|---|
+| No fence before tail (cycles/item) | 35.98 | 17.99 | 13.50 | 12.38 |
+| Fence before tail | 38.00 | 18.49 | 13.62 | 12.41 |
+
+**B6. Q2, lanes** (`q_lanes`): 3 producers into 1 consumer run at **7.25 cycles/item**, a single producer at 13.43. The consumer's local reads are the limit.
+
+**B7. Q3, the DRAM many-to-many queue** (`q_mpmc`). 2 producers and 2 consumers; aggregate cycles per item; checksums right:
+
+| Batch k | 1 | 4 | 16 |
+|---|---|---|---|
+| Loads one at a time (first version) | 53.1 | 28.2 | 22.1 |
+| Loads four at a time (current) | 54.5 | 18.2 | **12.2** |
+
+**B8. Q4, the work counter** (`q_count`). 4 tiles, 65,536 items, cycles per item:
+
+| Chunk K | 1 | 4 | 16 | 64 | 256 | static split |
+|---|---|---|---|---|---|---|
+| Work W = 1 | 10.72 | 4.74 | 3.24 | 2.87 | 2.78 | 2.74 |
+| Work W = 16 | 25.74 | 19.74 | 18.25 | 17.88 | 17.78 | 17.74 |
+
+K = 16 is within 0.5 cycles per item of a static split.
+
+**B9. Progress and state** (`deadlock`, `park_cost`, `scan_lookback`, M1-I8/I9/I10):
+- **Deadlock reproduced, and removed by the rules.** Graph: source A (3 instances) → a 16-slot queue → sink B, on 3 workers, with a watchdog tile.
+  - Rules on (A reserves its bound of 16 and never waits): completes with the right sum.
+  - Rules off (A pushes 32 items per step and waits for space): all three workers claim A, fill the queue and wait. B's count stays at **0** and the watchdog reports the deadlock.
+  - The "rules on" time in that benchmark is the watchdog's polling interval, not a speed measurement.
+- **Parking a stage's state:**
+
+  | State size | 16 B | 64 B | 256 B | 1 KB |
+  |---|---|---|---|---|
+  | DRAM → tile (cycles) | 32 | 88 | 320 | 1232 |
+  | Tile → DRAM (cycles) | 36 | 77 | 235 | 859 |
+
+- **Decoupled look-back scan:** correct with 1, 2, 3 and 4 workers, at 31.3, 18.6, 14.9 and 13.0 cycles per element.
+
+**B10. G1 on the M1 runtime** (`tests/g1`, M1 P5; the graph is in [milestone1.md 4.5](planning/milestone1.md#45-the-test-graph-g1)). The graph is source → expand ×2 → bin ×2 → accumulate ×4: 4,096 ids become 14,378 sub-items. Every run matches a sequential reference.
+
+| Workers | Streaming (cycles/sub-item) | Bulk (cycles/sub-item) |
+|---|---|---|
+| 1 | 452 | 453 |
+| 2 | 230 | 243 |
+| 3 | 151 | 221 |
+| 4 | **110** | 199 |
+
+| Queue | src→exp | exp→bin | bin→acc (each of 4) |
+|---|---|---|---|
+| Capacity, streaming | 64 | 128 | 64 |
+| Peak use, streaming | 16–64 | 16–126 | 8–23 |
+| Capacity, bulk (worst case) | 4,096 | 32,768 | 32,768 |
+| Peak use, bulk | 4,096 | 14,394 | ~3,600 |
+
+Streaming uses **about 100× less queue memory** than bulk and is 1.8× faster with 4 workers.
+
+How the runtime got there:
+- The first version ran at 165 cycles per sub-item (4 workers).
+- Caching each stage's static descriptor in tile memory gave 140.
+- Preferring full input batches in a first scan, while still taking any work in a second scan, gave 110.
+- Most of the remaining cost is three DRAM-queue hops per sub-item (about 12–20 cycles each with batching) plus the scheduler's scan, which reads remote flags.
