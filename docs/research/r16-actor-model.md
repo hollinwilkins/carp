@@ -64,7 +64,9 @@
 - **Work pulling = geoms taking tickets.** Akka's reliable delivery has a WorkPullingProducerController, where workers ask for work ([reliable delivery](https://doc.akka.io/libraries/akka-core/current/typed/reliable-delivery.html); marked "may change"). carp's geoms pull from the counter.
 - **`batch`, which folds elements under backpressure, is close to the monoid join.** `batch` folds incoming elements with a seed and an aggregate function while downstream backpressures, and backpressures itself once full ([batch](https://doc.akka.io/libraries/akka-core/current/stream/operators/Source-or-Flow/batch.html)). R15's monoid join folds runs of tickets with an associative operation. The difference: `batch` folds whatever has arrived, and the join folds in ticket order.
 
-So carp has reinvented a fair part of Akka's routing and Streams vocabulary. Giving those pieces Akka's names and making them first-class would make graphs shorter and choices explicit. The pieces themselves are not new.
+So carp has reinvented a fair part of Akka's routing and Streams vocabulary. Making those pieces first-class would make graphs shorter and choices explicit. The pieces themselves are not new.
+
+*Decision (owner, 2026-12-28):* carp keeps its own names (stage, queue, pop/emit, cjoin and the rest). Akka's names are used here only for comparison. A new first-class piece taken from Akka gets a carp-style name.
 
 ## What to take
 
