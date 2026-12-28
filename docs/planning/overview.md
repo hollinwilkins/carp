@@ -1,6 +1,6 @@
 # carp plan: overview
 
-Status: M1–M5 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on carp, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one carp graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `carp_yield`, byte-identical on x86, on the board and across four cells. After M5, ordered queues ([R15](../research/r15-ordered-queues.md), *from user*): tickets, a chunk pool and monoid/concatenation joins in carp.h; kvg2 on them is byte-identical and up to 25% faster when paths are uneven, and splitting long paths into blocks of curves (step 4) takes another 10% off. A CPU runtime for testing ([bringup.md](../bringup.md) B27, *from user*): x86 `carp_run` runs the worker loop and the tiles' queues on threads, with a deadlock watchdog and random interleavings (`scripts/carp-cpu-test.sh`). Next: larger scenes across cells on a cloud instance (*from user*, R12).
+Status: M1–M6 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on carp, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one carp graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `carp_yield`, byte-identical on x86, on the board and across four cells. After M5, ordered queues ([R15](../research/r15-ordered-queues.md), *from user*): tickets, a chunk pool and monoid/concatenation joins in carp.h; kvg2 on them is byte-identical and up to 25% faster when paths are uneven, and splitting long paths into blocks of curves (step 4) takes another 10% off. A CPU runtime for testing ([bringup.md](../bringup.md) B27, *from user*): x86 `carp_run` runs the worker loop and the tiles' queues on threads, with a deadlock watchdog and random interleavings (`scripts/carp-cpu-test.sh`). M6 ([milestone6.md](milestone6.md), *from user*): every stage is written in blocking style, a loop whose `carp_pop` and `carp_emit` wait, run as a coroutine over the same scheduler; step functions and `carp_deep_call` are gone from the API. Next: larger scenes across cells on a cloud instance (*from user*, R12).
 
 **Provenance and status labels used in this plan**
 
@@ -102,6 +102,10 @@ Left for later, from the earlier outline (*from user:* hardware changes are opti
 ### 3.5 M5: koivg's draw step as a carp pipeline
 
 *From user* (2026-12-27), on M3: "So this is just to get something rendering?" M3's draw stage does flatten, tile, sort and strips for a whole draw in one step. M5 splits it at koivg's largest buffer, the tiles: `geom` (flatten and tile walk) sends tile records by row band to `band` stages (sort, strips, blend, encode). Flattening runs koivg's code unchanged and stops when its line window fills through `carp_yield`, context save/restore on the instance's DRAM stack ([R14](../research/r14-draw-stage-split.md)). Design: [milestone5.md](milestone5.md).
+
+### 3.6 M6: stages in blocking style
+
+*From user* (2026-12-28): "Definitely switch to blocking style away from the state monads. This is much easier code to read and maintain." Each stage is a plain loop; `carp_pop` waits for input and returns 0 at end of stream, `carp_emit` waits for room. Underneath, a stage is a coroutine that a step resumes until it waits, on a DRAM stack by default, so the worker loop, the queues and R4's guarantee are unchanged. Design and measurements: [milestone6.md](milestone6.md).
 
 ## 4. Decisions this plan starts from
 

@@ -1536,3 +1536,61 @@ and the include.
     was off): g1_carp passes, with cycles/item within 1% of its last run
     (w=1 520.35 against 520.34). kvg2 with ORDER=1 and CURVES=16 on
     shapes-16-256 passes all 16 configs with bad_rows=0 and errors=0.
+
+#### B30. Stages in blocking style (M6, *from user*)
+
+(2026-12-28, [milestone6.md](planning/milestone6.md); board logs
+`logs/hb-board-{g1_carp,order,yield,switch,kvg,kvg2}.*-20261228-14*` and
+`-15*`; baselines from a worktree at 9a730c1, run the same day.) Every
+stage is now `void f(State *, carp_io *)`, a coroutine: `carp_pop` waits
+for input and returns 0 at end of stream, `carp_emit` waits for room.
+- **The runtime made step functions slower first, through the I-cache.**
+  The first M6 runtime was ~4.7 KB of hot code ahead of the stages. The
+  step version of tests/order then ran scan w=1 in 1.41M cycles against
+  0.98M at 9a730c1: `s_scan` sat on the worker loop's sets (`nm -S -n`,
+  addresses mod 4096). One copy of `carp_mpmc_try_pop` and of the commit,
+  the cold paths in `.text.carp_cold`, and `carp__coro_switch` moved from
+  `.text.carp_deep` (after libc, where it shared sets with the worker
+  loop) into `.text` brought blocking order to 0.90M at w=1. B18's lesson
+  again: the hot set must fit in 4 KB, and code after libc isn't
+  automatically out of the way.
+- **A switch costs ~190 cycles more than a step** (`tests/switch`: 404
+  against 214), after both coroutine modes moved to one register switch
+  that keeps the worker's registers in DMEM and loads the stage's
+  `carp_coro` in one round trip. Before, a resume through
+  `carp_deep_call` saved the worker's registers in DRAM too: 636 cycles.
+- **DMEM mode is slower than DRAM mode** in every streaming run: 752
+  cycles a switch, because the live stack is copied out at every wait
+  (and in when another stage used the area). The default is DRAM mode
+  (`CARP_CORO_DMEM` 0); see milestone6.md section 6 for the user's
+  scratchpad question.
+- **Refill** (commit and re-reserve in place when a reservation fills)
+  cut g1_carp's streaming steps from ~3,000 to ~800: stream w=1 355.77
+  cycles per item against 520.35 for step style.
+- **Locals in DRAM.** kvg2's band runs all its code on its DRAM stack
+  now, encode included. The memo's `memcpy(bits, p, 12)` compiled to 12
+  byte loads from DRAM plus 12 byte stores and 3 word loads on the stack;
+  with `fbits()` per word, `#pragma GCC unroll` on the 3- and 4-channel
+  loops and the row mask computed instead of stored, the per-pixel loop
+  has no stack access (objdump). kvg2 then went from 10–22% slower than
+  step style to 5–8% slower than step style with the same fix.
+- **End of stream:** `carp_pop` treats a closed input as exhausted only
+  when `head == tail` (a refund from another consumer's over-claim may be
+  in flight), so two consumers can't each see the queue empty because of
+  the other's overshoot. Found by reading the Q3 counters, not by a
+  failure.
+- **Removed:** `carp_deep_call` (tile assembly, host versions, the plugin's
+  `deep` call-graph lines). The plugin now rejects
+  `carp_status f(...)` stages. `carp_step_fn` stays internal for the
+  bridges and M1's hand-written tests (tests/g1 still builds and runs).
+- **Checked:** `scripts/carp-cpu-test.sh` (SEEDS=3 and 4) passes for
+  order, g1_carp, yield, kvg, kvg2, kvg2-order and switch;
+  `KVG2_CURVES=8` passes jittered on x86; `tests/plugin/run.sh` passes;
+  every program passes on the board.
+- **Across cells** (simulator, pod X2Y2, `-DN_IDS=256 -DG1_SPREAD=1`,
+  accumulators in cells 1–3): g1_carp stream w=4 passes at 137.49 cycles
+  per item in 173 steps, against 215.9 in 992 steps for step style (table
+  above). The host phase passes too (`errors=0`; its cycle count reads 0
+  in the simulator, so no number). Bulk mode is left out: it refuses
+  queues between cells by design (`carp_run: bulk mode can't run queues
+  between cells`).
