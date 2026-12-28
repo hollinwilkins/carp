@@ -41,7 +41,7 @@ Done when:
 |---|---|---|
 | P1 carp on one cell of the simulator: the `hb` host backend | Done ([bringup.md B17](../bringup.md#b17-carp-on-the-simulator-one-cell-then-four)) | `carp/host/hb/`, `carp/device/carp_main.c` (`CARP_CUDA`), `carpcc --hb` |
 | P2 cells: `carp_place`, per-cell descriptors, bridge queues; G1 across cells | Done (4 cells; B17) | `carp/`, `tests/g1_carp/` |
-| P3 koivg across cells, bit-exact | Planned | `tests/kvg/` |
+| P3 koivg across cells, bit-exact | Done with M5's graph (`tests/kvg2`): 4 cells, PNG identical ([B23](../bringup.md)). M3's graph across cells was stopped after 3.5 h of simulation | `tests/kvg/`, `tests/kvg2/` |
 | P4 measurements: sim speed with all tiles busy, bridge queue costs, D/F per cell | Planned | `tests/multicell/`, `bringup.md` |
 | P5 *(tentative)* `carp_yield` | Planned | `carp/device/` |
 | P6 write-up | Planned | `docs/` |
@@ -119,5 +119,5 @@ producers -> q_p (DRAM, cell p) -> send ==ring==> recv -> q (DRAM, cell C) -> co
 | ID | Question | Status |
 |---|---|---|
 | M4-Q1 | Does carp's device runtime fit cuda-lite's start-up and DMEM layout? | Resolved (P1): yes. The worker, unchanged, is a cuda-lite kernel; DMEM data ends at 0xa80 with the 1 KB bridge arena |
-| M4-Q2 | Are 112-word rings enough for koivg's strip traffic? | Open; P3 |
+| M4-Q2 | Are 112-word rings enough for koivg's strip traffic? | Resolved for tile records: kvg2 across 4 cells runs through 6 rings with no stall ([B23](../bringup.md)) |
 | M4-Q3 | Rings are spread round robin over a cell's tiles. Does the placement matter? | Tentative; P4 |

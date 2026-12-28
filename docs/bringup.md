@@ -1190,3 +1190,32 @@ shapes-256-256: 311 draws, 7,003 lines; `-DKVG2_L=`; logs
 - Longer paths yield more: shapes-1024-512 yields 709 times at *L* = 32.
   The window bounds geom's memory however long a path is, where M3's
   flatten needs room for a whole path's lines.
+
+**B23. koivg across four cells in simulation** (2026-12-27,
+`pod_X2Y2_ruche_X4Y2_hbm`, `tests/kvg2` with `-DKVG_SPREAD=1
+-DKVG_CONFIGS=2`; log `build/kvg2/mc/run1-exec.log`).
+- The config is G = 2, F = 3, with 4 workers per cell. Both geom instances
+  are in cell 0, and band *f* is in cell 1 + *f*. Every geom → band queue
+  crosses cells: 6 send/recv bridges, 2 recvs in each band's cell.
+- The scene is shapes-16 at 64×64: 21 draws, 335 lines, 577 tiles.
+- **Byte-identical**: every row matches, and the PNG printed by the
+  simulation is identical to koivg's reference
+  (`build/kvg2/mc/shapes-16-64.cells4.png`).
+- 3.35M manycore cycles, 457 steps, 5 yields. On the board, one cell, G1 F3
+  w4 takes 3.94M.
+- The run took 2,036 s in all, about 1.8K simulated cycles per second with
+  16 busy tiles. Peak memory was 8.2 GB, with no swap.
+- **M3's graph across cells was stopped after 3.5 hours** (`tests/kvg`,
+  shapes-16 at 128×128, D2 F3, 8 workers per cell, built before B19's
+  `fmin.s`/`fmax.s`). The same scene on the board needs about 17M cycles in
+  one cell. At the roughly 1K cycles/s that 32 busy tiles allowed, the run
+  needed about 5.5 hours. kvg2 runs the same bridges and the same koivg
+  code, so it replaced this run as the koivg check across cells.
+- **Simulator output was fully buffered.** `execution.mk` pipes `simsc`
+  into `tee`, so stdout is a pipe, and nothing appeared until the run
+  ended. That is why the stopped run showed no progress. `hb-multicell.sh`
+  now runs make under `stdbuf -oL -eL`, so host lines show as they are
+  printed. The tiles themselves print nothing during a run.
+- DRAMSim3's `dramsim3epoch.json` doesn't measure progress either. It
+  covers 8 channels that saw almost no traffic, even while the program
+  loaded.

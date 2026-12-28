@@ -1,6 +1,6 @@
 # Milestone 5: koivg's draw step as a carp pipeline
 
-Status: **P1–P3 done; P4 (cells) next** (2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **P1–P4 done** (2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -40,7 +40,7 @@ Done when:
 | P1 `carp_yield` in the runtime, with a test | Done (cee2177, bb2f430) | `carp/device/`, `tests/yield/` |
 | P2 the line sink hook; `geom` and `band` on x86, bit-exact | Done (dbae5ba) | `tools/kvg/extract.py`, `tests/kvg2/` |
 | P3 on the board: M3's scene set, streaming and bulk | Done for shapes-16-256, shapes-256-256 and shapes-1024-512 ([bringup.md B19, B21, B22](../bringup.md)) | `tests/kvg2/`, `scripts/kvg-sweep.sh` |
-| P4 across cells in the simulator | Planned | `carpcc --hb` |
+| P4 across cells in the simulator | Done: G2 F3 on 4 cells, byte-identical, PNG identical ([B23](../bringup.md)) | `carpcc --hb` |
 | P5 write-up | Planned | `docs/` |
 
 - **P1.** `carp_yield()` and the resume path on the tiles, x86 (a no-op for `carp_run_host`: see 4.2) and BlackParrot. Test: a stage whose step loops emitting numbers and yields every *k*, checked against a sequential reference on the board, with 1–4 workers, so a resumed step runs on a different tile.
