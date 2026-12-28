@@ -68,6 +68,29 @@ int main(int argc, char **argv) {
         uint64_t c1 = carp_bp_cycles();
         line("fan-out to 4 tiles and wait", c1 - c0, N);
     }
+    {
+        // DRAM through the vcache window: read tile 0's pattern, write one back
+        uint32_t buf[256];
+        uint64_t c0 = carp_bp_cycles();
+        carp_bp_dram_read(0x81800000u, buf, 256);
+        uint64_t c1 = carp_bp_cycles();
+        int miss = 0;
+        for (int i = 0; i < 256; i++) miss += buf[i] != (uint32_t)(i * 0x01010101 + 7);
+        line("DRAM window load", c1 - c0, 256);
+        carp_bp_puts("  mismatches: "); carp_bp_putu(miss); bp_cprint('\n');
+        for (int i = 0; i < 256; i++) buf[i] = ~(uint32_t)i;
+        c0 = carp_bp_cycles();
+        carp_bp_dram_write(0x81800400u, buf, 256);
+        carp_bp_fence();
+        c1 = carp_bp_cycles();
+        line("DRAM window store", c1 - c0, 256);
+        seq++;
+        carp_bp_store(0, 0, PING, seq | 0x40000000);
+        carp_bp_wait_eq(0, 0, PONG, seq | 0x40000000);
+        uint32_t tbad = carp_bp_load(0, 0, CARP_MBOX + 12);
+        carp_bp_puts("  tile 0 mismatches: "); carp_bp_putu(tbad); bp_cprint('\n');
+        bad += miss + tbad;
+    }
     carp_bp_puts(bad ? "bp_mmio: FAIL\n" : "bp_mmio: PASS\n");
     bp_finish(bad ? 1 : 0);
 }

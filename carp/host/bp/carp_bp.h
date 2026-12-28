@@ -41,6 +41,30 @@ static inline volatile uint32_t *carp_bp_tile_ptr(int x, int y, uint32_t local) 
     return (volatile uint32_t *)(uintptr_t)a;
 }
 
+// A pointer to the word at manycore DRAM address `eva` (bit 31 set, e.g. the
+// carp heap at 0x81800000), through the vcache window: top bits 0b10, word
+// EPA in bits [2, 29), vcache x in [29, 36), and bit 36 selecting the south
+// vcache row (bp_me_manycore_mmio.sv:149-155). The EPA and vcache follow the
+// tiles' own hash with IPOLY off (bsg_manycore_dram_hash_function.sv): bit 5
+// picks the column, bit 6 north (0) or south (1), and the word EPA is
+// {eva[30:7], eva[4:2]}. Loads and stores go to the same vcache lines the
+// tiles use, so they are coherent with the tiles; BlackParrot's own caches
+// are not involved.
+static inline volatile uint32_t *carp_bp_dram_ptr(uint32_t eva) {
+    uint64_t epa = ((uint64_t)((eva >> 7) & 0xffffffu) << 3) | ((eva >> 2) & 7u);
+    uint64_t a = (2ull << 38)
+               | ((uint64_t)((eva >> 6) & 1u) << 36)
+               | ((uint64_t)(CARP_BP_ORIGIN_X + ((eva >> 5) & 1u)) << 29)
+               | (epa << 2);
+    return (volatile uint32_t *)(uintptr_t)a;
+}
+static inline void carp_bp_dram_write(uint32_t eva, const uint32_t *src, uint32_t words) {
+    for (uint32_t i = 0; i < words; i++) *carp_bp_dram_ptr(eva + 4 * i) = src[i];
+}
+static inline void carp_bp_dram_read(uint32_t eva, uint32_t *dst, uint32_t words) {
+    for (uint32_t i = 0; i < words; i++) dst[i] = *carp_bp_dram_ptr(eva + 4 * i);
+}
+
 static inline void carp_bp_store(int x, int y, uint32_t local, uint32_t v) {
     *carp_bp_tile_ptr(x, y, local) = v;
 }
