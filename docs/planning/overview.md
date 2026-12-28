@@ -1,0 +1,197 @@
+# carp plan: overview
+
+Status: planned, not started. M1 is designed ([milestone1.md](milestone1.md)). M2–M4 are outlined here and are designed at their check-ins.
+
+**Provenance and status labels used in this plan**
+
+- *From user*: decided by the project owner.
+- *From Claude*: proposed and decided by Claude. *From user:* Claude makes the decisions the milestones need along the way and reports them at the end. So these are decisions, not proposals, but the owner may revisit any of them.
+- *From the PhD thread*: from the Mac-side PhD thread's reviews. Not decided unless also marked *from user*.
+- *From research*: measured or documented in a research document; the document is linked.
+- *Assumed* / *tentative* / *open*: we are proceeding on it but might change our minds / a leaning, not yet agreed / not decided.
+
+## Contents
+
+- [1. What carp is](#1-what-carp-is)
+- [2. How the work proceeds](#2-how-the-work-proceeds)
+- [3. Milestones](#3-milestones)
+  - [3.1 M1: the runtime in C, and microbenchmarks](#31-m1-the-runtime-in-c-and-microbenchmarks)
+  - [3.2 M2: carp, the graph API and its compiler plugin](#32-m2-carp-the-graph-api-and-its-compiler-plugin)
+  - [3.3 M3: koivg's stages on carp](#33-m3-koivgs-stages-on-carp)
+  - [3.4 M4: optional hardware and scale](#34-m4-optional-hardware-and-scale)
+- [4. Decisions this plan starts from](#4-decisions-this-plan-starts-from)
+- [5. Design shared by all milestones](#5-design-shared-by-all-milestones)
+  - [5.1 The machine](#51-the-machine)
+  - [5.2 Graph execution in one paragraph](#52-graph-execution-in-one-paragraph)
+  - [5.3 Repository layout](#53-repository-layout)
+  - [5.4 How we measure](#54-how-we-measure)
+- [6. Open questions](#6-open-questions)
+- [Appendix A. Research documents](#appendix-a-research-documents)
+- [Appendix B. Measurements so far](#appendix-b-measurements-so-far)
+
+## 1. What carp is
+
+*From user:* **carp** is a programming system for HammerBlade in which a program is a **graph of stages connected by bounded queues**, scheduled on the device. It's inspired by GRAMPS ([R7](../research/r7-related-work.md#pipelines-with-bounded-queues)). The goals:
+
+- **Bounded memory:** large vector-graphics scenes render without allocating every intermediate buffer for the worst case, as GPU renderers such as koivg do today ([R6](../research/r6-koivg-anatomy.md#overflow-how-memory-is-sized-today)). Data stays in on-chip memory when it can and spills to DRAM when it must.
+- **Easier programs:** stages, queues and sort/join stages replace hand-managed buffers and launch sequences.
+- **Scheduling on the device,** with quick per-frame readback.
+- **A stated forward-progress guarantee.** *From user:* it's required for the thesis and the algorithms built on carp ([R4](../research/r4-forward-progress.md)).
+
+*From user:* the work is part of a PhD on GPU and manycore scheduling, positioned as "SPMD extended with structure and communication between workers". The end goal is **koivg's 2D rendering pipeline running as a carp graph on HammerBlade**, written out as a PNG.
+
+*From user:* carp is graph-only. There is no GPU-style kernel model (workgroups, barriers, shared memory, subgroups), because it doesn't fit tiles with 4 KB of memory and would be extra work for no research value.
+
+## 2. How the work proceeds
+
+*From user:*
+
+1. Each milestone has its own document, `milestone{n}.md` in this folder.
+2. Milestones are done one at a time, in order.
+3. Before a milestone starts, its open questions and the research it needs are identified, and its document is brought up to date.
+4. Research results go in `docs/research/*.md`.
+5. Claude works through all the milestones, makes the decisions they need, and reports the decisions at the end.
+
+## 3. Milestones
+
+![Milestones M1 to M4 in order; M4 is optional](img/overview-milestones.svg)
+
+*From Claude* (the owner asked Claude to choose the order): measure first, then design the API around the measurements, then port the real workload.
+
+### 3.1 M1: the runtime in C, and microbenchmarks
+
+Write the device runtime as a plain C library for the tiles, with no compiler work:
+- persistent workers;
+- the queue designs from [R5](../research/r5-queues.md);
+- a scheduler that follows the progress rules in [R4](../research/r4-forward-progress.md#rules).
+
+Measure the costs the API design depends on, reproduce the bounded-queue deadlock and show the rules remove it, and run a small hand-written graph on the board. BlackParrot takes over as host at the end of M1.
+
+Done when: the microbenchmarks have numbers on the board, and a three-stage hand-written graph runs correctly on the board with 1–4 worker tiles and with BlackParrot as host. Design: [milestone1.md](milestone1.md).
+
+### 3.2 M2: carp, the graph API and its compiler plugin
+
+*From user:* a plain C library with **single-source programs**: one C file holds the host code (the graph) and the stage code (the tiles). The source is compiled by a **new Clang plugin built on koicc's architecture**, not by koicc itself, and the plugin comes in M2.
+
+Stages are `State` + `step` functions ([R4](../research/r4-forward-progress.md#stages-as-state-and-step)). The host builds the graph and runs it. Queues, reserve/commit, yield, spill, and the number of resident tiles are part of the API.
+
+Done when: M1's hand-written graph is rewritten as a single carp source file and gives the same results. Not designed yet: designed at the M2 check-in.
+
+### 3.3 M3: koivg's stages on carp
+
+*From user:*
+- copy koivg into this project;
+- port its stages to carp, starting from **koivg's CPU backend** (serial C per stage, closer to what a tile runs than the GPU kernels);
+- render a scene to a PNG.
+
+The baseline, also *from user*:
+- the **same stages in bulk mode** on the board: one stage at a time over full worst-case buffers, as koivg works on GPUs today;
+- **koivg's buffer high-water marks on the RTX 2080** as the external memory reference.
+
+The CPU backend's output is the image reference. The sort/join strategy ([R4-Q2](../research/r4-forward-progress.md#open-questions)) is chosen here.
+
+Done when: a koivg scene renders on the board through carp and matches the CPU backend's image, and memory use is reported against both baselines. Not designed yet.
+
+### 3.4 M4: optional hardware and scale
+
+*From user:* hardware changes are allowed but optional, as optional features of carp. A software baseline is always required, and hardware queues come only if the software version is too slow. Candidates:
+- larger simulated machines (a 16 × 8 Cell, research item R8);
+- a bigger board configuration (R9);
+- hardware queue or atomic features ([R5-Q3](../research/r5-queues.md#open-questions));
+- frame-level graph control by BlackParrot (*from user:* "not a requirement for the first pass");
+- koicc-style lowering of `carp_yield()`.
+
+Not designed yet.
+
+## 4. Decisions this plan starts from
+
+| Topic | Decision | Source |
+|---|---|---|
+| Programming model | Graph of stages with bounded queues, GRAMPS as inspiration; graph-only, no GPU kernel model | *From user* |
+| Name | carp (library prefix `carp_`) | *From user* |
+| Source files | Single C source for host and stages; a new Clang plugin on koicc's architecture (in M2); a plain C library | *From user* |
+| Host | BlackParrot (RV64) is the host; the ARM only runs whole programs (loads, starts, collects output). During M1 the ARM drives the tiles until BlackParrot takes over. | *From user*; M1 order *from Claude* |
+| Topology | The host can change the graph's topology. Frame-level control by BlackParrot is deferred. Cell-level topology is managed by a tile on the Cell. | *From user* |
+| Forward progress | A stated, proven guarantee is required | *From user* |
+| Residency | Must run with fewer resident tiles than stages; the resident count is a setting | *From user* (via the PhD thread) |
+| Binning | Bin as early in the pipeline as possible | *From user* (via the PhD thread) |
+| Spilling | Spill to DRAM, keep data on chip when possible | *From user* |
+| Workload | koivg, our own copy, ported from its CPU backend; its CPU backend kept as the port source and image reference; hybrid backend removed | *From user* |
+| Output | PNG | *From user* |
+| Baseline | Bulk mode on the board, plus RTX 2080 high-water marks | *From user* |
+| Hardware | KV260 and Verilator simulation only | *From user* |
+| Hardware changes | Optional carp features; software baseline required first | *From user* |
+| Benchmarks | Microbenchmarks first, to develop the APIs; benchmark suites later | *From user* |
+| Upstream code | Changes go in `patches/`, never as edits in submodules | *From user* |
+
+## 5. Design shared by all milestones
+
+### 5.1 The machine
+
+![The KV260's FPGA holds a 2 by 2 tile array with four vcaches and BlackParrot; the ARM sends packets in; all vcaches reach the board's DRAM](img/overview-machine.svg)
+
+*From research* ([R3](../research/r3-tile-execution-model.md), [R1](../research/r1-blackparrot-host.md), [bringup.md](../bringup.md)):
+
+| Part | What it gives carp |
+|---|---|
+| 4 tiles (2 × 2), 20 MHz | RV32IMAF cores. **4 KB data memory each,** shared by the stack, globals and on-chip queues. 4 KB instruction cache each, filled from DRAM. |
+| Mesh network | Remote loads and stores to any tile's memory or any vcache. A tile can sleep in `lr.w.aq` until another tile stores to its word: 10 cycles one way. |
+| 4 vcaches, 8 KB each | The only path to DRAM. `amoadd`, `amoswap`, `amoor`; no compare-and-swap. No IPOLY hashing, so data can be placed in a chosen bank. |
+| BlackParrot | The host. Reaches any tile with uncached loads and stores; its DRAM goes through the same vcaches; its own caches aren't coherent with the tiles. |
+| ARM | Linux. Loads programs (NBF), starts the system, collects output. |
+| DRAM | 128 MB of the board's DDR, also mapped by the ARM |
+
+### 5.2 Graph execution in one paragraph
+
+*From Claude* (details in [milestone1.md](milestone1.md)), following [R4](../research/r4-forward-progress.md) and [R5](../research/r5-queues.md):
+- Every tile runs one **worker loop**: pick a runnable stage, reserve its output space, run one `step`, commit, repeat.
+- A stage's `State` lives in DRAM between steps, so any tile can run any stage, and there can be more stages than tiles.
+- Queues are rings in tile memory when one tile consumes them, and rings in DRAM when many do. They spill to DRAM when full.
+- No step ever waits for work that might not be scheduled. That rule, plus room reserved for each step's output, gives the progress guarantee for acyclic graphs. Sorts and joins need the extra rules in [R4](../research/r4-forward-progress.md#where-it-breaks).
+
+### 5.3 Repository layout
+
+*From Claude.* Folders are added when a milestone first needs them.
+
+| Folder | Contents | First used |
+|---|---|---|
+| `carp/device/` | The runtime that runs on tiles: worker loop, queues, scheduler (C) | M1 |
+| `carp/host/` | The host runtime: loading, graph setup, readback, for the ARM and for BlackParrot (C) | M1 |
+| `carp/include/` | Shared headers | M1 |
+| `bench/manycore/` | Microbenchmark programs, one folder each (as `wake_latency`) | M1 (exists) |
+| `tests/` | Programs that check results on the board and in simulation | M1 |
+| `carp/plugin/`, `carp/driver/` | The Clang plugin and compiler driver | M2 |
+| `third_party/koivg/` | Our copy of koivg | M3 |
+| `scripts/` | Build, simulation and board scripts (`hb-sim.sh`, `hb-board.sh`, …) | exists |
+| `patches/` | Patches to upstream submodules | exists |
+
+### 5.4 How we measure
+
+*From research* ([bringup.md, B1](../bringup.md)): the tiles have no cycle counter. Timing uses **marker packets**:
+- a tile stores to a host address at the start and end of a phase;
+- the ARM timestamps each packet with `CLOCK_MONOTONIC` (patch 0001);
+- a phase repeats many times (typically 10⁵), and the result is reported in 20 MHz cycles per operation.
+
+B1 showed this is repeatable to 0.01 cycle. Verilator runs of the same program give exact cycle counts for checking.
+
+## 6. Open questions
+
+None at this level. Each milestone document has its own.
+
+## Appendix A. Research documents
+
+| ID | Document | Topic |
+|---|---|---|
+| R1 | [r1-blackparrot-host.md](../research/r1-blackparrot-host.md) | BlackParrot as the host: address map, shared DRAM, what a host runtime needs |
+| R2 | [r2-koicc-backend.md](../research/r2-koicc-backend.md) | koicc's architecture (the model for carp's plugin in M2) |
+| R3 | [r3-tile-execution-model.md](../research/r3-tile-execution-model.md) | One tile, the memory system, atomics, ordering, CUDA-Lite's launch path |
+| R4 | [r4-forward-progress.md](../research/r4-forward-progress.md) | Forward progress for bounded-queue pipelines; stages as state + step |
+| R5 | [r5-queues.md](../research/r5-queues.md) | Queues without compare-and-swap |
+| R6 | [r6-koivg-anatomy.md](../research/r6-koivg-anatomy.md) | koivg's stages, buffers and overflow handling |
+| R7 | [r7-related-work.md](../research/r7-related-work.md) | Related work (first pass, citations unchecked) |
+
+## Appendix B. Measurements so far
+
+| ID | What | Result | Source |
+|---|---|---|---|
+| B1 | Tile-to-tile wake round trip | 1 hop: 22.99 cycles polling, 20.00 with `lr.w.aq`; 2 hops: 25.00 / 22.00 | [bringup.md](../bringup.md) |

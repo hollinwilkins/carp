@@ -1,5 +1,7 @@
 # R2: koicc internals and where a HammerBlade backend fits
 
+> **Direction changed after this was written (User, 2026-12-27):** carp is graph-only. There is no GPU-style kernel model on HammerBlade, and koicc itself isn't used. carp gets a new Clang plugin built on koicc's architecture ([overview](../planning/overview.md#32-m2-carp-the-graph-api-and-its-compiler-plugin)). The compile-pipeline sections below still describe that architecture. The sections on workgroups, barriers, subgroups and textures no longer apply.
+
 **Status:** complete from source reading (2026-12-27), koicc at `04840f8`.
 **Question:** How does koicc compile and run kernels today? Which parts can a HammerBlade backend reuse, and what must be new?
 **Answer:**

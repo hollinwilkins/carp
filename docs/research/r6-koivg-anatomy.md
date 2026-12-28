@@ -1,5 +1,7 @@
 # R6: koivg's GPU pipeline: stages, buffers and memory
 
+> **Direction changed after this was written (User, 2026-12-27):** koivg's GPU kernels won't run on HammerBlade. Its stages are ported to carp from koivg's **CPU backend**, which is kept in our copy as the port source and the image reference ([overview](../planning/overview.md#33-m3-koivgs-stages-on-carp)). The stage list, buffers and overflow analysis below still hold. The "What HammerBlade needs changed" table no longer applies.
+
 **Status:** first pass from source reading (2026-12-27), koivg as vendored in koicc at `04840f8` (`koicc/dependencies/hw/koivg.h`, about 48.7k lines). Per-stage buffer sizes on real scenes need measuring (M3).
 **Question:** What are the stages of koivg's GPU pipeline, how do they hand data to each other, and where does memory go? What has to change to run it on HammerBlade?
 **Answer:**

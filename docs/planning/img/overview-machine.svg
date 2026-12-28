@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="600" viewBox="0 0 1000 600">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#555"/></marker></defs>
+<rect width="1000" height="600" fill="#ffffff"/>
+<rect x="200" y="15" width="560" height="535" rx="10" fill="none" stroke="#b5b5b5" stroke-width="1.2" stroke-dasharray="4 4"/>
+<text x="210" y="33" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">FPGA (PL), 20 MHz manycore</text>
+<rect x="20" y="220" width="150" height="80" rx="8" fill="#fff4e0" stroke="#d08a1a" stroke-width="1.6"/>
+<text x="95.0" y="248.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">ARM (PS)</text>
+<text x="95.0" y="265.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">Linux, runs</text>
+<text x="95.0" y="282.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">programs</text>
+<rect x="250" y="70" width="200" height="50" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="350.0" y="91.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">vcache</text>
+<text x="350.0" y="108.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">8 KB</text>
+<rect x="510" y="70" width="200" height="50" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="610.0" y="91.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">vcache</text>
+<text x="610.0" y="108.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">8 KB</text>
+<rect x="250" y="155" width="200" height="95" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="350.0" y="190.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Tile (0,0)</text>
+<text x="350.0" y="207.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">4 KB memory</text>
+<text x="350.0" y="224.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">4 KB I-cache</text>
+<rect x="510" y="155" width="200" height="95" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="610.0" y="190.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Tile (1,0)</text>
+<text x="610.0" y="207.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">4 KB memory</text>
+<text x="610.0" y="224.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">4 KB I-cache</text>
+<rect x="250" y="285" width="200" height="95" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="350.0" y="320.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Tile (0,1)</text>
+<text x="350.0" y="337.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">4 KB memory</text>
+<text x="350.0" y="354.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">4 KB I-cache</text>
+<rect x="510" y="285" width="200" height="95" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="610.0" y="320.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Tile (1,1)</text>
+<text x="610.0" y="337.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">4 KB memory</text>
+<text x="610.0" y="354.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">4 KB I-cache</text>
+<rect x="250" y="415" width="200" height="50" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="350.0" y="436.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">vcache</text>
+<text x="350.0" y="453.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">8 KB</text>
+<rect x="510" y="415" width="200" height="50" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="610.0" y="436.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">vcache</text>
+<text x="610.0" y="453.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">8 KB</text>
+<rect x="250" y="485" width="460" height="55" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
+<text x="480.0" y="509.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">BlackParrot (RV64)</text>
+<text x="480.0" y="526.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">host for carp programs</text>
+<rect x="800" y="220" width="180" height="80" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="890.0" y="256.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">DRAM</text>
+<text x="890.0" y="273.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">128 MB of board DDR</text>
+<path d="M 350.0 120 L 350.0 155" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 610.0 120 L 610.0 155" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 350.0 250 L 350.0 285" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 610.0 250 L 610.0 285" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 350.0 380 L 350.0 415" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 610.0 380 L 610.0 415" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 450 202.5 L 510 202.5" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 450 332.5 L 510 332.5" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 350.0 465 L 350 485" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 610.0 465 L 610 485" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 170 260.0 L 215 260 L 215 202 L 250 202.5" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="232.5" y="196.25" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" fill="#333" text-anchor="middle">packets</text>
+<path d="M 610.0 70 L 610 50" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 350.0 70 L 350 50 L 890 50 L 890 220" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 710 440.0 L 890 440" fill="none" stroke="#777" stroke-width="2.2"/>
+<path d="M 250 440.0 L 232 440 L 232 570 L 890 570 L 890 300" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+</svg>
