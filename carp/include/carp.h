@@ -22,6 +22,8 @@
 #endif
 
 typedef uint32_t carp_dptr;    // a manycore address (DRAM or tile memory)
+#define CARP_DEEP_CTX_BYTES 216u
+#define CARP_DEEP_SUSPENDED 0x5a5ec0deu
 
 // A step's status (both sides): CARP_CONTINUE, run me again; CARP_DONE, I'm
 // finished (after flushing on io->final); CARP_BLOCKED, I made no progress
@@ -42,7 +44,12 @@ static inline void *carp_ptr(carp_dptr d) { return (void *)(uintptr_t)d; }
 // device code too deep for DMEM; its locals then live in DRAM, behind the
 // vcache. A stage instance runs on one tile at a time, so one stack per
 // instance is enough. carpcc reports fn's depth (carp-stack.py).
-void carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes);
+// fn(arg) on a DRAM stack of `bytes` (its first CARP_DEEP_CTX_BYTES are a
+// context). Returns 0 when fn returns, 1 when fn called carp_yield(); the
+// next carp_deep_call on the same stack then resumes fn (milestone5.md 4.2).
+// A new stack's first word must not be CARP_DEEP_SUSPENDED (zero it).
+int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes);
+void carp_yield(void);
 #else
 /* ---------------------------------------------------------- BlackParrot */
 typedef enum { CARP_CONTINUE = 0, CARP_DONE = 1, CARP_BLOCKED = 2 } carp_status;
@@ -59,10 +66,8 @@ int carp_room(const carp_io *io, int o);
 // A carp_alloc'd address as a pointer: its host copy, for carp_run_host.
 void *carp_ptr(carp_dptr d);
 // On the host, a plain call (its stack is big enough).
-static inline void carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes) {
-    (void)stack; (void)bytes;
-    fn(arg);
-}
+int carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes);   // carp/host/carp_deep.c
+void carp_yield(void);
 #endif
 
 /* ---------------------------------------------------------- host API

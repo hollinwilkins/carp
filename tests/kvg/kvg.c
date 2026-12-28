@@ -336,6 +336,10 @@ __stage__ carp_status kvg_fine(fine_t *s, carp_io *io) {
 #define STRIPS_N (32u << 10)
 #define STACK_BYTES (16u << 10)    // a draw instance's DRAM stack
 #define STREAM_CAP 256              // a queue's words, streaming
+#ifndef KVG_SPREAD
+#define KVG_SPREAD 0                // 1: draws in cell 0, fine f in cell 1 + f mod (cells - 1) (milestone4.md 4.4)
+#endif
+#define MAX_CELLS 4
 
 typedef struct { int D, F, workers, bulk; } config;
 // KVG_CONFIGS 0: the check set; 1: the P4 sweep (workers, then D x F at 4
@@ -347,6 +351,8 @@ typedef struct { int D, F, workers, bulk; } config;
 static const config configs[] = {
 #if KVG_CONFIGS == 0
     { 1, 1, 1, 0 }, { 2, 2, 4, 0 }, { 2, 2, 4, 1 }, { 1, 3, 4, 0 }, { 3, 1, 4, 0 },
+#elif KVG_CONFIGS == 2
+    { 2, 3, 8, 0 },                 // the multi-cell check (KVG_SPREAD): 8 workers per cell
 #else
     { 2, 2, 1, 0 }, { 2, 2, 1, 1 }, { 2, 2, 2, 0 }, { 2, 2, 3, 0 }, { 2, 2, 4, 0 }, { 2, 2, 4, 1 },
     { 1, 1, 4, 0 }, { 1, 2, 4, 0 }, { 1, 3, 4, 0 }, { 1, 3, 4, 1 }, { 1, 4, 4, 0 }, { 2, 1, 4, 0 }, { 3, 1, 4, 0 },
@@ -355,13 +361,21 @@ static const config configs[] = {
 };
 
 static const kvgs_header *hd;
-static carp_dptr d_scene, d_owner, d_target, d_out, d_scratch[MAX_D], d_stack[MAX_D];
+// Per cell: each cell's fine stages read the scene and owner table and
+// write the target and image rows in their own cell's DRAM (cell 0 only,
+// unless KVG_SPREAD).
+static carp_dptr d_scene[MAX_CELLS], d_owner[MAX_CELLS], d_target[MAX_CELLS], d_out[MAX_CELLS];
+static carp_dptr d_scratch[MAX_D], d_stack[MAX_D];
+static int n_cells = 1, cur_F = 1;
+
+static int fine_cell(int f) { return n_cells > 1 ? 1 + f % (n_cells - 1) : 0; }
 static uint32_t popped[MAX_D][MAX_F];          // words per queue, from the last streaming run
 static uint8_t row_buf[4 * MAX_W];
 
 static const uint8_t *read_row(void *unused, uint32_t y) {
     (void)unused;
-    carp_read(row_buf, d_out + y * hd->width * 4u, hd->width * 4u);
+    const int f = (int)((y / KVG__TILE_HEIGHT) % (uint32_t)cur_F);   // the fine instance that wrote row y
+    carp_read(row_buf, d_out[fine_cell(f)] + y * hd->width * 4u, hd->width * 4u);
     return row_buf;
 }
 
@@ -392,7 +406,8 @@ static int run(const config *c, int print_png) {
         const kvgs_draw *dr = (const kvgs_draw *)((const uint32_t *)hd + hd->draws_off) + d;
         owner[d] = dr->path % (uint32_t)D;
     }
-    carp_write(d_owner, owner, hd->draws_n * 4u);
+    for (int c = 0; c < n_cells; c++) carp_write(d_owner[c], owner, hd->draws_n * 4u);
+    cur_F = F;
 
     carp_graph *g = carp_graph_new();
     carp_queue *q[MAX_D][MAX_F];
@@ -401,7 +416,7 @@ static int run(const config *c, int print_png) {
             q[k][f] = carp_queue_new(g, c->bulk ? (int)popped[k][f] + bound : STREAM_CAP);
     carp_stage *ds[MAX_D], *fs[MAX_F];
     for (int k = 0; k < D; k++) {
-        draw_t st = { .scene = d_scene, .owner = d_owner, .scratch = d_scratch[k],
+        draw_t st = { .scene = d_scene[0], .owner = d_owner[0], .scratch = d_scratch[k],
                       .stack = d_stack[k], .stack_bytes = STACK_BYTES,
                       .temp_cap = TEMP_BYTES, .alphas_cap = ALPHA_WORDS, .strips_cap = STRIPS_N,
                       .k = (uint32_t)k, .F = (uint32_t)F, .bound = (uint32_t)bound, .lines_path = ~0u };
@@ -409,9 +424,11 @@ static int run(const config *c, int print_png) {
         for (int f = 0; f < F; f++) carp_output(ds[k], q[k][f], bound);
     }
     for (int f = 0; f < F; f++) {
-        fine_t st = { .scene = d_scene, .owner = d_owner, .target = d_target, .out = d_out,
+        const int c = fine_cell(f);
+        fine_t st = { .scene = d_scene[c], .owner = d_owner[c], .target = d_target[c], .out = d_out[c],
                       .f = (uint32_t)f, .F = (uint32_t)F };
         fs[f] = carp_stage_new(g, kvg_fine, &st, sizeof st);
+        carp_place(fs[f], c);
         for (int k = 0; k < D; k++) carp_input(fs[f], q[k][f]);
     }
     carp_run_stats rs = carp_run(g, (carp_run_opts){ .workers = c->workers, .bulk = c->bulk });
@@ -461,18 +478,24 @@ int main(void) {
         carp_print("kvg: bad scene\n");
         carp_exit(1);
     }
-    d_scene = carp_alloc(kvg_scene_words * 4u);
-    carp_write(d_scene, kvg_scene_blob, kvg_scene_words * 4u);
-    d_owner = carp_alloc(hd->draws_n * 4u);
-    d_target = carp_alloc(hd->width * hd->height * 16u);
-    d_out = carp_alloc(hd->width * hd->height * 4u);
+    if (KVG_SPREAD) n_cells = carp_cells() < MAX_CELLS ? carp_cells() : MAX_CELLS;
+    for (int c = 0; c < n_cells; c++) {
+        d_scene[c] = carp_alloc_in(c, kvg_scene_words * 4u);
+        carp_write(d_scene[c], kvg_scene_blob, kvg_scene_words * 4u);
+        d_owner[c] = carp_alloc_in(c, hd->draws_n * 4u);
+        d_target[c] = carp_alloc_in(c, hd->width * hd->height * 16u);
+        d_out[c] = carp_alloc_in(c, hd->width * hd->height * 4u);
+    }
     for (int k = 0; k < MAX_D; k++) {
         d_scratch[k] = carp_alloc(TEMP_BYTES + 4u * ALPHA_WORDS + STRIPS_N * (uint32_t)sizeof(kvg__strip));
         d_stack[k] = carp_alloc(STACK_BYTES);
+        static const uint32_t zero[CARP_DEEP_CTX_BYTES / 4];
+        carp_write(d_stack[k], zero, sizeof zero);      // not suspended (carp_deep_call)
     }
     carp_print("kvg: "); carp_print_u(hd->width); carp_print("x"); carp_print_u(hd->height);
     carp_print(" draws="); carp_print_u(hd->draws_n); carp_print(" strips="); carp_print_u(hd->strips_n);
-    carp_print(" alphas="); carp_print_u(hd->alphas_n); carp_print("\n");
+    carp_print(" alphas="); carp_print_u(hd->alphas_n);
+    carp_print(" cells="); carp_print_u((uint64_t)n_cells); carp_print("\n");
     int bad = 0;
     for (unsigned i = 0; i < sizeof configs / sizeof configs[0]; i++) bad += run(&configs[i], KVG_PNG && i == 0);
     carp_print(bad ? "kvg: FAIL\n" : "kvg: PASS\n");

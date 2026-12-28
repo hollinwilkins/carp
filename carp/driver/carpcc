@@ -93,7 +93,7 @@ stamp plugin
 if ((HB)); then
     H="$OUT/hb"
     rm -rf "$H"; mkdir -p "$H"
-    cp "$OUT/$NAME.carp.host.c" "$REPO"/carp/host/carp_graph.c "$REPO"/carp/host/carp_emu.c \
+    cp "$OUT/$NAME.carp.host.c" "$REPO"/carp/host/carp_graph.c "$REPO"/carp/host/carp_emu.c "$REPO"/carp/host/carp_deep.c \
        "$REPO"/carp/host/hb/carp_hb.c "$H/"
     cp "$OUT/$NAME.carp.dev.c" "$H/"
     cp "$REPO"/carp/device/worker.c "$REPO"/carp/device/carp_main.c "$REPO"/carp/device/carp_bridge.c "$H/"
@@ -103,7 +103,7 @@ if ((HB)); then
 REPLICANT_PATH:=\$(shell git rev-parse --show-toplevel)
 include \$(REPLICANT_PATH)/environment.mk
 KERNEL_NAME = carp_kernel
-TEST_SOURCES = $NAME.carp.host.c carp_graph.c carp_emu.c carp_hb.c
+TEST_SOURCES = $NAME.carp.host.c carp_graph.c carp_emu.c carp_deep.c carp_hb.c
 DEFINES += -D_XOPEN_SOURCE=500 -D_BSD_SOURCE -D_DEFAULT_SOURCE
 INCLUDES += -I$REPO/carp/include -I$REPO/carp/host ${DEFS[*]:-}
 CDEFINES += -Dmain=carp__user_main
