@@ -1,6 +1,6 @@
 # carp plan: overview
 
-Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milestone2.md](milestone2.md)). M3 is in progress ([milestone3.md](milestone3.md)). M4 is outlined here and is designed at its check-in.
+Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milestone2.md](milestone2.md)). M3 is in progress ([milestone3.md](milestone3.md)): bit-exact on the board, measurements running. M4 is in progress ([milestone4.md](milestone4.md)): one carp graph across several cells, in simulation.
 
 **Provenance and status labels used in this plan**
 
@@ -18,7 +18,7 @@ Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milesto
   - [3.1 M1: the runtime in C, and microbenchmarks](#31-m1-the-runtime-in-c-and-microbenchmarks)
   - [3.2 M2: carp, the graph API and its compiler plugin](#32-m2-carp-the-graph-api-and-its-compiler-plugin)
   - [3.3 M3: koivg's stages on carp](#33-m3-koivgs-stages-on-carp)
-  - [3.4 M4: optional hardware and scale](#34-m4-optional-hardware-and-scale)
+  - [3.4 M4: one carp graph across several cells](#34-m4-one-carp-graph-across-several-cells)
 - [4. Decisions this plan starts from](#4-decisions-this-plan-starts-from)
 - [5. Design shared by all milestones](#5-design-shared-by-all-milestones)
   - [5.1 The machine](#51-the-machine)
@@ -54,7 +54,7 @@ Status: M1 and M2 complete (2026-12-27; [milestone1.md](milestone1.md), [milesto
 
 ## 3. Milestones
 
-![Milestones M1 to M4 in order; M4 is optional](img/overview-milestones.svg)
+![Milestones M1 to M4 in order](img/overview-milestones.svg)
 
 *From Claude* (the owner asked Claude to choose the order): measure first, then design the API around the measurements, then port the real workload.
 
@@ -92,16 +92,11 @@ The CPU backend's output is the image reference. The sort/join strategy ([R4-Q2]
 
 Done when: a koivg scene renders on the board through carp and matches the CPU backend's image, and memory use is reported against both baselines. Design: [milestone3.md](milestone3.md), from research [R11](../research/r11-koivg-cpu-backend.md). *From Claude:* the sort/join is an ordered merge in the fine stage, with strips binned by tile row in the draw stage ([R11](../research/r11-koivg-cpu-backend.md#draw-order-the-ordered-merge)).
 
-### 3.4 M4: optional hardware and scale
+### 3.4 M4: one carp graph across several cells
 
-*From user:* hardware changes are allowed but optional, as optional features of carp. A software baseline is always required, and hardware queues come only if the software version is too slow. Candidates:
-- larger simulated machines (a 16 × 8 Cell, research item R8);
-- a bigger board configuration (R9);
-- hardware queue or atomic features ([R5-Q3](../research/r5-queues.md#open-questions));
-- frame-level graph control by BlackParrot (*from user:* "not a requirement for the first pass");
-- koicc-style lowering of `carp_yield()`.
+*From user* (2026-12-27): scale out by simulating several HammerBlade cells on a large CPU, not by FPGAs; "we really want to show multiple cells working together" ([R12](../research/r12-scale-out.md)). M4 runs one carp graph over the cells of bsg_replicant's 4-cell Verilator machine, with an x86 host, and queues between cells in tile memory ([R13](../research/r13-multi-cell.md)). koivg's draws and fine stages go in different cells. Design: [milestone4.md](milestone4.md).
 
-Not designed yet.
+Left for later, from the earlier outline (*from user:* hardware changes are optional, with a software baseline always required): a 16 × 8 cell, a bigger board configuration, hardware queue features ([R5-Q3](../research/r5-queues.md#open-questions)), frame-level graph control by the host, and koicc-style lowering of `carp_yield()`.
 
 ## 4. Decisions this plan starts from
 
@@ -191,6 +186,8 @@ None at this level. Each milestone document has its own.
 | R7 | [r7-related-work.md](../research/r7-related-work.md) | Related work (first pass, citations unchecked) |
 | R10 | [r10-single-source.md](../research/r10-single-source.md) | One C file for BlackParrot and the tiles: the plugin, stripping, shared layouts (M2) |
 | R11 | [r11-koivg-cpu-backend.md](../research/r11-koivg-cpu-backend.md) | koivg's CPU backend and its mapping onto a carp graph; draw order without a sort (M3) |
+| R12 | [r12-scale-out.md](../research/r12-scale-out.md) | Hardware for several cells; context save/restore |
+| R13 | [r13-multi-cell.md](../research/r13-multi-cell.md) | carp across cells in simulation: addressing, bridge queues, an x86 host (M4) |
 
 ## Appendix B. Measurements so far
 

@@ -96,12 +96,12 @@ s = Svg(1000, 190)
 steps = [("m1", ["M1", "Runtime in C", "+ microbenchmarks"], "ms", False),
          ("m2", ["M2", "carp: graph API", "+ Clang plugin"], "ms", False),
          ("m3", ["M3", "koivg stages", "on carp"], "ms", False),
-         ("m4", ["M4 (optional)", "hardware features,", "Cell-scale sim"], "later", True)]
+         ("m4", ["M4", "one carp graph", "across cells (sim)"], "ms", False)]
 for i, (k, lines, kind, dashed) in enumerate(steps):
     s.box(k, 20 + i * 250, 40, 210, 90, lines, kind=kind, dashed=dashed)
 for a, b in [("m1", "m2"), ("m2", "m3"), ("m3", "m4")]:
     s.arrow(a, "r", b, "l")
-s.text(20, 165, "Each milestone runs on the KV260 board, cross-checked in Verilator simulation.", size=12)
+s.text(20, 165, "M1–M3 run on the KV260 board, cross-checked in Verilator; M4 runs in a multi-cell Verilator simulation.", size=12)
 s.save("overview-milestones.svg")
 
 # ---------------------------------------------------------------- overview: the machine
@@ -218,3 +218,22 @@ s.line([(400, 400), (425, 255)], dashed=True)
 s.line([(880, 255), (645, 400)], dashed=True)
 s.text(785, 330, "fine encodes its rows", size=11.5, anchor="start", color="#333")
 s.save("m3-graph.svg")
+
+# ---------------------------------------------------------------- M4: one carp graph over several cells
+s = Svg(1000, 470)
+s.group(20, 15, 960, 75, "x86 host (bsg_replicant, cuda-lite over DPI)")
+s.box("hb", 40, 35, 420, 45, ["carp/host/hb: carp_graph, carp_place(stage, cell)"], kind="tool")
+s.box("launch", 500, 35, 460, 45, ["one descriptor per cell; all cells launched together"], kind="tool")
+s.arrow("hb", "r", "launch", "l")
+for i, (x, name, lines) in enumerate([(20, "cell 0", ["draw 0 … draw D-1", "scene in cell 0 DRAM"]),
+                                     (510, "cell 1", ["fine 0 … fine F-1", "target rows in cell 1 DRAM"])]):
+    s.group(x, 120, 470, 230, f"{name}: 4×2 tiles, its own vcaches and DRAM")
+    s.box(f"st{i}", x + 30, 160, 410, 60, ["carp worker on every tile"] + lines[:1], kind="rt")
+    s.box(f"mem{i}", x + 30, 260, 410, 60, ["cell DRAM", lines[1] + "; in-cell queues"], kind="file")
+    s.arrow(f"st{i}", "b", f"mem{i}", "t")
+s.box("ring", 560, 380, 360, 70, ["bridge queue", "a carp_mpmc in a cell-1 tile's DMEM,", "at a global address"], kind="ext")
+s.line([(255, 220), (255, 415), (560, 415)], label="remote stores (bsg_global_pod_ptr)", lx=-20, ly=-8)
+s.line([(740, 380), (740, 220)], label="local pops", lx=40, ly=0)
+s.line([(735, 80), (735, 120)], dashed=True)
+s.line([(255, 80), (255, 120)], dashed=True)
+s.save("m4-cells.svg")
