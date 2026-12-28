@@ -1012,3 +1012,59 @@ reloads whenever the NBF's md5 changes, since the NBF holds both programs,
 and after any failed run. The M3 sweep and the regressions before this ran
 after BlackParrot-image changes, which forced a reload, so they are
 unaffected.
+
+**B19. koivg's draw step split into geom → band** (2026-12-27,
+`tests/kvg2/kvg2.c`, [milestone5.md](planning/milestone5.md) P2–P3;
+logs in `build/kvg2/sweep/`).
+- The new graph is `geom[G]` → 7-word tile records by tile row → `band[F]`.
+  geom runs koivg's `kvg__cpu_flatten_path` unchanged on its DRAM stack. Its
+  lines go to a window of *L* lines through `extract.py`'s hook on
+  `kvg__line_put`, and it calls `carp_yield` when the window is full. The
+  step tile-walks the window and sends the tiles. Each band sorts its rows'
+  tiles per draw, builds strips with `kvg__cpu_draw_strips`, blends, and
+  encodes.
+- It is byte-identical to koivg's CPU backend on x86 for shapes-16, -64,
+  -256 and -1024, at *L* = 1, 4 and 32. On the board it is byte-identical in
+  all 19 sweep configs of shapes-16-256.
+- **The frame was mostly encode.** Dropping the encode (`-DKVG2_SKIP=1`,
+  timing only) cut G1F1 w1 from 141.5M to 38.9M cycles; dropping the blend
+  as well cut it to 34.0M. Encode is linear float to sRGB RGBA8: a `powf` per
+  channel, a dither, and four clamps per pixel, about 1,560 cycles a pixel.
+  M3's `fine` does the same encode, so M3's times were mostly encode too.
+- **GCC 9.2 doesn't lower `fminf`/`fmaxf` on RV32F.** The tile binary
+  called newlib's versions at 91 sites, each with a stack frame and two
+  `__fpclassifyf` calls. `kvg_dev.h` now maps both to `fmin.s`/`fmax.s` on
+  RISC-V (5432923). The rows' CRCs still match.
+- **Encode memo** (`KVG2_MEMO`, kvg2 only): a pixel whose color bits equal
+  the previous pixel's reuses its sRGB transfer. Only the dither is per
+  pixel, so the output bytes are unchanged.
+
+shapes-16-256, 4 workers unless noted, cycles in millions ("M3" columns use
+*D* where kvg2 uses *G*):
+
+| Config | M3 (M3 P4) | M3, fmin/fmax | kvg2, fmin/fmax, no memo | kvg2 |
+|---|---|---|---|---|
+| G2 F2 w1 | 133.6 | 96.4 | 96.0 | 54.2 |
+| G2 F2 | 66.3 | 47.0 | 48.4 | 27.8 |
+| G2 F2 bulk | 68.8 | 49.4 | 48.9 | 28.2 |
+| G1 F1 | 131.0 | 94.8 | 93.4 | 52.0 |
+| G1 F2 | 77.7 | 53.8 | 48.4 | 27.7 |
+| G1 F3 | 61.8 | 41.2 | 33.9 | 19.7 |
+| G1 F4 | 54.8 | 36.4 | 27.3 | 16.8 |
+| G2 F1 | 121.3 | 88.6 | 93.3 | 51.6 |
+| G3 F1 | 117.1 | 86.4 | 93.8 | 51.5 |
+| G2 F4 | 42.1 | 29.3 | 26.3 | 15.9 |
+| G4 F2 | 60.6 | 44.0 | 48.7 | 27.8 |
+| G4 F4 | 36.1 | 26.2 | 26.1 | 15.8 |
+
+- With the same code generation, the split by itself is no faster in
+  general. It helps where M3's one draw stage was the bottleneck (G1 F2–F4:
+  1.1–1.33×). It is a little slower with one band (G2–G3 F1: about 0.93×),
+  because that band now also does all the sorting and strips.
+- kvg2's time depends on *F* and hardly at all on *G*, so on this scene
+  geom (flatten and tile walk) is cheap. The bands carry the frame.
+- Memory, all configs: the window is 32 lines (768 B). Tiles per window peak
+  at 190 (2.3 KB). Each queue holds 256 words. A band's records peak at
+  1,757 words for one group, and its temp at 11.9 KB. M3's draw instance
+  kept a whole draw's lines, tiles and strips in a 2 MB scratch, whose
+  high-water mark was 11 KB on this scene.

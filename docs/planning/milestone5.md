@@ -1,6 +1,6 @@
 # Milestone 5: koivg's draw step as a carp pipeline
 
-Status: **planned** (2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **P1–P2 done, P3 in progress** (2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -28,7 +28,7 @@ Done when:
 
 - *From research* ([R14](../research/r14-draw-stage-split.md)): the queue goes on the tile edge; sort and strips run per (draw, row) in the band stage that owns the rows; flatten and tile walk are fused for the first version, so each draw has one producer and M3's ordered merge still applies.
 - *From research* (R14): **`carp_yield`**, context save/restore on the instance's DRAM stack, lets koivg's flatten loop stop when its line window fills, with no fork of koivg's code. *From user* (R12): the small grid forces context save/restore anyway.
-- *From Claude:* tile records carry their line (6 words), so bands need no shared line array.
+- *From Claude:* tile records carry their line, so bands need no shared line array. *Revised in P2:* 7 words, not 6: the record also carries its draw's coverage index, because one flatten serves a **group** of draws (a draw and the following draws of the same path that reuse its lines, as M3's draw stage reuses them), so geom flattens each path once, as M3 does.
 - *From Claude:* M4's P3 (M3's graph across cells) stays as the plumbing check. M5's graph goes across cells in P4 here.
 
 ## 3. Phases
@@ -37,9 +37,9 @@ Done when:
 
 | Phase | Status | Where |
 |---|---|---|
-| P1 `carp_yield` in the runtime, with a test | Planned | `carp/device/`, `tests/yield/` |
-| P2 the line sink hook; `geom` and `band` on x86, bit-exact | Planned | `tools/kvg/extract.py`, `tests/kvg2/` |
-| P3 on the board: M3's scene set, streaming and bulk | Planned | `tests/kvg2/`, `scripts/kvg-sweep.sh` |
+| P1 `carp_yield` in the runtime, with a test | Done (cee2177, bb2f430) | `carp/device/`, `tests/yield/` |
+| P2 the line sink hook; `geom` and `band` on x86, bit-exact | Done (dbae5ba) | `tools/kvg/extract.py`, `tests/kvg2/` |
+| P3 on the board: M3's scene set, streaming and bulk | In progress: shapes-16-256 done ([bringup.md B19](../bringup.md)) | `tests/kvg2/`, `scripts/kvg-sweep.sh` |
 | P4 across cells in the simulator | Planned | `carpcc --hb` |
 | P5 write-up | Planned | `docs/` |
 
@@ -47,6 +47,16 @@ Done when:
 - **P2.** The tile program is a new file, `tests/kvg2/kvg2.c`, so M3's stays as the baseline. Bit-exact on x86 against `kvg-tool`'s reference first.
 - **P3.** The M3 sweep's configurations with *G* and *F* in place of *D* and *F*.
 - **P4.** geom in cell 0, bands in cells 1–3.
+
+**Results so far** (details in [bringup.md](../bringup.md) B18–B19):
+- P1: `tests/yield` passes on x86, BlackParrot's `carp_run_host` and the board with 1–4 workers: 228 yields, resumed on whichever tile claims the stage. *Decision (Claude):* BlackParrot's stacks come from a static pool of 16 × 32 KB, because its malloc heap is too small for even 64 KB (`carp/host/carp_deep.c`).
+- P1 side effect: the runtime's new assembly moved libc in the tile I-cache and slowed kvg by ~10% (B18). *Decision (Claude):* the assembly lives in `.text.carp_deep`, after libc; layouts are compared only between builds of one runtime.
+- P2: `tests/kvg2` is byte-identical to koivg's CPU backend on x86 for shapes-16/64/256/1024 at *L* = 1, 4 and 32. At *L* = 1 the flattener is suspended and resumed after every line (39,628 times on shapes-1024-512).
+- P3 (shapes-16-256): byte-identical on the board in all 19 sweep configs. Two findings changed the comparison with M3:
+  - The frame was mostly **encode** (linear float to sRGB RGBA8): ~72% of kvg2's cycles at *G* = *F* = 1 before the fixes.
+  - GCC 9.2 calls newlib's `fminf`/`fmaxf` (each two `__fpclassifyf` calls). *Decision (Claude):* `kvg_dev.h` maps them to `fmin.s`/`fmax.s` on RISC-V, for M3 and M5 alike (M3 is 28% faster, still byte-identical).
+  - *Decision (Claude):* kvg2's encode reuses the previous pixel's sRGB transfer when its color is bit-identical (`KVG2_MEMO`, bit-exact). M3 keeps koivg's per-pixel call, as the baseline.
+  - With the same `fminf`/`fmaxf`, the split alone runs at 0.90–1.33× M3's speed: faster where M3's single draw stage was the bottleneck (*D* = 1), slightly slower at *F* = 1, since one band then does all the strips. With the memo, kvg2 is 1.6–2.2× faster than M3.
 
 ## 4. Design
 
@@ -77,10 +87,12 @@ The same checks as M3 ([milestone3.md 4.6](milestone3.md#46-checking-the-image))
 | M5-I2 | Band scratch high-water mark per scene | P3 | R14-Q2 |
 | M5-I3 | Flatten and tile walk as separate stages, with counted markers | after P3 | R14-Q3 |
 | M5-I4 | Cost of a yield and resume, in cycles | P1 | — |
+| M5-I5 | kvg ~10% slower after P1: tile I-cache placement of libc (B18). Resolved: `.text.carp_deep` | P1 | — |
+| M5-I6 | Encode dominates small scenes: `powf` per channel, libc clamps (B19). Partly resolved: `fmin.s`/`fmax.s`, encode memo | P3 | — |
 
 ## 6. Open questions
 
 | ID | Question | Status |
 |---|---|---|
-| M5-Q1 | Does a yielded context survive a step resuming on a different tile? Yes in principle: the stack and the saved registers are in DRAM, and stage code keeps no tile-local pointers across a yield. P1 tests it | Tentative |
+| M5-Q1 | Does a yielded context survive a step resuming on a different tile? Yes: P1's test and kvg2 resume on whichever tile claims the stage. Code that yields must re-read tile globals after `carp_yield` returns (kvg2's `kvg_dev_line_put` does) and must not keep pointers into the step's frame (geom copies its arguments first) | Resolved (P1, P3) |
 | M5-Q2 | Do the tile I-cache misses from geom's and band's code (flatten alone is 7.7 KB) dominate? | Open; P3 |
