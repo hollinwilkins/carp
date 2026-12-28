@@ -1,5 +1,6 @@
-// Host-side graph objects, shared by carp_host.c (tiles) and carp_emu.c
-// (BlackParrot alone).
+// Host-side graph objects, shared by carp_graph.c (building), carp_emu.c
+// (carp_run_host) and each platform's runtime: carp/host/bp (BlackParrot,
+// runs on the tiles) and carp/host/x86 (x86, carp_run_host only).
 #ifndef CARP_HOST_INTERNAL_H
 #define CARP_HOST_INTERNAL_H
 #include "carp.h"
@@ -39,4 +40,14 @@ struct carp_graph {
 
 int carp__order_stages(carp_graph *g, int *order);   // downstream first; 0 on a cycle
 int carp__check(carp_graph *g);
+void carp__fail(carp_graph *g, const char *msg);     // reports a build error
+
+// Supplied by each platform.
+void carp__puts(const char *s);
+void carp__abort(void) __attribute__((noreturn));
+
+// Buffers (carp_alloc): device address ranges, with a host copy for
+// carp_run_host. carp_host_ptr finds a device address's host copy.
+void *carp__host_ptr(carp_dptr d);
+extern int carp__ran_on_host;                        // the last run was carp_run_host
 #endif

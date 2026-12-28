@@ -23,15 +23,23 @@
 
 typedef uint32_t carp_dptr;    // a manycore address (DRAM or tile memory)
 
+// A step's status (both sides): CARP_CONTINUE, run me again; CARP_DONE, I'm
+// finished (after flushing on io->final); CARP_BLOCKED, I made no progress
+// (popped nothing, emitted nothing): the worker keeps scanning instead of
+// counting it as a step (milestone3.md 4.5). A stage that waits for one
+// input in particular, as an ordered merge does, returns CARP_BLOCKED.
+
 #if __riscv_xlen == 32
 /* ---------------------------------------------------------- tiles */
 #include "carp_runtime.h"      // carp_status, carp_io, carp_pop, carp_emit, carp_room
 // The tiles' main loop (carp/device/carp_main.c); the plugin's generated
 // main() calls it with the stage table.
 int carp_device_main(carp_step_fn const *kinds, int n_kinds);
+// A carp_alloc'd address as a pointer.
+static inline void *carp_ptr(carp_dptr d) { return (void *)(uintptr_t)d; }
 #else
 /* ---------------------------------------------------------- BlackParrot */
-typedef enum { CARP_CONTINUE = 0, CARP_DONE = 1 } carp_status;
+typedef enum { CARP_CONTINUE = 0, CARP_DONE = 1, CARP_BLOCKED = 2 } carp_status;
 // What a stage sees when it runs on BlackParrot (carp_run_host). The first
 // two fields have the same meaning as on the tiles.
 typedef struct carp_io {
@@ -42,6 +50,8 @@ typedef struct carp_io {
 int carp_pop(carp_io *io, int i, int *out, int max);
 void carp_emit(carp_io *io, int o, int v);
 int carp_room(const carp_io *io, int o);
+// A carp_alloc'd address as a pointer: its host copy, for carp_run_host.
+void *carp_ptr(carp_dptr d);
 #endif
 
 /* ---------------------------------------------------------- host API
@@ -74,6 +84,13 @@ __host__ void carp_batch(carp_stage *s, int n);
 __host__ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts);
 __host__ carp_run_stats carp_run_host(carp_graph *g);
 __host__ void carp_state_read(carp_stage *s, void *dst, uint32_t bytes);
+// Device memory for data the stages share (scenes, targets, scratch): DRAM
+// on the board, host memory for carp_run_host. A State holds the carp_dptr;
+// a stage turns it into a pointer with carp_ptr. Never freed. carp_write and
+// carp_read copy to and from it (on the board, through the vcache window).
+__host__ carp_dptr carp_alloc(uint32_t bytes);
+__host__ void carp_write(carp_dptr d, const void *src, uint32_t bytes);
+__host__ void carp_read(void *dst, carp_dptr d, uint32_t bytes);
 __host__ uint32_t carp_queue_hwm(carp_queue *q);
 __host__ void carp_stop(void);       // tiles leave their loop (end of program)
 

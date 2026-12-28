@@ -1,6 +1,6 @@
 // carp's host runtime on BlackParrot (docs/planning/milestone2.md, 4.2-4.3).
 //
-// A graph is built in BlackParrot's memory. carp_run checks it, orders the
+// A graph is built in BlackParrot's memory (carp/host/carp_graph.c). carp_run checks it, orders the
 // stages downstream first, lays out the descriptor, the States and the
 // queues in the carp heap through the vcache window, and launches the tiles
 // through their mailboxes (carp/device/carp_main.c). CARP_MBOX, the tiles'
@@ -13,114 +13,80 @@
 #include "mbox.h"
 #include "carp_host_internal.h"
 
-#define HEAP_BASE 0x81800000u
-#define HEAP_END  0x82000000u
+// The carp heap (manycore DRAM addresses; milestone3.md 4.5). BlackParrot's
+// own image starts at 0x82000000 and is a few MB; the vcache windows alias
+// past 0x90000000 (bringup.md 3.5).
+#define HEAP_BASE 0x84000000u   // each run's descriptor, States and queues
+#define HEAP_END  0x88000000u
+#define BUF_BASE  0x88000000u   // carp_alloc: program lifetime
+#define BUF_END   0x8c000000u
 #define MB(i) (CARP_MBOX + 4u * (i))
 
 static uint32_t run_seq;
+int carp__ran_on_host;
 
-static void fail(carp_graph *g, const char *msg) {
-    carp_bp_puts("carp: error: "); carp_bp_puts(msg); bp_cprint('\n');
-    if (g) g->error = 1;
-}
+void carp__puts(const char *s) { carp_bp_puts(s); }
+void carp__abort(void) { carp_stop(); bp_finish(1); __builtin_unreachable(); }
+static void fail(carp_graph *g, const char *msg) { carp__fail(g, msg); }
 
-carp_graph *carp_graph_new(void) {
-    carp_graph *g = calloc(1, sizeof *g);
-    return g;
-}
+/* ------------------------------------------------------------ buffers */
 
-carp_queue *carp_queue_new(carp_graph *g, int cap) {
-    if (g->n_queues == CARP_MAX_QUEUES) { fail(g, "too many queues"); return NULL; }
-    carp_queue *q = &g->queues[g->n_queues];
-    *q = (carp_queue){ .g = g, .idx = g->n_queues++, .cap = cap };
-    return q;
-}
+typedef struct { uint32_t d, bytes; void *host; } buffer;
+static buffer bufs[64];
+static int n_bufs;
+static uint32_t buf_next = BUF_BASE;
 
-carp_stage *carp_stage_new_(carp_graph *g, carp_any_fn fn, const void *state, uint32_t bytes) {
-    if (g->n_stages == CARP_MAX_STAGES) { fail(g, "too many stages"); return NULL; }
-    int kind = -1;
-    for (int k = 0; k < carp__n_kinds; k++)
-        if (carp__host_kinds[k].fn == fn) kind = k;
-    if (kind < 0) { fail(g, "carp_stage_new: not a __stage__ function"); return NULL; }
-    // 0xffffffff: the stage's State is void *, so its size is unknown
-    if (carp__host_kinds[kind].state_bytes != 0xffffffffu && bytes != carp__host_kinds[kind].state_bytes) {
-        carp_bp_puts("carp: stage "); carp_bp_puts(carp__host_kinds[kind].name);
-        fail(g, ": State size differs from the stage function's");
+carp_dptr carp_alloc(uint32_t bytes) {
+    uint32_t d = (buf_next + 127u) & ~127u;
+    if (n_bufs == 64 || d + bytes > BUF_END) {
+        carp_bp_puts("carp_alloc: out of buffer space (64 MB, 64 buffers)\n");
+        carp__abort();
     }
-    carp_stage *s = &g->stages[g->n_stages];
-    *s = (carp_stage){ .g = g, .idx = g->n_stages++, .kind = kind, .state_bytes = bytes };
-    uint32_t words = (bytes + 3) / 4;
-    s->init = calloc(words ? words : 1, 4);
-    if (state && bytes) memcpy(s->init, state, bytes);
-    return s;
+    buf_next = d + bytes;
+    bufs[n_bufs++] = (buffer){ d, bytes, NULL };
+    return d;
 }
 
-void carp_input(carp_stage *s, carp_queue *q) {
-    if (s->n_in == CARP_STAGE_IO) { fail(s->g, "too many inputs"); return; }
-    s->in[s->n_in++] = q;
-    q->consumers++;
+static buffer *find(carp_dptr d) {
+    for (int i = 0; i < n_bufs; i++)
+        if (d >= bufs[i].d && d - bufs[i].d < bufs[i].bytes) return &bufs[i];
+    return NULL;
 }
 
-void carp_output(carp_stage *s, carp_queue *q, int bound) {
-    if (s->n_out == CARP_STAGE_IO) { fail(s->g, "too many outputs"); return; }
-    s->out[s->n_out] = q;
-    s->bound[s->n_out++] = bound;
-    q->producers++;
-}
-
-void carp_batch(carp_stage *s, int n) { s->batch = n; }
-
-// Downstream first: reverse topological order. Returns 0 on a cycle.
-int carp__order_stages(carp_graph *g, int *order) {
-    int indeg[CARP_MAX_STAGES] = {0}, n = 0, topo[CARP_MAX_STAGES];
-    for (int t = 0; t < g->n_stages; t++)
-        for (int i = 0; i < g->stages[t].n_in; i++)
-            for (int s = 0; s < g->n_stages; s++)
-                for (int o = 0; o < g->stages[s].n_out; o++)
-                    if (g->stages[s].out[o] == g->stages[t].in[i]) indeg[t]++;
-    int done[CARP_MAX_STAGES] = {0};
-    for (int round = 0; round < g->n_stages; round++) {
-        int pick = -1;
-        for (int s = 0; s < g->n_stages && pick < 0; s++)
-            if (!done[s] && indeg[s] == 0) pick = s;
-        if (pick < 0) return 0;
-        done[pick] = 1;
-        topo[n++] = pick;
-        carp_stage *p = &g->stages[pick];
-        for (int o = 0; o < p->n_out; o++)
-            for (int t = 0; t < g->n_stages; t++)
-                for (int i = 0; i < g->stages[t].n_in; i++)
-                    if (g->stages[t].in[i] == p->out[o]) indeg[t]--;
+// carp_run_host's copy, made on first use (BlackParrot's malloc heap is small).
+void *carp__host_ptr(carp_dptr d) {
+    buffer *b = find(d);
+    if (!b) { carp_bp_puts("carp_ptr: not a carp_alloc address\n"); carp__abort(); }
+    if (!b->host) {
+        b->host = malloc(b->bytes);
+        if (!b->host) { carp_bp_puts("carp_ptr: no BlackParrot memory for a host copy\n"); carp__abort(); }
+        carp_read(b->host, b->d, b->bytes);
     }
-    for (int i = 0; i < n; i++) order[i] = topo[n - 1 - i];
-    return 1;
+    return (uint8_t *)b->host + (d - b->d);
+}
+void *carp_ptr(carp_dptr d) { return carp__host_ptr(d); }
+
+// Words through the vcache window; a host copy, if there is one, is kept in step.
+void carp_write(carp_dptr d, const void *src, uint32_t bytes) {
+    buffer *b = find(d);
+    if (b && b->host) memcpy((uint8_t *)b->host + (d - b->d), src, bytes);
+    const uint8_t *p = src;
+    uint32_t w;
+    for (uint32_t i = 0; i < bytes; i += 4) {
+        w = 0;
+        memcpy(&w, p + i, bytes - i < 4 ? bytes - i : 4);
+        *carp_bp_dram_ptr(d + i) = w;
+    }
 }
 
-int carp__check(carp_graph *g) {
-    if (g->error) return 0;
-    for (int s = 0; s < g->n_stages; s++) {
-        carp_stage *st = &g->stages[s];
-        int sum = 0;
-        for (int o = 0; o < st->n_out; o++) {
-            if (st->bound[o] < 1 || st->bound[o] > st->out[o]->cap) {
-                carp_bp_puts("carp: stage "); carp_bp_puts(carp__host_kinds[st->kind].name);
-                fail(g, ": an output's bound is below 1 or above its queue's capacity (R4 reserve rule)");
-                return 0;
-            }
-            sum += st->bound[o];
-        }
-        if (sum > CARP_OUT_BUF_WORDS) {
-            carp_bp_puts("carp: stage "); carp_bp_puts(carp__host_kinds[st->kind].name);
-            fail(g, ": the bounds of its outputs add up to more than the worker's output buffer");
-            return 0;
-        }
+void carp_read(void *dst, carp_dptr d, uint32_t bytes) {
+    buffer *b = find(d);
+    if (carp__ran_on_host && b && b->host) { memcpy(dst, (uint8_t *)b->host + (d - b->d), bytes); return; }
+    uint8_t *p = dst;
+    for (uint32_t i = 0; i < bytes; i += 4) {
+        uint32_t w = *carp_bp_dram_ptr(d + i);
+        memcpy(p + i, &w, bytes - i < 4 ? bytes - i : 4);
     }
-    for (int q = 0; q < g->n_queues; q++)
-        if (g->queues[q].producers == 0 || g->queues[q].consumers == 0) {
-            fail(g, "a queue has no producer or no consumer");
-            return 0;
-        }
-    return 1;
 }
 
 static uint32_t heap;
@@ -145,6 +111,7 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
     }
     if (opts.workers < 1 || opts.workers > CARP_TILES) opts.workers = CARP_TILES;
     g->ran_on_host = 0;
+    carp__ran_on_host = 0;
 
     // Layout: descriptor, worker stage table, done counter, queues, States.
     static carp_desc d;
@@ -176,7 +143,7 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
         ds->batch = s->batch;
         window_write(s->state_eva, s->init, s->state_bytes);
     }
-    if (heap > HEAP_END) { fail(g, "the graph doesn't fit in the carp heap (8 MB)"); st.error = (uint32_t)-1; return st; }
+    if (heap > HEAP_END) { fail(g, "the graph doesn't fit in the carp heap (64 MB)"); st.error = (uint32_t)-1; return st; }
     window_write(desc_eva, &d, sizeof d);
     carp_bp_fence();
 

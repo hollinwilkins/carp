@@ -60,7 +60,8 @@ static void finish_stage(carp_rt_graph *g, local_stage *l) {
     carp_amoadd(g->done_count, 1);
 }
 
-// Tries one step of l (already claimed). Returns 1 if a step ran.
+// Tries one step of l (already claimed). Returns 1 if a step ran and made
+// progress; a CARP_BLOCKED step counts as not run, so the scan goes on.
 static int try_step(carp_rt_graph *g, local_stage *l) {
     carp_io io;
     if (!has_work(g, l, &io, 1)) return 0;
@@ -83,6 +84,10 @@ static int try_step(carp_rt_graph *g, local_stage *l) {
     }
     io.pending = 0;
     carp_status st = l->step(l->state, &io);
+    if (st == CARP_BLOCKED) {                   // no progress: give the room back
+        for (o = 0; o < l->n_out; o++) carp_mpmc_unreserve(io.out[o], io.bound[o]);
+        return 0;
+    }
     l->s->pending = io.pending;
     for (o = 0; o < l->n_out; o++)
         carp_mpmc_commit(io.out[o], io.buf[o], io.count[o], io.bound[o], io.cap[o]);

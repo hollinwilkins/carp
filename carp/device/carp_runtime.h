@@ -17,7 +17,7 @@
 #define CARP_WORKER_MAX_STAGES 12   // stages the worker caches in tile memory
 #define CARP_LOCAL_IO 4             // inputs or outputs per stage it caches
 
-typedef enum { CARP_CONTINUE = 0, CARP_DONE = 1 } carp_status;
+typedef enum { CARP_CONTINUE = 0, CARP_DONE = 1, CARP_BLOCKED = 2 } carp_status;   // carp.h
 
 typedef struct carp_io {
     int n_in, n_out;

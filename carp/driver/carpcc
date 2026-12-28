@@ -2,26 +2,34 @@
 # carpcc: build one carp source file into a tile program and a BlackParrot
 # program (docs/planning/milestone2.md, 4.1).
 #
-#   carp/driver/carpcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]
+#   carp/driver/carpcc foo.c [-o OUTDIR] [-DNAME=VALUE] [-IDIR] [-fFLAG] [-OLEVEL] [--x86]
 #
 # OUTDIR (default build/carp/foo) gets:
 #   foo.carp.dev.c, foo.carp.host.c   the plugin's output
 #   tile/main.riscv                   the tile ELF (manycore GCC, bench.mk)
 #   mbox.h                            the tiles' mailbox address
 #   foo.riscv                         the BlackParrot ELF
-# -D options go to both builds. Environment: bsg_tiles_X/Y (default 2 2),
-# CARPCC_VERBOSE=1 prints the commands.
+#   foo.x86                           with --x86: the program for x86, every graph
+#                                     run by carp_run_host (milestone3.md 3.2)
+# -D and -I options go to every build, -f and -O to the compiles. Floats are
+# IEEE everywhere (no -ffast-math, no contraction into fused multiply-adds),
+# so the tiles, BlackParrot and x86 compute the same bits (milestone3.md 4.5).
+# Environment: bsg_tiles_X/Y (default 2 2), CARPCC_VERBOSE=1 prints the
+# commands.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$REPO/scripts/env.sh" >/dev/null
-SRC="" OUT="" DEFS=()
+SRC="" OUT="" DEFS=() FLAGS=() X86=0
 while (($#)); do
     case "$1" in
         -o) OUT="$2"; shift 2 ;;
-        -D*) DEFS+=("$1"); shift ;;
+        -D*|-I*) DEFS+=("$1"); shift ;;
+        -f*|-O*) FLAGS+=("$1"); shift ;;
+        --x86) X86=1; shift ;;
         *) SRC="$1"; shift ;;
     esac
 done
+FP=(-fno-fast-math -ffp-contract=off -fno-math-errno)
 [[ -f "$SRC" ]] || { echo "usage: carpcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]" >&2; exit 2; }
 SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
 NAME="$(basename "$SRC" .c)"
@@ -44,7 +52,7 @@ make -s -C "$REPO/carp/plugin" OUT="$REPO/build/plugin" >&2
 # first, cold code last, so the hot code shares the 4 KB I-cache without
 # overlapping itself (M2 P1).
 cat > "$OUT/tile/Makefile" <<MK
-BENCH_DEFS = -DCARP_STATS -D__CARP_DEVICE__ -fstack-usage ${DEFS[*]:-}
+BENCH_DEFS = -DCARP_STATS -D__CARP_DEVICE__ -fstack-usage ${FP[*]} ${DEFS[*]:-} ${FLAGS[*]:-}
 OBJECT_FILES = worker.o $NAME.carp.dev.o carp_main.o
 include $REPO/bench/manycore/common/bench.mk
 vpath %.c \$(CARP_DIR)/device $OUT
@@ -64,7 +72,9 @@ for o in $OPTS; do
         *) CLANG_OPTS+=("$o") ;;
     esac
 done
+# (newlib's headers from the tile toolchain: clang has no riscv32 sysroot)
 run "$LLVM/bin/clang" --target=riscv32-unknown-elf -march=rv32imaf -mabi=ilp32f -fsyntax-only \
+    -isystem "$ZP_DIR/install/riscv32-unknown-elf-dramfs/include" \
     -D__CARP_DEVICE__ "${CLANG_OPTS[@]}" -Wno-unknown-warning-option \
     -fplugin="$REPO/build/plugin/carp-plugin.so" -Xclang -plugin -Xclang carp \
     -Xclang -plugin-arg-carp -Xclang dev="$OUT/$NAME.carp.dev.c" \
@@ -94,10 +104,18 @@ fi
 
 # 4. The BlackParrot program.
 rm -f "$OUT/$NAME.riscv"
-run "$BIN/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d \
+run "$BIN/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} \
     --specs=dramfs.specs --specs=perch.specs -ffunction-sections -Wl,--gc-sections \
-    "${DEFS[@]}" -I"$OUT" -I"$REPO/carp/include" -I"$REPO/carp/host/bp" \
-    -o "$OUT/$NAME.riscv" "$OUT/$NAME.carp.host.c" "$REPO"/carp/host/bp/*.c 2>&1 | grep -v "RWX permissions" >&2 || true
+    ${DEFS[@]+"${DEFS[@]}"} -I"$OUT" -I"$REPO/carp/include" -I"$REPO/carp/host" -I"$REPO/carp/host/bp" \
+    -o "$OUT/$NAME.riscv" "$OUT/$NAME.carp.host.c" "$REPO"/carp/host/*.c "$REPO"/carp/host/bp/*.c -lm 2>&1 | grep -v "RWX permissions" >&2 || true
 [[ -f "$OUT/$NAME.riscv" ]] || { echo "carpcc: BlackParrot build failed" >&2; exit 1; }
 stamp blackparrot
+
+# 5. With --x86, the same host code for x86 (every graph runs on carp_run_host).
+if ((X86)); then
+    rm -f "$OUT/$NAME.x86"
+    run cc -O2 -g "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} ${DEFS[@]+"${DEFS[@]}"} -I"$REPO/carp/include" -I"$REPO/carp/host" \
+        -o "$OUT/$NAME.x86" "$OUT/$NAME.carp.host.c" "$REPO"/carp/host/*.c "$REPO"/carp/host/x86/*.c -lm
+    stamp x86
+fi
 echo "$OUT"

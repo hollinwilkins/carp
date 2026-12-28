@@ -4,11 +4,11 @@
 // it scans downstream first, runs a stage only when it has work and room for
 // `bound` items on every output, and never waits inside a step. With one
 // "worker" there are no claims or fences; queues are rings in BlackParrot's
-// memory.
+// memory. A step that returns CARP_BLOCKED made no progress (it popped and
+// emitted nothing), so the scan goes on to the next stage.
 #include <stdlib.h>
 #include <string.h>
 #include "carp_host_internal.h"
-#include "carp_bp.h"
 
 struct carp_hq {
     int32_t *slot;
@@ -36,8 +36,8 @@ int carp_pop(carp_io *io, int i, int *out, int max) {
 void carp_emit(carp_io *io, int o, int v) {
     carp_stage *s = io->h->s;
     if (io->h->count[o] >= s->bound[o]) {
-        carp_bp_puts("carp_run_host: a step emitted more than its bound on an output\n");
-        bp_finish(1);
+        carp__puts("carp_run_host: a step emitted more than its bound on an output\n");
+        carp__abort();
     }
     struct carp_hq *q = s->out[o]->hq;
     q->slot[(q->head + q->count) % q->cap] = v;
@@ -53,6 +53,7 @@ carp_run_stats carp_run_host(carp_graph *g) {
     int order[CARP_MAX_STAGES], done[CARP_MAX_STAGES] = { 0 }, pending[CARP_MAX_STAGES] = { 0 };
     if (!carp__check(g) || !carp__order_stages(g, order)) { st.error = (uint32_t)-1; return st; }
     g->ran_on_host = 1;
+    carp__ran_on_host = 1;
     for (int q = 0; q < g->n_queues; q++) {
         carp_queue *cq = &g->queues[q];
         if (!cq->hq) cq->hq = calloc(1, sizeof *cq->hq);
@@ -66,7 +67,7 @@ carp_run_stats carp_run_host(carp_graph *g) {
         s->host_state = calloc(words ? words : 1, 4);
         memcpy(s->host_state, s->init, s->state_bytes);
     }
-    uint64_t c0 = carp_bp_cycles();
+    uint64_t c0 = carp_cycles();
     int remaining = g->n_stages;
     while (remaining) {
         int ran = 0;
@@ -88,6 +89,7 @@ carp_run_stats carp_run_host(carp_graph *g) {
             struct carp_hio h = { .s = s };
             carp_io io = { .final = s->n_in ? final : 0, .pending = 0, .h = &h };
             carp_status r = ((carp_status (*)(void *, carp_io *))carp__host_kinds[s->kind].fn)(s->host_state, &io);
+            if (r == CARP_BLOCKED) continue;     // no progress: try the next stage
             pending[si] = io.pending;
             st.steps++;
             ran = 1;
@@ -98,11 +100,11 @@ carp_run_stats carp_run_host(carp_graph *g) {
             }
         }
         if (!ran) {
-            carp_bp_puts("carp_run_host: no stage can run (deadlock)\n");
+            carp__puts("carp_run_host: no stage can run (deadlock)\n");
             st.error = (uint32_t)-2;
             break;
         }
     }
-    st.cycles = carp_bp_cycles() - c0;
+    st.cycles = carp_cycles() - c0;
     return st;
 }
