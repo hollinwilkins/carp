@@ -1,0 +1,2 @@
+0	rules on (reserve, bound 16): completes
+1	rules off (blocking push): should deadlock

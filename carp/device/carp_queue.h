@@ -101,6 +101,7 @@ typedef struct {
     volatile int tail;     int _p1[7];
     volatile int ready;    int _p2[7];
     volatile int head;     int _p3[7];
+    volatile int open;     int _p5[7];   // producer instances still running
     int cap;               int _p4[7];
     volatile int slot[];   // 2 * cap words
 } carp_mpmc;
@@ -109,7 +110,7 @@ static inline unsigned carp_mpmc_bytes(int cap) { return sizeof(carp_mpmc) + 8u 
 
 // One tile initializes, then fences before anyone uses it.
 static inline void carp_mpmc_init(carp_mpmc *q, int cap) {
-    q->credits = cap; q->tail = 0; q->ready = 0; q->head = 0; q->cap = cap;
+    q->credits = cap; q->tail = 0; q->ready = 0; q->head = 0; q->cap = cap; q->open = 0;
     for (int i = 0; i < 2 * cap; i++) q->slot[i] = 0;   // seq 0: never filled
     carp_fence();
 }
@@ -142,6 +143,30 @@ static inline int carp_mpmc_try_pop(carp_mpmc *q, int *out, int k) {
     }
     carp_amoadd(&q->credits, got);
     return got;
+}
+
+// Reserve before run (docs/research/r4-forward-progress.md, rule 2): take b
+// credits, or none. A reservation guarantees the commit below never waits.
+static inline int carp_mpmc_reserve(carp_mpmc *q, int b) {
+    if (b == 0) return 1;
+    if (carp_amoadd(&q->credits, -b) < b) { carp_amoadd(&q->credits, b); return 0; }
+    return 1;
+}
+static inline void carp_mpmc_unreserve(carp_mpmc *q, int b) {
+    if (b) carp_amoadd(&q->credits, b);
+}
+// Commits n <= b items under a reservation of b, and returns the rest.
+static inline void carp_mpmc_commit(carp_mpmc *q, const int *items, int n, int b, int cap) {
+    if (n > 0) {
+        int t = carp_amoadd(&q->tail, n);
+        int m = cap - 1;
+        for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m) + 1] = items[j];
+        carp_fence();
+        for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
+        carp_fence();
+        carp_amoadd(&q->ready, n);
+    }
+    if (b > n) carp_amoadd(&q->credits, b - n);
 }
 
 /* ------------------------------------------------------------ Q4 counter */
