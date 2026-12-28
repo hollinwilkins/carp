@@ -945,3 +945,35 @@ there is no BlackParrot. The machine `pod_X2Y2_ruche_X4Y2_hbm` is 2×2 cells
   66 M cycles on four tiles. At about 2.8 K cycles/s, a few tens of millions
   of cycles is a few hours. So small multi-cell frames are overnight jobs on
   the workstation, and the big CPU is for sweeps and bigger cells.
+
+#### B17. carp on the simulator: one cell, then four
+
+(2026-12-27, [milestone4.md](planning/milestone4.md) P1–P2.) `carpcc --hb`
+builds a carp program for bsg_replicant: the host side links
+`carp/host/hb` (x86 over cuda-lite), and the tiles run `carp_kernel`, carp's
+unchanged worker loop as a cuda-lite kernel on the cell's 4×2 tile group.
+`tests/g1_carp` with 256 ids (`-DN_IDS=256`), 4 workers per cell:
+
+| Run | Cells | Cycles per item | Steps | Errors |
+|---|---|---|---|---|
+| stream | 1 | 138.5 | 273 | 0 |
+| bulk | 1 | 2,415.9 | 257 | 0 |
+| stream, accumulators in cells 1–3 (`-DG1_SPREAD=1`) | 4 | 215.9 | 992 | 0 |
+
+- Cycles are the simulator's manycore cycles around
+  `hb_mc_device_podv_kernels_execute`, so they include cuda-lite's launch
+  and finish. With 256 ids that overhead is large, which is probably why
+  bulk looks so slow here; not yet measured.
+- Wall time: about 2 minutes to build, then 2 to 18 minutes per run. Peak
+  simulator memory 8.2 GB, no swap.
+- **Tiles take no remote atomics.** The first cross-cell design put the
+  queue itself in a consumer tile's DMEM. It stopped with `Unexpected op_v2
+  received at bsg_manycore_endpoint_standard: 0101` (`amoadd`): a tile's
+  endpoint handles remote loads, stores, and `amoswap` as a lock only
+  (`bsg_manycore_endpoint_standard.sv:232-273`). Queues between cells are now
+  bridges: a `send` stage and a `recv` stage around a ring in tile memory,
+  written with plain stores ([milestone4.md 4.3](planning/milestone4.md#43-bridge-queues)).
+  The 4-cell G1 above runs through 4 of them.
+- The cross-cell run costs more per item (216 against 139 cycles): every
+  item is copied twice more, and the 4 accumulators wait on the bridges.
+  Measuring the bridge itself is P4.

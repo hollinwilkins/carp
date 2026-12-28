@@ -39,8 +39,8 @@ Done when:
 
 | Phase | Status | Where |
 |---|---|---|
-| P1 carp on one cell of the simulator: the `hb` host backend | Planned | `carp/host/hb/`, `carp/device/carp_cuda.c`, `carpcc --hb` |
-| P2 cells: `carp_place`, per-cell descriptors, bridge queues; G1 across two cells | Planned | `carp/`, `tests/g1_carp/` |
+| P1 carp on one cell of the simulator: the `hb` host backend | Done ([bringup.md B17](../bringup.md#b17-carp-on-the-simulator-one-cell-then-four)) | `carp/host/hb/`, `carp/device/carp_main.c` (`CARP_CUDA`), `carpcc --hb` |
+| P2 cells: `carp_place`, per-cell descriptors, bridge queues; G1 across cells | Done (4 cells; B17) | `carp/`, `tests/g1_carp/` |
 | P3 koivg across cells, bit-exact | Planned | `tests/kvg/` |
 | P4 measurements: sim speed with all tiles busy, bridge queue costs, D/F per cell | Planned | `tests/multicell/`, `bringup.md` |
 | P5 *(tentative)* `carp_yield` | Planned | `carp/device/` |
@@ -60,7 +60,7 @@ Done when:
   - `carp_alloc` → `hb_mc_device_pod_malloc` in the stage's cell (default cell 0); `carp_write`/`carp_read` → `hb_mc_device_pod_memcpy_*`.
   - `carp_run` lays out each cell's descriptor, States and in-cell queues in that cell's DRAM, enqueues `carp_kernel(desc)` on every cell that has stages, and runs them all with `hb_mc_device_pods_kernels_execute`.
   - `main` comes from cuda-lite's `declare_program_main`; the program's own `main` is renamed `carp_main_` at compile time.
-- `carp/device/carp_cuda.c`: `carp_kernel(desc)`. Tile 0 builds the stage table (`setup`, as in `carp_main.c`), the tile group barrier, workers run `carp_worker`, a barrier, tile 0 stores the error code into the descriptor. The plugin's generated `main` is left out under `CARP_NO_MAIN`.
+- `carp/device/carp_main.c`, with `CARP_CUDA`: `carp_kernel(desc)`. Tile 0 builds the stage table (`setup`, as in `carp_main.c`), the tile group barrier, workers run `carp_worker`, a barrier, tile 0 stores the error code into the descriptor. The plugin's generated `main` is left out under `CARP_NO_MAIN`.
 - Floats stay IEEE: cuda-lite's `riscv.mk` builds with `-ffast-math`; carpcc's `--hb` build adds `-fno-fast-math` after it.
 
 ### 4.2 Cells in the carp API
@@ -75,24 +75,33 @@ On the board and x86, `carp_place` and `carp_alloc_in` ignore the cell, so progr
 
 ### 4.3 Bridge queues
 
-- A queue whose producer and consumer stages are in different cells is a **bridge**. Its `carp_mpmc` goes into a queue arena in the DMEM of one tile in the consumer's cell (round robin over tiles), not into DRAM. Its address in the descriptor is the **global** address `{01, y, x, local}`. Global addresses reach the same word from every tile in every cell, so the queue code (`carp_queue.h`) is unchanged.
-- In-cell queues stay in DRAM, as now.
-- Size: the arena is what DMEM has free, about 1 KB per tile. A `carp_mpmc` is a 224-byte header plus 8 bytes per slot, so a bridge holds up to about 96 slots. A bridge's capacity is checked against its producers' bounds when the graph is laid out.
-- Ordering: a producer's commit stores the slots, `carp_fence()`s, then publishes the count. The fence waits until every remote store has been acknowledged, so the consumer never sees the count before the data. This is the same rule as in DRAM.
-- Termination: every cell finishes when its own stages are done. A bridge closes the usual way, when its producers in another cell finish.
+*Revised in P2.* The first design put a cross-cell queue's `carp_mpmc` in a consumer-cell tile's DMEM. It stopped on a hardware assertion: **a tile's memory takes remote loads and stores, but no remote atomics**. An `amoswap` to a tile is a lock, and any other AMO is an error (`bsg_manycore_endpoint_standard.sv:232-273`). carp's queues need `amoadd`. And a tile's DRAM addresses only reach its own cell ([R13](../research/r13-multi-cell.md#what-the-hardware-gives-us)). So a queue between cells is now a **bridge** of two runtime stages, which the host inserts (`carp/device/carp_bridge.c`, `carp/host/hb/carp_hb.c`):
+
+```
+producers -> q_p (DRAM, cell p) -> send ==ring==> recv -> q (DRAM, cell C) -> consumer
+```
+
+- **One `send` per producer cell, one `recv` per send.** The ring sits in `carp_bridge_arena`, in the DMEM of a tile in cell C, at a global address. A worker claims a stage before stepping it, so each ring has one writer and one reader and needs only loads, stores and fences.
+- **Whole commits.** A producer's commit lands in `q_p` at once. `send` takes exactly `ready` items, so it moves only whole commits, and writes them as one frame: a length word, then the items. `recv` emits whole frames. The consumer of `q` sees the producer's commits unsplit, as without a bridge, which koivg's records rely on ([milestone3.md 4.3](milestone3.md#43-records-on-the-queues)).
+- **Sizes.** A ring is 112 data words plus an 8-word header (480 bytes), so 2 per tile in the 1 KB arena. `q_p` holds 64 items (`CARP_BRIDGE_MAX_BATCH`): a producer's bound on a bridged queue must be at most 64, and `q`'s capacity at least 64.
+- **Closing.** `send` finishes when `q_p` is closed and empty: it fences, then sets the ring's `closed` word. `recv` reads `closed` before `tail`, and finishes when both say so.
+- **Not in bulk mode**, which needs frame-sized queues.
+- The extra stages count against a cell's 12, and the extra queues against `CARP_MAX_QUEUES` (raised to 32).
 
 ### 4.4 koivg across cells
 
 - Cell 0: the scene and the draw stages (*D* ≤ 8).
 - Cells 1–3: fine stages. A fine stage's target rows and output rows are in its own cell's DRAM (`carp_alloc_in`), and the host reads them back from there.
-- Every draw → fine queue crosses cells. The draw stage's per-output bound (128 / *F* words) must fit the bridge capacity.
+- Every draw → fine queue crosses cells. The draw stage's per-output bound (128 / *F* words) must be at most 64, so *F* ≥ 2.
+- Fine stages read the scene and the owner table, so every fine cell gets its own copy; the host writes the owner table to each. It reads each image row from the cell of the fine instance that owns the row's tile row.
+- The first check: `shapes-16` at 128×128, *D* = 2 in cell 0, *F* = 3, one fine instance in each of cells 1–3, 8 workers per cell (`-DKVG_SPREAD=1 -DKVG_CONFIGS=2`).
 
 ### 4.5 Code layout
 
 | Path | Contents |
 |---|---|
 | `carp/host/hb/` | Host backend for bsg_replicant (x86 + cuda-lite) |
-| `carp/device/carp_cuda.c` | `carp_kernel`, the tiles' entry point under cuda-lite |
+| `carp/device/carp_main.c` (`CARP_CUDA`), `carp_bridge.c` | `carp_kernel`, the tiles' entry point under cuda-lite; bridge stages |
 | `carp/driver/carpcc --hb` | Generates a bsg_replicant example directory |
 | `scripts/hb-multicell.sh` | Builds and runs it (`run DIR`) |
 | `tests/multicell/` | Cross-cell microbenchmarks |
@@ -109,6 +118,6 @@ On the board and x86, `carp_place` and `carp_alloc_in` ignore the cell, so progr
 
 | ID | Question | Status |
 |---|---|---|
-| M4-Q1 | Does carp's device runtime fit cuda-lite's start-up and DMEM layout? | Open; P1 (R13-Q1) |
-| M4-Q2 | Are 96-slot bridges enough for koivg's strip traffic, or does the bridge need a DRAM spill in the consumer's cell? | Open; P3 |
-| M4-Q3 | Should a cell have more than one bridge home tile, to spread the DMEM and the remote stores? | Tentative: round robin; P4 |
+| M4-Q1 | Does carp's device runtime fit cuda-lite's start-up and DMEM layout? | Resolved (P1): yes. The worker, unchanged, is a cuda-lite kernel; DMEM data ends at 0xa80 with the 1 KB bridge arena |
+| M4-Q2 | Are 112-word rings enough for koivg's strip traffic? | Open; P3 |
+| M4-Q3 | Rings are spread round robin over a cell's tiles. Does the placement matter? | Tentative; P4 |
