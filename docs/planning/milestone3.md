@@ -1,6 +1,6 @@
 # Milestone 3: koivg's stages on carp
 
-Status: **in progress** (started 2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **done** (2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -52,8 +52,8 @@ In order. Each phase ends with something that runs.
 | P1 our copy of koivg, the scene tool and the references | Done | `third_party/koivg/`, `tools/kvg/` |
 | P2 the device subset and the graph on x86 | Done (bit-exact) | `third_party/koivg/kvg_dev.h`, `tests/kvg/kvg.c`, `carp/host/x86/` |
 | P3 the graph on the board | Done (bit-exact, PNG identical; [bringup.md B15](../bringup.md)) | `tests/kvg/` |
-| P4 measurements | Planned | `tests/kvg/`, `tools/kvg/` |
-| P5 write-up | Planned | `docs/` |
+| P4 measurements | Done ([bringup.md B20](../bringup.md)) | `tests/kvg/`, `tools/kvg/` |
+| P5 write-up | Done (B15, B19, B20; [milestone5.md](milestone5.md) carries on) | `docs/` |
 
 ### 3.1 P1: our copy of koivg, the scene tool and the references
 
@@ -169,9 +169,17 @@ Queue and scratch high-water marks are what's compared with the GPU's lines, til
 | M3-I5 | Fine's DRAM traffic: per-strip read-modify-write of the target vs tile-at-a-time | P4 | R11-Q3 |
 | M3-I6 | Largest draw scratch per scene | P4 | R11-Q4 |
 
+Outcomes:
+- **I1:** 48.8 KB of tile text against a 4 KB I-cache ([B15](../bringup.md)). Placing libc 0x1e0 bytes higher cost 10% ([B18](../bringup.md)), so layout is a ±10% effect. Reordering stages was not tried.
+- **I2:** bit-exact needs `-ffp-contract=off`, no `-ffast-math`, and a shared libm ([B15](../bringup.md)).
+- **I3:** streaming 4 KB of queues on every scene; bulk 18 KB to 2.1 MB; GPU 53 KB to 5.7 MB used, 224 KB to 14 MB allocated; CPU backend arena 1.6–8 MB ([B20](../bringup.md)).
+- **I4:** D4 F4 is fastest everywhere, 3.1–3.7× over one worker. Streaming and bulk are within ±5% ([B20](../bringup.md)).
+- **I5:** not measured separately. [B19](../bringup.md) found fine's time is mostly the sRGB encode, not the blend: dropping the blend saved ~5M of 141M cycles on shapes-16-256.
+- **I6:** a draw's temp peaks at 10.8–28.9 KB ([B20](../bringup.md)).
+
 ## 6. Open questions
 
 | ID | Question | Status |
 |---|---|---|
-| M3-Q1 | How fast is BlackParrot's console for a 256 KB PNG as hex, and is a faster path (the ARM reading DRAM) needed? | Open; measured in P3 |
-| M3-Q2 | Do the tiles' toolchain and newlib provide the libm functions flattening needs (`sinf`, `cosf`, `atan2f`, `powf`, `asinf`, `acosf`)? | Open; P2 |
+| M3-Q1 | How fast is BlackParrot's console for a 256 KB PNG as hex, and is a faster path (the ARM reading DRAM) needed? | Resolved: not needed. The 263 KB PNG prints within a 36 s run ([B15](../bringup.md)) |
+| M3-Q2 | Do the tiles' toolchain and newlib provide the libm functions flattening needs (`sinf`, `cosf`, `atan2f`, `powf`, `asinf`, `acosf`)? | Resolved: newlib has them, but glibc differs by up to 1 ulp. All three machines use `kvg_math.h`, newlib's fdlibm sources ([B15](../bringup.md)). GCC 9.2 doesn't lower `fminf`/`fmaxf`; `kvg_dev.h` maps them to `fmin.s`/`fmax.s` ([B19](../bringup.md)) |

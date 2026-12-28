@@ -1068,3 +1068,57 @@ shapes-16-256, 4 workers unless noted, cycles in millions ("M3" columns use
   1,757 words for one group, and its temp at 11.9 KB. M3's draw instance
   kept a whole draw's lines, tiles and strips in a 2 MB scratch, whose
   high-water mark was 11 KB on this scene.
+
+**B20. M3 P4: koivg on carp across the scene set** (2026-12-27,
+`scripts/kvg-sweep.sh`, results in `build/kvg/sweep/*.txt`; GPU and CPU
+baselines from `kvg-tool gpu` and `kvg-tool scene` in
+`build/kvg/baselines/gpu-cpu.txt`). Eight generated scenes: 16 to 1,024
+random filled and stroked shapes at 256² and 512². All 19 configs of every
+scene are byte-identical to koivg's CPU backend. These are M3's numbers,
+built before B19's `fmin.s`/`fmax.s`.
+
+Time, in millions of manycore cycles (2×2 tiles; *w* = worker tiles):
+
+| Scene | Draws | D2 F2 w1 | D2 F2 w2 | D2 F2 w4 | bulk D2 F2 w4 | D1 F1 w4 | D1 F4 w4 | D4 F2 w4 | D4 F4 w4 | Board wall, 19 configs |
+|---|---|---|---|---|---|---|---|---|---|---|
+| shapes-16-256 | 21 | 134 | 69 | 66 | 69 | 131 | 55 | 61 | 36 | 97 s |
+| shapes-16-512 | 20 | 467 | 242 | 237 | 245 | 463 | 155 | 226 | 127 | 343 s |
+| shapes-64-256 | 84 | 282 | 150 | 141 | 146 | 271 | 155 | 120 | 77 | 183 s |
+| shapes-64-512 | 73 | 808 | 422 | 401 | 408 | 792 | 318 | 377 | 218 | 529 s |
+| shapes-256-256 | 311 | 623 | 344 | 309 | 320 | 585 | 441 | 232 | 187 | 385 s |
+| shapes-256-512 | 329 | 1,684 | 937 | 851 | 890 | 1,629 | 978 | 712 | 482 | 1,050 s |
+| shapes-1024-256 | 1,295 | 2,128 | 1,211 | 1,077 | 1,092 | 1,979 | 1,800 | 714 | 652 | 1,299 s |
+| shapes-1024-512 | 1,308 | 4,509 | 2,680 | 2,319 | 2,317 | 4,316 | 3,331 | 1,810 | 1,433 | 2,772 s |
+
+- D4 F4 is the fastest config on every scene: 3.1–3.7× over one worker.
+  With four workers and twelve stages, carp keeps all the tiles busy.
+- Fine-heavy scenes (few shapes) want F; draw-heavy scenes (many shapes)
+  want D. With 1,024 shapes, D1 F4 is barely faster than D1 F1. B19 found
+  that fine's time is mostly the sRGB encode.
+- Streaming and bulk take about the same time (within ±5%): the work is
+  the same, and only the queues differ.
+
+Memory (streaming and bulk at D2 F2 w4; GPU from koivg's Vulkan backend on
+the RTX 2080 SUPER, one frame, its bump counts after the rerun policy):
+
+| Scene | GPU used (lines, tiles, strips, alphas) | GPU allocated | CPU backend arena | M3 streaming queues | M3 draw temp, peak | M3 bulk queues |
+|---|---|---|---|---|---|---|
+| shapes-16-256 | 52.9 KB | 224 KB | 1,593 KB | 3.9 KB | 10.8 KB | 18.3 KB |
+| shapes-16-512 | 97.4 KB | 416 KB | 1,650 KB | 4.0 KB | 19.8 KB | 37.7 KB |
+| shapes-64-256 | 211 KB | 832 KB | 1,757 KB | 4.0 KB | 15.0 KB | 69.1 KB |
+| shapes-64-512 | 299 KB | 896 KB | 1,955 KB | 4.0 KB | 21.1 KB | 118 KB |
+| shapes-256-256 | 714 KB | 3,328 KB | 2,321 KB | 4.0 KB | 15.9 KB | 235 KB |
+| shapes-256-512 | 1,422 KB | 3,584 KB | 3,221 KB | 4.0 KB | 24.9 KB | 535 KB |
+| shapes-1024-256 | 3,170 KB | 13,312 KB | 4,851 KB | 4.0 KB | 19.7 KB | 1,015 KB |
+| shapes-1024-512 | 5,668 KB | 14,336 KB | 8,019 KB | 4.0 KB | 28.9 KB | 2,121 KB |
+
+- **Streaming holds the frame's intermediate data in 4 KB of queues on
+  every scene.** The four queues hold 256 words each, and they are what
+  bounds it. The GPU's intermediate buffers grow with the scene: 53 KB to
+  5.7 MB used, up to 14 MB allocated. Bulk mode has to hold everything one
+  stage makes before the next runs: 18 KB to 2.1 MB.
+- Each draw instance also needs scratch for one draw (its lines, tiles and
+  strips): peak 29 KB here, out of the 2 MB allocated. Every config also
+  has the same float target (16 bytes a pixel, 1–4 MB) and image.
+- On shapes-16-256, kvg2's geom counted 502 lines and 1,634 tiles, the GPU's
+  own `lines` and `tiles` bump counts.
