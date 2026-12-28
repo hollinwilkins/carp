@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="580" viewBox="0 0 1000 580">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#555"/></marker></defs>
+<rect width="1000" height="580" fill="#ffffff"/>
+<rect x="20" y="15" width="960" height="300" rx="10" fill="none" stroke="#b5b5b5" stroke-width="1.2" stroke-dasharray="4 4"/>
+<text x="30" y="33" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">Build: carpcc g1.c</text>
+<rect x="40" y="70" width="150" height="60" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="115.0" y="96.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">g1.c</text>
+<text x="115.0" y="113.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">one source</text>
+<rect x="240" y="70" width="190" height="60" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
+<text x="335.0" y="96.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Clang plugin</text>
+<text x="335.0" y="113.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">carp-plugin.so</text>
+<rect x="480" y="45" width="210" height="50" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="585.0" y="66.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">g1.carp.dev.c</text>
+<text x="585.0" y="83.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">tile source</text>
+<rect x="480" y="125" width="210" height="50" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="585.0" y="146.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">g1.carp.host.c</text>
+<text x="585.0" y="163.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">stage table</text>
+<rect x="740" y="45" width="220" height="50" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
+<text x="850.0" y="66.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">manycore GCC</text>
+<text x="850.0" y="83.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">tile ELF</text>
+<rect x="740" y="215" width="220" height="60" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
+<text x="850.0" y="241.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">riscv64 GCC</text>
+<text x="850.0" y="258.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">BlackParrot ELF</text>
+<path d="M 190 100.0 L 240 100.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 430 100.0 L 455 100 L 455 70 L 480 70.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 430 100.0 L 455 100 L 455 150 L 480 150.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 690 70.0 L 740 70.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 690 150.0 L 790 150 L 790 215" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<path d="M 115.0 130 L 115 245 L 740 245.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="277.5" y="239.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" fill="#333" text-anchor="middle">unchanged</text>
+<path d="M 910 95 L 910 215" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="918" y="160" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#333" text-anchor="start">mailbox</text>
+<text x="918" y="175" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#333" text-anchor="start">address</text>
+<rect x="20" y="340" width="960" height="225" rx="10" fill="none" stroke="#b5b5b5" stroke-width="1.2" stroke-dasharray="4 4"/>
+<text x="30" y="358" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">Run</text>
+<rect x="40" y="420" width="220" height="70" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
+<text x="150.0" y="451.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">BlackParrot</text>
+<text x="150.0" y="468.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">builds and runs the graph</text>
+<rect x="380" y="420" width="240" height="70" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
+<text x="500.0" y="451.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Graph descriptor</text>
+<text x="500.0" y="468.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">States, queues (DRAM)</text>
+<rect x="740" y="420" width="220" height="70" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
+<text x="850.0" y="451.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Tiles 0..3</text>
+<text x="850.0" y="468.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">descriptor to worker loop</text>
+<path d="M 260 455.0 L 380 455.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="320.0" y="449.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" fill="#333" text-anchor="middle">vcache window</text>
+<path d="M 620 455.0 L 740 455.0" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="680.0" y="449.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" fill="#333" text-anchor="middle">read</text>
+<path d="M 150.0 420 L 150 385 L 850 385 L 850.0 420" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="500" y="378" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#333" text-anchor="middle">mailbox: go</text>
+<path d="M 850.0 490 L 850 530 L 150 530 L 150.0 490" fill="none" stroke="#555" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="500" y="548" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#333" text-anchor="middle">tile 0 mailbox: done (polled)</text>
+</svg>

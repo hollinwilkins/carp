@@ -40,7 +40,7 @@
 <text x="480.0" y="526.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">host for carp programs</text>
 <rect x="800" y="220" width="180" height="80" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
 <text x="890.0" y="256.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">DRAM</text>
-<text x="890.0" y="273.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">128 MB of board DDR</text>
+<text x="890.0" y="273.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">512 MB of board DDR</text>
 <path d="M 350.0 120 L 350.0 155" fill="none" stroke="#777" stroke-width="2.2"/>
 <path d="M 610.0 120 L 610.0 155" fill="none" stroke="#777" stroke-width="2.2"/>
 <path d="M 350.0 250 L 350.0 285" fill="none" stroke="#777" stroke-width="2.2"/>

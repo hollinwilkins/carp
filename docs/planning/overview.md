@@ -75,7 +75,7 @@ Done when: the microbenchmarks have numbers on the board, and a three-stage hand
 
 Stages are `State` + `step` functions ([R4](../research/r4-forward-progress.md#stages-as-state-and-step)). The host builds the graph and runs it. Queues, reserve/commit, yield, spill, and the number of resident tiles are part of the API.
 
-Done when: M1's hand-written graph is rewritten as a single carp source file and gives the same results. Not designed yet: designed at the M2 check-in.
+Done when: M1's hand-written graph is rewritten as a single carp source file and gives the same results. Design: [milestone2.md](milestone2.md).
 
 ### 3.3 M3: koivg's stages on carp
 
@@ -139,7 +139,7 @@ Not designed yet.
 | 4 vcaches, 8 KB each | The only path to DRAM. `amoadd`, `amoswap`, `amoor`; no compare-and-swap. No IPOLY hashing, so data can be placed in a chosen bank. |
 | BlackParrot | The host. Reaches any tile with uncached loads and stores; its DRAM goes through the same vcaches; its own caches aren't coherent with the tiles. |
 | ARM | Linux. Loads programs (NBF), starts the system, collects output. |
-| DRAM | 128 MB of the board's DDR, also mapped by the ARM |
+| DRAM | 512 MB of the board's DDR (a u-dma-buf; the vcache DMA windows span 8 × 64 MB), also mapped by the ARM |
 
 ### 5.2 Graph execution in one paragraph
 
@@ -189,6 +189,7 @@ None at this level. Each milestone document has its own.
 | R5 | [r5-queues.md](../research/r5-queues.md) | Queues without compare-and-swap |
 | R6 | [r6-koivg-anatomy.md](../research/r6-koivg-anatomy.md) | koivg's stages, buffers and overflow handling |
 | R7 | [r7-related-work.md](../research/r7-related-work.md) | Related work (first pass, citations unchecked) |
+| R10 | [r10-single-source.md](../research/r10-single-source.md) | One C file for BlackParrot and the tiles: the plugin, stripping, shared layouts (M2) |
 
 ## Appendix B. Measurements so far
 
