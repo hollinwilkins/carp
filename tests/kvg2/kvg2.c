@@ -525,7 +525,7 @@ static const config configs[] = {
 #if KVG_CONFIGS == 0
     { 1, 1, 1, 0 }, { 2, 2, 4, 0 }, { 2, 2, 4, 1 }, { 1, 3, 4, 0 }, { 3, 1, 4, 0 },
 #elif KVG_CONFIGS == 2
-    { 2, 3, 8, 0 },                 // across cells (KVG_SPREAD): 8 workers per cell
+    { 2, 3, 4, 0 },                 // across cells (KVG_SPREAD): 4 workers per cell
 #else
     { 2, 2, 1, 0 }, { 2, 2, 1, 1 }, { 2, 2, 2, 0 }, { 2, 2, 3, 0 }, { 2, 2, 4, 0 }, { 2, 2, 4, 1 },
     { 1, 1, 4, 0 }, { 1, 2, 4, 0 }, { 1, 3, 4, 0 }, { 1, 3, 4, 1 }, { 1, 4, 4, 0 }, { 2, 1, 4, 0 }, { 3, 1, 4, 0 },

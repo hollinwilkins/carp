@@ -99,7 +99,9 @@ do_run() {
           echo "peak_rss_mb=$((peak / 1024)) peak_swap_mb=$((swap / 1024))" > "$mon"
       done ) &
     local mon_pid=$!
-    make -C "$dir" exec.log BSG_MACHINE_PATH="$CLONE/machines/$machine" RISCV_GNU_PATH="$RISCV_GNU_PATH" \
+    # stdbuf: the recipe pipes simsc into tee, so its stdout would be fully
+    # buffered and nothing would show until the run ends (bringup.md B23)
+    stdbuf -oL -eL make -C "$dir" exec.log BSG_MACHINE_PATH="$CLONE/machines/$machine" RISCV_GNU_PATH="$RISCV_GNU_PATH" \
         BSG_VERILATOR_THREADS="$THREADS" -j"$(nproc)" > "$log.build" 2>&1 || true
     kill "$mon_pid" 2>/dev/null || true
     cp "$dir/exec.log" "$log" 2>/dev/null || true
