@@ -1532,5 +1532,7 @@ and the include.
   - The cuda-lite host objects need the same external symbols as before.
   - `scripts/carp-cpu-test.sh` passes (SEEDS=2), and so does
     `tests/plugin/run.sh`.
-  - Not run yet: a board smoke test of the new BlackParrot ELF. The KV260
-    was unreachable on 2026-12-28 ("No route to host").
+  - Board (after powering the KV260 back on through the smart plug, which
+    was off): g1_carp passes, with cycles/item within 1% of its last run
+    (w=1 520.35 against 520.34). kvg2 with ORDER=1 and CURVES=16 on
+    shapes-16-256 passes all 16 configs with bad_rows=0 and errors=0.
