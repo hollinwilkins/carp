@@ -1,4 +1,7 @@
 tools/
+!/tools/
+/tools/*
+!/tools/kvg/
 logs/
 build/
 scratch/
