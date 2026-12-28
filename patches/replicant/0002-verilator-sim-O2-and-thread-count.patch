@@ -1,0 +1,57 @@
+diff --git a/libraries/platforms/bigblade-verilator/link.mk b/libraries/platforms/bigblade-verilator/link.mk
+index d50bba73..2df661f1 100644
+--- a/libraries/platforms/bigblade-verilator/link.mk
++++ b/libraries/platforms/bigblade-verilator/link.mk
+@@ -91,7 +91,7 @@ $(WAVEFORM_OBJS) $(VERILATOR_OBJS): DEFINES := -DVL_PRINTF=printf
+ $(WAVEFORM_OBJS) $(VERILATOR_OBJS): INCLUDES := -I$(VERILATOR_ROOT)/include
+ $(WAVEFORM_OBJS) $(VERILATOR_OBJS): INCLUDES += -I$(VERILATOR_ROOT)/include/vltstd
+ $(WAVEFORM_OBJS) $(VERILATOR_OBJS): CFLAGS    := -std=c11 -fPIC $(INCLUDES) $(DEFINES)
+-$(WAVEFORM_OBJS) $(VERILATOR_OBJS): CXXFLAGS  := -std=c++14 -fPIC $(INCLUDES) $(DEFINES)
++$(WAVEFORM_OBJS) $(VERILATOR_OBJS): CXXFLAGS  := -std=c++14 -fPIC -O2 $(INCLUDES) $(DEFINES)
+ # Uncomment to enable Verilator profiling with operf
+ # $(VERILATOR_OBJS): CFLAGS    += -g -pg
+ # $(VERILATOR_OBJS): CXXFLAGS  += -g -pg
+@@ -111,8 +111,11 @@ $(BSG_MACHINExPLATFORM_PATH)/exec/V$(BSG_DESIGN_TOP).mk: VDEFINES += BSG_MACHINE
+ $(BSG_MACHINExPLATFORM_PATH)/exec/V$(BSG_DESIGN_TOP).mk: VDEFINES += BSG_MACHINE_DISABLE_ROUTER_PROFILING
+ $(BSG_MACHINExPLATFORM_PATH)/exec/V$(BSG_DESIGN_TOP).mk: VDEFINES += BSG_MACHINE_DISABLE_PC_HISTOGRAM
+ 
++# Verilator threads for the exec model (upstream fixed this at 16).
++BSG_VERILATOR_THREADS ?= 16
++
+ # See comment in bsg_nonsynth_manycore_testbench.v
+-$(BSG_MACHINExPLATFORM_PATH)/exec/V$(BSG_DESIGN_TOP).mk: VERILATOR_VFLAGS += --threads 16
++$(BSG_MACHINExPLATFORM_PATH)/exec/V$(BSG_DESIGN_TOP).mk: VERILATOR_VFLAGS += --threads $(BSG_VERILATOR_THREADS)
+ $(BSG_MACHINExPLATFORM_PATH)/exec/V$(BSG_DESIGN_TOP).mk: VDEFINES += VERILATOR_WORKAROUND_DISABLE_VCORE_TRACE
+ $(BSG_MACHINExPLATFORM_PATH)/exec/V$(BSG_DESIGN_TOP).mk: VDEFINES += VERILATOR_WORKAROUND_DISABLE_VCORE_COVERAGE
+ $(BSG_MACHINExPLATFORM_PATH)/exec/V$(BSG_DESIGN_TOP).mk: VDEFINES += VERILATOR_WORKAROUND_DISABLE_VCACHE_PROFILING
+@@ -138,7 +141,7 @@ $(FRAGS): $(VHEADERS) $(VSOURCES)
+ 
+ # Static library build rules
+ $(LIBS): %/V$(BSG_DESIGN_TOP)__ALL.a : %/V$(BSG_DESIGN_TOP).mk
+-	$(MAKE) OPT_FAST="-O2 -march=native" -C $(dir $@) -f $(notdir $<) default
++	$(MAKE) OPT_FAST="-O2 -march=native" OPT_GLOBAL="-O2" -C $(dir $@) -f $(notdir $<) default
+ 
+ # bsg_manycore_simulator.cpp is the interface between
+ # libbsg_manycore_runtime.so and libmachine.so that hides the
+@@ -153,7 +156,7 @@ $(SIMOS): INCLUDES += -I$(BASEJUMP_STL_DIR)/bsg_test
+ $(SIMOS): INCLUDES += -I$(VERILATOR_ROOT)/include
+ $(SIMOS): INCLUDES += -I$(VERILATOR_ROOT)/include/vltstd
+ $(SIMOS): INCLUDES += -I$(LIBRARIES_PATH)/platforms/common/dpi/library
+-$(SIMOS): CXXFLAGS := -std=c++14 -fPIC $(INCLUDES) $(DEFINES)
++$(SIMOS): CXXFLAGS := -std=c++14 -fPIC -O2 $(INCLUDES) $(DEFINES)
+ # TODO: Don't like pattern matching. Better way?
+ $(SIMOS): %/bsg_manycore_simulator.o : %/V$(BSG_DESIGN_TOP)__ALL.a
+ $(SIMOS): $(BSG_PLATFORM_PATH)/bsg_manycore_simulator.cpp 
+diff --git a/libraries/platforms/common/dpi/library.mk b/libraries/platforms/common/dpi/library.mk
+index 519bed8f..a116674b 100644
+--- a/libraries/platforms/common/dpi/library.mk
++++ b/libraries/platforms/common/dpi/library.mk
+@@ -56,7 +56,7 @@ $(PLATFORM_OBJECTS) $(PLATFORM_REGRESSION_OBJECTS): INCLUDES += -I$(BASEJUMP_STL
+ # library compilation can be initiated by the app's Makefile, which may
+ # contain flags that are unwanted for the library building flow
+ $(PLATFORM_OBJECTS) $(PLATFORM_REGRESSION_OBJECTS): CFLAGS   := -std=c11 -fPIC -D_GNU_SOURCE -D_BSD_SOURCE -D_DEFAULT_SOURCE
+-$(PLATFORM_OBJECTS) $(PLATFORM_REGRESSION_OBJECTS): CXXFLAGS := -std=c++11 -fPIC -D_GNU_SOURCE -D_BSD_SOURCE -D_DEFAULT_SOURCE
++$(PLATFORM_OBJECTS) $(PLATFORM_REGRESSION_OBJECTS): CXXFLAGS := -std=c++11 -fPIC -O2 -D_GNU_SOURCE -D_BSD_SOURCE -D_DEFAULT_SOURCE
+ $(PLATFORM_OBJECTS) $(PLATFORM_REGRESSION_OBJECTS): LDFLAGS  := -fPIC
+ $(PLATFORM_OBJECTS) $(PLATFORM_REGRESSION_OBJECTS): LDFLAGS  += -ldl
+ 

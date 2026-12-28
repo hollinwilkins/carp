@@ -1,0 +1,111 @@
+diff --git a/libraries/platforms/bigblade-verilator/bsg_nonsynth_dpi_clock_gen_fixed.cpp b/libraries/platforms/bigblade-verilator/bsg_nonsynth_dpi_clock_gen_fixed.cpp
+new file mode 100644
+index 00000000..6fdcead8
+--- /dev/null
++++ b/libraries/platforms/bigblade-verilator/bsg_nonsynth_dpi_clock_gen_fixed.cpp
+@@ -0,0 +1,92 @@
++#include <bsg_nonsynth_dpi_clock_gen.hpp>
++using namespace bsg_nonsynth_dpi;
++
++// Initializer for simuation time value in bsg_timekeeper
++long long bsg_timekeeper::cur = 0;
++// Initializer for priority queue in bsg_timekeeper
++std::priority_queue<bsg_nonsynth_dpi_clock_gen, std::vector<bsg_nonsynth_dpi_clock_gen> > bsg_timekeeper::pq;
++
++// next() determines the time of the next clock edge(s), updates cur
++// to that value and then toggles the clock edge(s) that occur at that
++// time. 
++//
++// NOTE: Verilator's eval() is not called here.
++// Local copy of basejump_stl/bsg_test/bsg_nonsynth_dpi_clock_gen.cpp
++// with next() fixed: upstream calls pq.top() after popping the last
++// clock when every clock has an edge at the same time (e.g. at the
++// LCM of two cycle times), reading an empty priority queue.  It also
++// assigns through a reference into the queue's storage.  Here each
++// generator is copied out, popped, and toggled; behaviour is otherwise
++// the same.
++void bsg_timekeeper::next(){
++        std::queue<bsg_nonsynth_dpi_clock_gen> temp;
++        long long next_timeval = pq.top().next_edge();
++
++        while (!pq.empty() && pq.top().next_edge() == next_timeval) {
++                bsg_nonsynth_dpi_clock_gen cg = pq.top();
++                pq.pop();
++                cg.tock();
++                temp.push(cg);
++        }
++
++        advance(next_timeval);
++
++        while (!temp.empty()){
++                pq.push(temp.front());
++                temp.pop();
++        }
++}
++
++// register_bsg_clock_gen instantiates a bsg_nonsynth_dpi_clock_gen
++// class and adds it to the priority queue. cycle_time_p is the
++// parameter of the verilog instantiated module, and hier is the
++// modules hierarchy string that uniquely identifies it within the
++// testbench scope.
++int bsg_timekeeper::register_bsg_clock_gen(long long cycle_time_p, 
++                                           const char * hierarchy){
++        bsg_nonsynth_dpi_clock_gen *cg = 
++                new bsg_nonsynth_dpi_clock_gen(cycle_time_p, hierarchy);
++
++        pq.push(*cg);
++
++        return pq.size();
++}
++
++// Constructor. cycle_time_p is the parameter of the verilog
++// instantiated module, and hier is the modules hierarchy string that
++// uniquely identifies it within the testbench scope.
++//
++// hier is used to set the DPI Scope so that the
++// bsg_dpi_clock_gen_set_level DPI function within the correct
++// corresponding verilog module for this object is called when
++// toggling the clock edge.
++bsg_nonsynth_dpi_clock_gen::bsg_nonsynth_dpi_clock_gen(const long long cycle_time_p, 
++                                                       const char* hier) :
++        clk(0),// To match the behavior of bsg_nonsynth_clock_gen, the
++               // output clock is initially 0
++        cycle_time_p(cycle_time_p){
++
++        bool res;
++        svScope prev;
++
++        scope = svGetScopeFromName(hier);
++
++        prev = svSetScope(scope);
++        res = bsg_dpi_clock_gen_set_level(0);
++        svSetScope(prev);
++
++        next = bsg_timekeeper::current_timeval() + cycle_time_p / 2; // TODO Check that cycle_time_p is divisible by 2
++}
++
++// bsg_dpi_clock_gen_register registers a new clock generator verilog
++// module. It is a call-back function that is exported to the verilog
++// DPI interface and imported in bsg_nonsynth_dpi_clock_gen. 
++int bsg_dpi_clock_gen_register(long long cycle_time_p, const char* hierarchy){
++        return bsg_timekeeper::register_bsg_clock_gen(cycle_time_p, hierarchy);
++}
++
++// This function returns bsg_timekeeper::cur, and is required by
++// verilator.
++double sc_time_stamp () {
++        return static_cast<double>(bsg_timekeeper::current_timeval());
++}
+diff --git a/libraries/platforms/bigblade-verilator/library.mk b/libraries/platforms/bigblade-verilator/library.mk
+index 37ba415f..80eb71de 100644
+--- a/libraries/platforms/bigblade-verilator/library.mk
++++ b/libraries/platforms/bigblade-verilator/library.mk
+@@ -25,7 +25,7 @@
+ # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ # SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
+-PLATFORM_CXXSOURCES += $(BASEJUMP_STL_DIR)/bsg_test/bsg_nonsynth_dpi_clock_gen.cpp
++PLATFORM_CXXSOURCES += $(BSG_PLATFORM_PATH)/bsg_nonsynth_dpi_clock_gen_fixed.cpp
+ include $(LIBRARIES_PATH)/platforms/common/dpi/library.mk
+ $(PLATFORM_OBJECTS) $(PLATFORM_REGRESSION_OBJECTS): INCLUDES += -I$(VERILATOR_ROOT)/include
+ $(PLATFORM_OBJECTS) $(PLATFORM_REGRESSION_OBJECTS): INCLUDES += -I$(VERILATOR_ROOT)/include/vltstd
