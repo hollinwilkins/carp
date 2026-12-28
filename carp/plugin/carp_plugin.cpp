@@ -4,7 +4,9 @@
 // this plugin reads them, checks the device rules, and writes
 //   dev=FILE   the source with host-only definitions blanked (line numbers
 //              kept), then the tiles' stage table and main();
-//   host=FILE  BlackParrot's stage table, a file that #includes the source.
+//   host=FILE  BlackParrot's stage table, a file that #includes the source;
+//   callgraph=FILE  "stage NAME" and "call CALLER CALLEE" lines for device
+//              code, which carpcc combines with GCC's -fstack-usage.
 //
 //   clang --target=riscv32-unknown-elf -D__CARP_DEVICE__ -fsyntax-only \
 //     -fplugin=carp-plugin.so -Xclang -plugin -Xclang carp \
@@ -76,13 +78,13 @@ struct BodyVisitor : RecursiveASTVisitor<BodyVisitor> {
 };
 
 class Consumer : public ASTConsumer {
-  std::string DevOut, HostOut;
+  std::string DevOut, HostOut, GraphOut;
   DiagnosticsEngine &D;
   unsigned ERecursion, EIndirect, EHostCall, EGlobal, ESignature, ELayout, WSlow, NCycle, NField;
 
 public:
-  Consumer(CompilerInstance &CI, std::string Dev, std::string Host)
-      : DevOut(std::move(Dev)), HostOut(std::move(Host)), D(CI.getDiagnostics()) {
+  Consumer(CompilerInstance &CI, std::string Dev, std::string Host, std::string Graph)
+      : DevOut(std::move(Dev)), HostOut(std::move(Host)), GraphOut(std::move(Graph)), D(CI.getDiagnostics()) {
     ERecursion = D.getCustomDiagID(DiagnosticsEngine::Error,
         "carp: device code may not be recursive: '%0' can reach itself (tile stacks share 4 KB)");
     EIndirect = D.getCustomDiagID(DiagnosticsEngine::Error,
@@ -139,6 +141,18 @@ public:
     if (D.hasErrorOccurred()) return;
     if (!DevOut.empty()) writeDev(Ctx, device, uses, mainDefs, mainVars, stages);
     if (!HostOut.empty()) writeHost(Ctx, stages);
+    if (!GraphOut.empty()) {
+      std::error_code EC;
+      llvm::raw_fd_ostream OS(GraphOut, EC);
+      for (auto *S : stages) OS << "stage " << S->getName() << "\n";
+      for (auto *F : device) {
+        auto It = uses.find(F);
+        if (It == uses.end()) continue;
+        std::set<std::string> seen;
+        for (auto &[C, L] : It->second.calls)
+          if (seen.insert(C->getName().str()).second) OS << "call " << F->getName() << " " << C->getName() << "\n";
+      }
+    }
   }
 
 private:
@@ -169,6 +183,16 @@ private:
 
   // Same size and alignment in LP64 and ILP32F.
   bool portable(ASTContext &Ctx, QualType T, std::string &Why, SourceLocation &Loc) {
+    // Typedefs whose width follows the pointer size: on RV32 size_t is
+    // unsigned int, so the canonical type alone doesn't show it.
+    for (QualType U = T; const TypedefType *TT = U->getAs<TypedefType>();
+         U = TT->getDecl()->getUnderlyingType()) {
+      StringRef N = TT->getDecl()->getName();
+      if (N == "size_t" || N == "ssize_t" || N == "ptrdiff_t" || N == "intptr_t" || N == "uintptr_t") {
+        Why = ("it holds a " + N + ", whose size differs (use int32_t or int64_t)").str();
+        return false;
+      }
+    }
     T = T.getCanonicalType();
     if (T->isPointerType() || T->isBlockPointerType()) { Why = "it holds a pointer (use carp_dptr)"; return false; }
     if (auto *A = Ctx.getAsArrayType(T)) return portable(Ctx, A->getElementType(), Why, Loc);
@@ -330,17 +354,18 @@ private:
 };
 
 class Action : public PluginASTAction {
-  std::string Dev, Host;
+  std::string Dev, Host, Graph;
 
 protected:
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &CI, StringRef) override {
-    return std::make_unique<Consumer>(CI, Dev, Host);
+    return std::make_unique<Consumer>(CI, Dev, Host, Graph);
   }
   bool ParseArgs(const CompilerInstance &, const std::vector<std::string> &Args) override {
     for (auto &A : Args) {
       StringRef S(A);
       if (S.consume_front("dev=")) Dev = S.str();
       else if (S.consume_front("host=")) Host = S.str();
+      else if (S.consume_front("callgraph=")) Graph = S.str();
     }
     return true;
   }

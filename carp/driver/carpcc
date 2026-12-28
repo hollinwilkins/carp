@@ -44,7 +44,7 @@ make -s -C "$REPO/carp/plugin" OUT="$REPO/build/plugin" >&2
 # first, cold code last, so the hot code shares the 4 KB I-cache without
 # overlapping itself (M2 P1).
 cat > "$OUT/tile/Makefile" <<MK
-BENCH_DEFS = -DCARP_STATS -D__CARP_DEVICE__ ${DEFS[*]:-}
+BENCH_DEFS = -DCARP_STATS -D__CARP_DEVICE__ -fstack-usage ${DEFS[*]:-}
 OBJECT_FILES = worker.o $NAME.carp.dev.o carp_main.o
 include $REPO/bench/manycore/common/bench.mk
 vpath %.c \$(CARP_DIR)/device $OUT
@@ -68,7 +68,8 @@ run "$LLVM/bin/clang" --target=riscv32-unknown-elf -march=rv32imaf -mabi=ilp32f 
     -D__CARP_DEVICE__ "${CLANG_OPTS[@]}" -Wno-unknown-warning-option \
     -fplugin="$REPO/build/plugin/carp-plugin.so" -Xclang -plugin -Xclang carp \
     -Xclang -plugin-arg-carp -Xclang dev="$OUT/$NAME.carp.dev.c" \
-    -Xclang -plugin-arg-carp -Xclang host="$OUT/$NAME.carp.host.c" "$SRC"
+    -Xclang -plugin-arg-carp -Xclang host="$OUT/$NAME.carp.host.c" \
+    -Xclang -plugin-arg-carp -Xclang callgraph="$OUT/$NAME.callgraph" "$SRC"
 stamp plugin
 
 # 2. The tile program.
@@ -78,6 +79,13 @@ if ! run make -s -C "$OUT/tile" main.riscv "${MAKEVARS[@]}" > "$OUT/tile/build.l
     exit 1
 fi
 stamp tile
+
+# Stack depth per stage against the 4 KB DMEM (M2-Q2): a warning, not an error.
+"$BIN/riscv32-unknown-elf-dramfs-objdump" -h "$OUT/tile/main.riscv" > "$OUT/tile/sections.txt"
+if ! python3 "$REPO/carp/driver/carp-stack.py" "$OUT/$NAME.callgraph" "$OUT/tile" "$OUT/tile/sections.txt" > "$OUT/stack.txt"; then
+    echo "carpcc: warning: a stage may overflow the tile stack:" >&2; cat "$OUT/stack.txt" >&2
+fi
+[[ "${CARPCC_VERBOSE:-0}" == 1 ]] && cat "$OUT/stack.txt" >&2
 
 # 3. The tiles' mailbox address, for BlackParrot.
 "$BIN/riscv64-unknown-elf-nm" "$OUT/tile/main.riscv" |
