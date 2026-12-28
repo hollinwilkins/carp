@@ -16,6 +16,27 @@ _Static_assert(CARP_LOCAL_IO >= CARP_STAGE_IO && CARP_WORKER_MAX_STAGES >= CARP_
 
 _Static_assert(CARP_BUF_WORDS == CARP_OUT_BUF_WORDS, "carp_desc.h: CARP_OUT_BUF_WORDS");
 
+// carp_deep_call(fn a0, arg a1, stack a2, bytes a3) (carp.h): the old sp
+// and ra saved at the new stack's top, fn(arg) called on it, both restored.
+// fn keeps the callee-saved registers as any callee does.
+__asm__(".text\n"
+        ".globl carp_deep_call\n"
+        ".type carp_deep_call, @function\n"
+        "carp_deep_call:\n"
+        "    add  a2, a2, a3\n"
+        "    andi a2, a2, -16\n"
+        "    addi a2, a2, -16\n"
+        "    sw   sp, 0(a2)\n"
+        "    sw   ra, 4(a2)\n"
+        "    mv   sp, a2\n"
+        "    mv   t0, a0\n"
+        "    mv   a0, a1\n"
+        "    jalr t0\n"
+        "    lw   ra, 4(sp)\n"
+        "    lw   sp, 0(sp)\n"
+        "    ret\n"
+        ".size carp_deep_call, .-carp_deep_call\n");
+
 volatile int carp_mbox[CARP_MB_WORDS];
 static volatile int bar __attribute__((section(".dram")));
 

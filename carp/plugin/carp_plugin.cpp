@@ -5,7 +5,8 @@
 //   dev=FILE   the source with host-only definitions blanked (line numbers
 //              kept), then the tiles' stage table and main();
 //   host=FILE  BlackParrot's stage table, a file that #includes the source;
-//   callgraph=FILE  "stage NAME" and "call CALLER CALLEE" lines for device
+//   callgraph=FILE  "stage NAME", "call CALLER CALLEE" and "deep CALLER FN"
+//              (FN run by carp_deep_call) lines for device
 //              code, which carpcc combines with GCC's -fstack-usage.
 //
 //   clang --target=riscv32-unknown-elf -D__CARP_DEVICE__ -fsyntax-only \
@@ -46,6 +47,7 @@ bool hasAnnotation(const Decl *D, StringRef Name) {
 // What one function body refers to.
 struct Uses {
   std::vector<std::pair<const FunctionDecl *, SourceLocation>> calls;   // direct references
+  std::vector<std::pair<const FunctionDecl *, SourceLocation>> deep;    // run by carp_deep_call
   std::vector<std::pair<const VarDecl *, SourceLocation>> globals;      // file-scope variables
   std::vector<SourceLocation> indirect;                                 // calls through pointers
   std::vector<std::pair<QualType, SourceLocation>> slow;                // double / 64-bit arithmetic
@@ -54,10 +56,11 @@ struct Uses {
 struct BodyVisitor : RecursiveASTVisitor<BodyVisitor> {
   Uses &U;
   ASTContext &Ctx;
+  std::set<const DeclRefExpr *> deepRefs;   // carp_deep_call's fn arguments
   BodyVisitor(Uses &U, ASTContext &Ctx) : U(U), Ctx(Ctx) {}
   bool VisitDeclRefExpr(DeclRefExpr *E) {
     if (auto *F = dyn_cast<FunctionDecl>(E->getDecl()))
-      U.calls.push_back({F->getCanonicalDecl(), E->getLocation()});
+      (deepRefs.count(E) ? U.deep : U.calls).push_back({F->getCanonicalDecl(), E->getLocation()});
     else if (auto *V = dyn_cast<VarDecl>(E->getDecl()))
       if (V->hasGlobalStorage() && !V->isStaticLocal())
         U.globals.push_back({V->getCanonicalDecl(), E->getLocation()});
@@ -65,6 +68,10 @@ struct BodyVisitor : RecursiveASTVisitor<BodyVisitor> {
   }
   bool VisitCallExpr(CallExpr *C) {
     if (!C->getDirectCallee()) U.indirect.push_back(C->getBeginLoc());
+    // carp_deep_call(fn, ...): fn runs on another stack (a DRAM one on the
+    // tiles), so the stack check counts it apart from its caller
+    else if (C->getDirectCallee()->getName() == "carp_deep_call" && C->getNumArgs() > 0)
+      if (auto *R = dyn_cast<DeclRefExpr>(C->getArg(0)->IgnoreParenCasts())) deepRefs.insert(R);
     return true;
   }
   bool VisitBinaryOperator(BinaryOperator *B) {
@@ -134,6 +141,7 @@ public:
       auto It = uses.find(device[i]);
       if (It == uses.end()) continue;
       for (auto &[F, L] : It->second.calls) device.insert(F);
+      for (auto &[F, L] : It->second.deep) device.insert(F);
     }
 
     checkStages(Ctx, stages);
@@ -151,6 +159,7 @@ public:
         std::set<std::string> seen;
         for (auto &[C, L] : It->second.calls)
           if (seen.insert(C->getName().str()).second) OS << "call " << F->getName() << " " << C->getName() << "\n";
+        for (auto &[C, L] : It->second.deep) OS << "deep " << F->getName() << " " << C->getName() << "\n";
       }
     }
   }

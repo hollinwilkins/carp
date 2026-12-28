@@ -9,6 +9,8 @@ is its own frame plus its deepest callee chain (device code has no
 recursion: the plugin rejects it). Functions GCC inlined have no .su line and
 count 0: their frames are in their callers'. The runtime's frames below a
 step (main -> carp_device_main -> carp_worker -> try_step) come on top.
+Functions run by carp_deep_call ("deep" lines) use their own stack: their
+depth is reported, not counted in the caller's.
 Exit status 1 when a stage leaves less than 256 bytes free.
 """
 import glob, re, sys
@@ -21,11 +23,12 @@ for f in glob.glob(tiledir + "/*.su"):
         if m:
             name = m.group(1).split(".")[0]
             su[name] = max(su.get(name, 0), int(m.group(2)))
-stages, calls = [], {}
+stages, calls, deep = [], {}, []
 for line in open(graph):
     p = line.split()
     if p[0] == "stage": stages.append(p[1])
     elif p[0] == "call": calls.setdefault(p[1], []).append(p[2])
+    elif p[0] == "deep" and p[2] not in deep: deep.append(p[2])
 memo = {}
 def depth(f):
     if f not in memo:
@@ -44,4 +47,6 @@ for s in stages:
     flag = "  <-- under 256 bytes free" if free < 256 else ""
     bad |= free < 256
     print(f"  stage {s:24s} stack {depth(s):5d}  free {free:5d}{flag}")
+for f in deep:   # on the stack its carp_deep_call gives it, not the tile's
+    print(f"  deep  {f:24s} stack {depth(f):5d}  (carp_deep_call: needs this much of its stack)")
 sys.exit(1 if bad else 0)

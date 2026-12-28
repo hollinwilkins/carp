@@ -37,6 +37,12 @@ typedef uint32_t carp_dptr;    // a manycore address (DRAM or tile memory)
 int carp_device_main(carp_step_fn const *kinds, int n_kinds);
 // A carp_alloc'd address as a pointer.
 static inline void *carp_ptr(carp_dptr d) { return (void *)(uintptr_t)d; }
+// Runs fn(arg) on the stack [stack, stack + bytes), a carp_alloc'd buffer,
+// instead of the tile's (which shares 4 KB DMEM with the runtime). For
+// device code too deep for DMEM; its locals then live in DRAM, behind the
+// vcache. A stage instance runs on one tile at a time, so one stack per
+// instance is enough. carpcc reports fn's depth (carp-stack.py).
+void carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes);
 #else
 /* ---------------------------------------------------------- BlackParrot */
 typedef enum { CARP_CONTINUE = 0, CARP_DONE = 1, CARP_BLOCKED = 2 } carp_status;
@@ -52,6 +58,11 @@ void carp_emit(carp_io *io, int o, int v);
 int carp_room(const carp_io *io, int o);
 // A carp_alloc'd address as a pointer: its host copy, for carp_run_host.
 void *carp_ptr(carp_dptr d);
+// On the host, a plain call (its stack is big enough).
+static inline void carp_deep_call(void (*fn)(void *), void *arg, carp_dptr stack, uint32_t bytes) {
+    (void)stack; (void)bytes;
+    fn(arg);
+}
 #endif
 
 /* ---------------------------------------------------------- host API

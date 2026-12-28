@@ -16,8 +16,14 @@ carp_graph *carp_graph_new(void) {
     return g;
 }
 
+// cap is rounded up to a power of two: the queues index slots with cap - 1
+// as a mask (carp_queue.h).
 carp_queue *carp_queue_new(carp_graph *g, int cap) {
     if (g->n_queues == CARP_MAX_QUEUES) { carp__fail(g, "too many queues"); return NULL; }
+    if (cap < 1 || cap > (1 << 24)) { carp__fail(g, "carp_queue_new: capacity out of range"); return NULL; }
+    int p2 = 1;
+    while (p2 < cap) p2 <<= 1;
+    cap = p2;
     carp_queue *q = &g->queues[g->n_queues];
     *q = (carp_queue){ .g = g, .idx = g->n_queues++, .cap = cap };
     return q;
