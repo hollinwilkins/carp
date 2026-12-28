@@ -1,8 +1,9 @@
 // koivg's CPU backend as a carp graph (docs/planning/milestone3.md 4.1-4.3):
 // the stages run on the tiles, main() on BlackParrot. Built by carpcc:
 //
-//   carp/driver/carpcc tests/kvg/kvg.c -I third_party/koivg -I tests/kvg \
-//       -I build/kvg/scenes -DKVG_SCENE='"shapes-16.scene.h"'   [--x86]
+//   carp/driver/carpcc tests/kvg/kvg.c -I$PWD/third_party/koivg -I$PWD/tests/kvg \
+//       -I$PWD/build/kvg/sweep/shapes-16-256 [-DKVG_PNG=0] [-DKVG_CONFIGS=1] [--x86]
+//   (scripts/kvg-sweep.sh makes the scene directories)
 //
 //   draw[0..D-1] --q[k][f]--> fine[0..F-1]
 //
@@ -23,10 +24,10 @@
 #include "kvg_scene.h"
 #include "png.h"
 
-#ifndef KVG_SCENE
-#define KVG_SCENE "shapes-16.scene.h"
-#endif
-#include KVG_SCENE
+// The scene: kvg-tool's NAME.scene.h, copied as kvg_scene_data.h into a
+// directory on the include path (a fixed name: quotes don't survive -D
+// through carpcc's make).
+#include "kvg_scene_data.h"
 
 #define MAX_D 4
 #define MAX_F 4
@@ -337,8 +338,20 @@ __stage__ carp_status kvg_fine(fine_t *s, carp_io *io) {
 #define STREAM_CAP 256              // a queue's words, streaming
 
 typedef struct { int D, F, workers, bulk; } config;
+// KVG_CONFIGS 0: the check set; 1: the P4 sweep (workers, then D x F at 4
+// workers). A bulk run sizes its queues from the last streaming run with
+// the same D and F, so each bulk config follows one.
+#ifndef KVG_CONFIGS
+#define KVG_CONFIGS 0
+#endif
 static const config configs[] = {
+#if KVG_CONFIGS == 0
     { 1, 1, 1, 0 }, { 2, 2, 4, 0 }, { 2, 2, 4, 1 }, { 1, 3, 4, 0 }, { 3, 1, 4, 0 },
+#else
+    { 2, 2, 1, 0 }, { 2, 2, 1, 1 }, { 2, 2, 2, 0 }, { 2, 2, 3, 0 }, { 2, 2, 4, 0 }, { 2, 2, 4, 1 },
+    { 1, 1, 4, 0 }, { 1, 2, 4, 0 }, { 1, 3, 4, 0 }, { 1, 3, 4, 1 }, { 1, 4, 4, 0 }, { 2, 1, 4, 0 }, { 3, 1, 4, 0 },
+    { 2, 3, 4, 0 }, { 3, 2, 4, 0 }, { 2, 4, 4, 0 }, { 4, 2, 4, 0 }, { 3, 3, 4, 0 }, { 4, 4, 4, 0 },
+#endif
 };
 
 static const kvgs_header *hd;
@@ -403,7 +416,7 @@ static int run(const config *c, int print_png) {
     }
     carp_run_stats rs = carp_run(g, (carp_run_opts){ .workers = c->workers, .bulk = c->bulk });
 
-    uint32_t errors = rs.error ? 1000u : 0u, temp = 0, alphas = 0, strips = 0, words = 0, hwm = 0;
+    uint32_t errors = rs.error ? 1000u : 0u, temp = 0, alphas = 0, strips = 0, words = 0, hwm = 0, qsum = 0;
     for (int k = 0; k < D; k++) {
         draw_t st;
         carp_state_read(ds[k], &st, sizeof st);
@@ -412,7 +425,11 @@ static int run(const config *c, int print_png) {
         if (st.alphas_hwm > alphas) alphas = st.alphas_hwm;
         if (st.strips_hwm > strips) strips = st.strips_hwm;
         words += st.words;
-        for (int f = 0; f < F; f++) if (carp_queue_hwm(q[k][f]) > hwm) hwm = carp_queue_hwm(q[k][f]);
+        for (int f = 0; f < F; f++) {
+            const uint32_t h = carp_queue_hwm(q[k][f]);
+            if (h > hwm) hwm = h;
+            qsum += h;
+        }
     }
     for (int f = 0; f < F; f++) {
         fine_t st;
@@ -425,7 +442,7 @@ static int run(const config *c, int print_png) {
     carp_print(c->bulk ? "bulk   " : "stream "); carp_print("D="); carp_print_u((uint64_t)D);
     carp_print(" F="); carp_print_u((uint64_t)F); carp_print(" w="); carp_print_u((uint64_t)c->workers);
     carp_print(" cycles="); carp_print_u(rs.cycles); carp_print(" steps="); carp_print_u(rs.steps);
-    carp_print(" words="); carp_print_u(words); carp_print(" qhwm="); carp_print_u(hwm);
+    carp_print(" words="); carp_print_u(words); carp_print(" qhwm="); carp_print_u(hwm); carp_print(" qsum="); carp_print_u(qsum);
     carp_print(" temp="); carp_print_u(temp); carp_print(" alphas="); carp_print_u(alphas);
     carp_print(" strips="); carp_print_u(strips); carp_print(" bad_rows="); carp_print_u(bad);
     carp_print(" errors="); carp_print_u(errors); carp_print("\n");
