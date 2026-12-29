@@ -266,7 +266,7 @@ host's choice ([milestone11.md](../planning/milestone11.md)):
 |---|---|---|
 | `mpmc` | t2t | `koibl_mpmc`, today's queue |
 | `spsc` | c2c | the bridges' ring: one writer per word, no atomics, commits as frames; can cross cells |
-| `spmc` | t2tdirect | one producer, emits written straight into DRAM slots; dropped in M11 (R18-Q1) |
+| `spmc` | t2tdirect | one producer, emits written straight into DRAM slots; dropped as a default in M11 (R18-Q1), kept as an experiment behind `-DKOIBL_SPMC` (milestone11.md 4.12) |
 | `host_spsc` | | the host's rings, only if they can't be `spsc`; not needed: they are `spsc` (M11 P4) |
 
 What was called c2cdirect is not a kind: it is a producer given an `spsc`
@@ -325,7 +325,8 @@ each way.
   item, 3% at one-item records and 15% at 64. An `mpmc` slot is
   `{seq, value}`, so only a typed, strided emit gets it, and the linear
   layout the generic emit could use costs every queue 5-8%. `spmc` is
-  dropped ([milestone11.md 4.10](../planning/milestone11.md#410-p5-spmc-is-dropped)).
+  dropped as a default ([milestone11.md 4.10](../planning/milestone11.md#410-p5-spmc-is-dropped)), and
+  kept behind `-DKOIBL_SPMC` to make faster (4.12: not yet faster in a graph).
 - **R18-Q2.** Does pinning (for tile-memory kinds) fit the worker loop's
   "run the most downstream stage" rule without starving other stages?
 - **R18-Q3.** Broadcast with consumers at different speeds: hold credits
