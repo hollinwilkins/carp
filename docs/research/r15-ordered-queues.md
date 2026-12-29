@@ -280,5 +280,5 @@ What was built differs from the plan in small ways:
 | R15-Q2 | Window *W*: how far ahead must geoms run to hide one slow draw group? | Plan step 2 |
 | R15-Q3 | Is an insert on the band's time (option A) cheap enough, or does it need its own stage (B)? | Plan steps 1-2 |
 | R15-Q4 | Across cells: per-cell joins plus a merge, or a reserve per sending cell in one join? Static ticket split, or a ticket bridge? | Plan step 3 |
-| R15-Q6 | Which scan is fastest, and where: the join (J), reduce-scan-propagate (R) or decoupled look-back (L), by block size, producers, unevenness and monoid? | [Parallel scans](#parallel-scans-three-to-benchmark) |
 | R15-Q5 | Per-curve flattening: does the path-monoid scan plus line-count scan beat per-path flattening once geoms balance by cost? | Answered (B28): yes on uneven paths, 9–10% with 3–4 geoms at K = 16; +2% with one geom; no change when paths fit one block |
+| R15-Q6 | Which scan is fastest, and where: the join (J), reduce-scan-propagate (R) or decoupled look-back (L), by block size, producers, unevenness and monoid? | [Parallel scans](#parallel-scans-three-to-benchmark) |
