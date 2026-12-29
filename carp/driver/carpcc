@@ -58,7 +58,7 @@ make -s -C "$REPO/carp/plugin" OUT="$REPO/build/plugin" >&2
 # overlapping itself (M2 P1).
 cat > "$OUT/tile/Makefile" <<MK
 BENCH_DEFS = -DCARP_STATS -D__CARP_DEVICE__ -fstack-usage ${FP[*]} ${DEFS[*]:-} ${FLAGS[*]:-}
-OBJECT_FILES = carp_worker.o $NAME.carp.dev.o carp_main.o
+OBJECT_FILES = carp_worker.o $NAME.carp.dev.o carp_main.o carp_bridge.o
 include $REPO/bench/manycore/common/bench.mk
 vpath %.c $OUT
 print-opts:

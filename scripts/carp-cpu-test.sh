@@ -3,7 +3,10 @@
 # each test built for x86, run once as written (1-4 workers), then with
 # CARP_CPU_JITTER for several seeds and 2, 3 and 8 threads.
 #
-#   scripts/carp-cpu-test.sh [TEST...]   (default: order g1_carp yield kvg kvg2 kvg2-order)
+#   scripts/carp-cpu-test.sh [TEST...]   (default: order g1_carp yield kvg kvg2 kvg2-order hostq hostq-small)
+#
+# hostq also runs once on carp_run_host (CARP_X86_SERIAL=1); hostq-small is
+# hostq with 24-word host rings, so they wrap and fill often.
 #
 # Environment: SEEDS (default 4), SCENE (default shapes-16-256, from
 # build/kvg/sweep; made with kvg-sweep.sh --prepare if missing). Builds go to
@@ -11,7 +14,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTS=("$@")
-[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_carp yield kvg kvg2 kvg2-order)
+[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_carp yield kvg kvg2 kvg2-order hostq hostq-small)
 SEEDS="${SEEDS:-4}" SCENE="${SCENE:-shapes-16-256}"
 SD="$REPO/build/kvg/sweep/$SCENE"
 CC="$REPO/carp/driver/carpcc"
@@ -47,14 +50,17 @@ for t in "${TESTS[@]}"; do
                 kvg2)       build kvg2 "$REPO/tests/kvg2/kvg2.c" "${KVG[@]}" ;;
                 kvg2-order) build kvg2-order "$REPO/tests/kvg2/kvg2.c" "${KVG[@]}" -DKVG2_ORDER=1 ;;
             esac || { fails=$((fails + 1)); continue; } ;;
+        hostq-small) build hostq-small "$REPO/tests/hostq/hostq.c" -DCARP_HOST_RING_WORDS=24 || { fails=$((fails + 1)); continue; } ;;
         *)          build "$t" "$REPO/tests/$t/$t.c" || { fails=$((fails + 1)); continue; } ;;
     esac
     n0=$fails
     check "$t"
+    runs=$((1 + 3 * SEEDS))
+    if [[ $t == hostq* ]]; then check "$t" CARP_X86_SERIAL=1; runs=$((runs + 1)); fi
     for seed in $(seq 1 "$SEEDS"); do
         for w in 2 3 8; do check "$t" CARP_CPU_JITTER=1 CARP_CPU_SEED="$seed" CARP_CPU_WORKERS="$w"; done
     done
-    ((fails == n0)) && echo "$t: PASS ($((1 + 3 * SEEDS)) runs)"
+    ((fails == n0)) && echo "$t: PASS ($runs runs)"
 done
 ((fails == 0)) || { echo "carp-cpu-test: $fails failed"; exit 1; }
 echo "carp-cpu-test: PASS"

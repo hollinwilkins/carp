@@ -1,0 +1,130 @@
+# Milestone 7: the host as a stage
+
+Status: **in progress** (started 2026-12-28). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md). The design is [R17](../research/r17-host-queues.md); this file is the plan and the record.
+
+## Contents
+
+- [1. Goal](#1-goal)
+- [2. Decisions this milestone starts from](#2-decisions-this-milestone-starts-from)
+- [3. Phases and results](#3-phases-and-results)
+- [4. Design](#4-design)
+- [5. Measurements](#5-measurements)
+- [6. Open questions](#6-open-questions)
+
+## 1. Goal
+
+*From user* (2026-12-28):
+- "There should be input and output queues that are driven by the host. A graph can have multiple host-managed input and output queues."
+- "Can we reuse carp_io, carp_emit, carp_pop, carp_close for the queue operations, and just define them differently on host/device?" Then, on making the host a stage and adding `carp_close` to stages as well: "Yes to both."
+- "If you need a host-side coroutine library, use minicoro.h."
+
+Until M6 a run is a batch. The host writes every input to device memory, `carp_run` blocks until every stage has returned, and only then does the host read results. M7 lets the host take part while the graph runs:
+
+```c
+carp_stage *host = carp_host_stage(g);
+carp_output(host, jobs, 16);           // the host feeds jobs
+carp_input(host, results);             // and reads results
+...
+carp_io *io = carp_start(g, opts);
+carp_emit_n(io, 0, job, n);
+int k = carp_pop(io, 0, buf, max);     // waits; 0: results closed and empty
+carp_close(io, 0);                     // end of stream on jobs
+carp_run_stats st = carp_wait(io);
+```
+
+A graph then runs for as long as the host keeps its outputs open.
+
+Done when:
+1. A graph with several host-fed and host-read queues passes on x86 (CPU runtime, jittered; and `carp_run_host`), on the board, and across cells in the simulator. The test covers random record sizes, closes at random points, a stage that closes one output early with `carp_close`, a generator stopped by a control queue, and backpressure (a host that stops popping for a while).
+2. One run on the board stays alive across at least 10⁶ records and ends cleanly when the host closes.
+3. The board's round-trip latency and throughput through host queues are measured. M6's board numbers (g1_carp, kvg2) don't regress.
+4. Everything that ran before still runs: `carp-cpu-test.sh`, the plugin tests, every program on the board, g1_carp across cells.
+
+## 2. Decisions this milestone starts from
+
+- R17 as revised: the host is a stage, the host uses the stage API, and `carp_close` works on both sides.
+- carp keeps its names (stage, queue, pop/emit). The new names are `carp_host_stage`, `carp_start`, `carp_poll`, `carp_wait` and `carp_close`.
+- Host coroutines, if any are written or reworked, use minicoro.h. The host stage itself needs none (4.3).
+
+## 3. Phases and results
+
+| Phase | Status | Result |
+|---|---|---|
+| P1 API, x86 and `carp_close` | done | `tests/hostq` passes on the CPU runtime (1-4 workers, 12 jitter seeds with 2, 3 and 8 threads) and on `carp_run_host`, with 1024- and 24-word host rings; every other program still passes `carp-cpu-test.sh` |
+| P2 board | planned | |
+| P3 cuda-lite (replicant patch, several cells) | planned | |
+| P4 idle cost and the bridges | planned | |
+| P5 write-up | planned | |
+
+## 4. Design
+
+### 4.1 The host stage
+
+- `carp_host_stage(g)` returns a stage kept *outside* the graph's stage array, in `g->host`. `carp_input` and `carp_output` work on it as on any stage. Its queues count it as their producer or consumer, so `carp__check`'s "every queue has a producer and a consumer" holds.
+- Because it isn't in the array:
+  - the cycle check never sees it: host → A → host is allowed (R17, forward progress);
+  - no runtime schedules it;
+  - each platform's run adds what carries its queues (4.2).
+- The bound of a host output is the largest frame the host sends in one commit. It becomes the output bound of the internal `recv` stage that carries it. As for any stage, the host's bounds must fit in carp's 128-word output buffer.
+- One host stage per graph.
+
+### 4.2 Rings
+
+A host queue's transport is the cross-cell bridge's ring, in DRAM:
+- **Host output o** (a queue q the host feeds): host → ring → `recv` → q. `recv` replaces the host as q's producer.
+- **Host input i** (a queue q the host reads): q → `send` → ring → host. `send` replaces the host as q's consumer.
+
+The ring format changes, for the bridges too:
+- **Positions run modulo 2·size.** Today the tail and head are uint32 word counts, and the slot is `count % size`. With a size that isn't a power of two (the bridges use 112), the slot sequence breaks when the count wraps at 2³². A graph that runs indefinitely would reach that. Positions modulo 2·size never wrap wrongly, and full and empty stay distinguishable.
+- **The closed flag is in the tail word:** `tail = 2·position + closed`. The reader reads one word. Waiting on that word (4.4) then wakes the reader both when data arrives and when the ring closes. With a separate closed word, a reader that went to sleep on an unchanged tail would never see the close.
+
+### 4.3 The host's carp_io
+
+- The host's io is a third kind of `carp_io` on the host build, next to step and blocking stages. It has `io->host` set, pointing at the run's session. The host definitions of `carp_try_pop`, `carp_pop`, `carp_pop_n`, `carp_pop_any`, `carp_emit`, `carp_emit_n`, `carp_room` and `carp_close` check it first. `carp_state`, `carp_stage_io`, `carp_yield` and `carp_yield_on` abort on it.
+- **Emits** go into a frame per output: at most `bound` words, sent when full, and at the host's next wait, poll, pop or close. Every emit since the last of those is one commit, as every emit in a stage's step is one commit. `carp_emit_n` keeps its items together, as in a stage.
+- **Pops** read a growing host-side buffer per input. Every host wait, poll, pop and close first drains every host input's ring into its buffer. So the graph never waits on the host for long, and the host can't deadlock it (R17).
+- **Waits** loop: service the rings (flush frames, drain inputs), check, then let the run advance. Advancing is per platform:
+  - x86 CPU runtime: yield the thread;
+  - `carp_run_host`: run one scan of the graph;
+  - board: spin;
+  - cuda-lite: the patched poll that advances the simulator.
+
+  No coroutine is involved: the host stage is the program's own thread.
+- **The session** stays valid after `carp_wait`, so the host can pop what `carp_wait` drained. The next `carp_start` on the graph frees it. Only one run is active at a time.
+
+### 4.4 Waiting on ring words
+
+- `recv` and `send` are step functions. Today an empty `recv` returns `CARP_BLOCKED`, and every scan claims it and tries again.
+- Now `recv` sets `pending = CARP__WAIT_WORD` on its ring's tail word, with `seen` the value it last read. `send` with a full ring waits on the head word the same way. The scan tests the word with one load and no claim.
+- The worker loop stores a step function's wait word on `CARP_BLOCKED`, as it already does for blocking stages.
+
+### 4.5 carp_close in a stage
+
+- `carp_close(io, o)` in a stage:
+  1. commits what the step emitted on o so far, and gives back the rest of o's reservation;
+  2. fences, then decrements o's open count;
+  3. marks o closed in the stage's descriptor.
+- The worker reserves nothing on a closed output, `has_room` ignores it, and `finish_stage` skips it.
+- An emit on a closed output is an error.
+- A tile reads the closed mask from DRAM after it claims a stage, into its local copy, so the scan reads no extra word. A tile whose copy is stale may skip the stage while a closed queue is full. Only a delay: the tile that closed the output has the fresh mask and still runs the stage.
+- On the tiles the mask needs a word in `carp_rt_stage`, which is exactly 192 bytes now. `CARP_RT_STAGE_BYTES` grows to 224 (seven 32-byte lines, so the claim and done lines stay aligned).
+
+### 4.6 Per platform
+
+| Platform | Host queues | Advancing a wait | Start and end |
+|---|---|---|---|
+| x86 CPU runtime | rings in host memory; `send`/`recv` steps mirror the tiles' line by line; C11 atomics for ordering | `sched_yield` | threads start; done count |
+| `carp_run_host` | direct: the host's frames go straight into the queue rings | one scan | the scan loop, split into start and scan |
+| board | rings in the carp heap through the vcache window | spin | the mailbox launch split into start and poll |
+| cuda-lite | rings in the cell's DRAM; `memcpy` to and from the device | patched poll | patched launch and poll |
+
+- The CPU runtime's watchdog counts the host's ring traffic as progress, so a graph waiting on a thinking host isn't a deadlock.
+- On the tiles, `send` and `recv` are built for the board as well as cuda-lite. Their I-cache footprint matters only to graphs that use them, but every program's layout shifts, so M6's board numbers get checked again (P2).
+
+## 5. Measurements
+
+(P2–P4.)
+
+## 6. Open questions
+
+From R17: records over 128 words, abort, a cap on the host's buffers, more than one host stage.

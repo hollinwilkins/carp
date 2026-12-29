@@ -24,12 +24,15 @@ main.riscv: $(LINK_SCRIPT) $(OBJECT_FILES) $(SPMD_COMMON_OBJECTS) $(BSG_MANYCORE
 
 $(OBJECT_FILES): Makefile $(wildcard $(HB_REPO_ROOT)/bench/manycore/common/*.h) $(CARP_DIR)/carp.h
 
-# carp's tile runtime in two objects (carp.h: CARP_IMPL_WORKER, CARP_IMPL_MAIN),
-# so a program's link order can keep the worker loop and the stages apart
-# in the I-cache. The recipe is Makefile.builddefs' %.o rule.
+# carp's tile runtime in three objects (carp.h: CARP_IMPL_WORKER, CARP_IMPL_MAIN,
+# CARP_IMPL_BRIDGE: host queues' send and recv, milestone7.md), so a program's
+# link order can keep the worker loop and the stages apart in the I-cache.
+# The recipe is Makefile.builddefs' %.o rule.
 carp_worker.o: $(CARP_DIR)/carp.c
 	$(RISCV_GCC) $(RISCV_GCC_OPTS) $(OPT_LEVEL) $(spmd_defs) -DCARP_IMPL_WORKER -c $(INCS) $< -o $@ 2>&1 | tee $*.comp.log
 carp_main.o: $(CARP_DIR)/carp.c
 	$(RISCV_GCC) $(RISCV_GCC_OPTS) $(OPT_LEVEL) $(spmd_defs) -DCARP_IMPL_MAIN -c $(INCS) $< -o $@ 2>&1 | tee $*.comp.log
+carp_bridge.o: $(CARP_DIR)/carp.c
+	$(RISCV_GCC) $(RISCV_GCC_OPTS) $(OPT_LEVEL) $(spmd_defs) -DCARP_IMPL_BRIDGE -c $(INCS) $< -o $@ 2>&1 | tee $*.comp.log
 
 include $(BSG_MANYCORE_DIR)/software/mk/Makefile.tail_rules
