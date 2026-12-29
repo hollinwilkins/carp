@@ -1,0 +1,4 @@
+{
+    // clangd reads build/cmake/compile_commands.json (.clangd.template).
+    "recommendations": ["llvm-vs-code-extensions.vscode-clangd"]
+}

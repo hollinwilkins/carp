@@ -26,6 +26,7 @@ scripts/zp-patches.sh revert         # before committing
 | `tools/` (gitignored) | Project-local host-tool prefix `tools/host` and source tarballs |
 | `logs/` (gitignored) | Raw build and run logs |
 | `build/` (gitignored) | `kv260/fw` (bit.bin, dtbo, shell.json) and `kv260/stage` (what gets copied to the board) |
+| `CMakeLists.txt`, `.clangd.template` | The compile database for clangd only (`cmake -S . -B build/cmake`, then `cp .clangd.template .clangd`); the real builds are koiblcc, bench.mk and `scripts/` |
 
 ZynqParrot's build writes into `zynq-parrot/{install,work,riscv,bsg_cadenv}`,
 which upstream's `.gitignore` already covers. Generated machine files land in

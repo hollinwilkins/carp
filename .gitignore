@@ -15,3 +15,6 @@ tests/*/*.a
 tests/*/*.log
 tests/*/bsg_link.ld
 tests/*/main.riscv
+# clangd: the local copy of .clangd.template, and its index.
+.clangd
+.cache/

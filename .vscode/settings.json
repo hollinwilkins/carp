@@ -7,7 +7,8 @@
         "**/tools/host/**": true,
         "**/tools/src/**": true,
         "**/build/**": true,
-        "**/logs/**": true
+        "**/logs/**": true,
+        "**/.cache/**": true
     },
     "search.exclude": {
         "**/zynq-parrot/**": true,

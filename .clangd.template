@@ -1,0 +1,7 @@
+# Copy to .clangd (ignored by git) and change it locally if needed.
+# clangd (e.g. the VS Code clangd extension) reads compile commands from the
+# CMake build directory: configure with `cmake -S . -B build/cmake` first
+# (CMakeLists.txt only describes the flags; the real builds don't use it).
+# Headers have no entry of their own and borrow the flags of a nearby file.
+CompileFlags:
+  CompilationDatabase: build/cmake
