@@ -47,6 +47,7 @@ Done when:
 - **The generic path stays and stays small:** `koibl_emit(io, o, v)` keeps `mpmc` inline and calls out of line for other kinds, so a stage that never takes a handle pays one compare.
 - **Getters take a direction:** `koibl_io_get_out_<kind>(io, o)`, `koibl_io_get_in_<kind>(io, i)`, since inputs and outputs are numbered apart; handle types are `koibl_<kind>_out` and `koibl_<kind>_in`.
 - **`spsc` before `spmc`:** `spsc` exists and removes stages; `spmc` waits on R18-Q1.
+- **As few implicit buffers as possible** (*from user*, 2026-12-29: "the less implicit buffers we have with these queue designs the better"). An implicit buffer is one the stage didn't ask for and the queue's capacity doesn't count: today's `q_p` before each send, and `mpmc`'s output buffer in DMEM. Direct `spsc` outputs remove the first and `spmc` the second. A buffer that remains, such as an `spsc` ring's DRAM overflow, is counted in the queue's capacity (`koibl_queue_new`'s `cap`), so the host sizes it and reports it like any queue.
 - **An `spsc` ring lives in a tile's memory if it fits, and spills to DRAM** (*from user*, [4.5](#45-where-an-spsc-ring-lives)).
 - **Not in M11:** pinning a consumer to its ring's tile for local reads (R18-Q2), broadcast (R18-Q3), and an ordered kind (after M10-Q3).
 
