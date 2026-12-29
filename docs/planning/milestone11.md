@@ -47,6 +47,7 @@ Done when:
 - **The generic path stays and stays small:** `koibl_emit(io, o, v)` keeps `mpmc` inline and calls out of line for other kinds, so a stage that never takes a handle pays one compare.
 - **Getters take a direction:** `koibl_io_get_out_<kind>(io, o)`, `koibl_io_get_in_<kind>(io, i)`, since inputs and outputs are numbered apart; handle types are `koibl_<kind>_out` and `koibl_<kind>_in`.
 - **`spsc` before `spmc`:** `spsc` exists and removes stages; `spmc` waits on R18-Q1.
+- **An `spsc` ring lives in a tile's memory if it fits, and spills to DRAM** (*from user*, [4.5](#45-where-an-spsc-ring-lives)).
 - **Not in M11:** pinning a consumer to its ring's tile for local reads (R18-Q2), broadcast (R18-Q3), and an ordered kind (after M10-Q3).
 
 ## 3. Phases and results
@@ -98,7 +99,14 @@ The host rings (`koibl__ring`, `koibl__ring_ops`, R17) are also single-writer ri
 
 With one producer instance nobody else claims slots, so the producer owns `tail`. Before a step the worker reserves the output's bound as now; the block's `slot`, `pos` and `end` point at the reserved slots. `koibl_spmc_emit(h, v)` stores to `slot[pos++]`; when `pos == end`, an out-of-line call commits what was written (the slots' sequence words, then `tail`), reserves more, and may wait. Records stay contiguous because only this producer writes. The generic `koibl_emit` on such an output takes the same path, out of line.
 
-### 4.5 The debug check (P6)
+### 4.5 Where an `spsc` ring lives
+
+*From user* (2026-12-29): "tile's memory if it fits, spill to DRAM." This is the overall plan's rule (overview.md: "Spill to DRAM, keep data on chip when possible") and R5's spill design ([R5](../research/r5-queues.md#spilling-a-queue-to-dram)):
+- **At setup** the host puts the ring in a tile's DMEM arena (`koibl_bridge_arena`, `KOIBL_BRIDGE_WORDS`) if there is room; if there isn't, the whole ring goes in DRAM.
+- **At run time**, when a ring in DMEM is full, the producer writes to an overflow ring in DRAM and sets a flag the consumer reads. An `spsc` queue is in order, so every later commit goes to the overflow until it drains, and then the producer switches back.
+- **Across cells** the overflow can't be in the consumer's cell's DRAM: the producer's DRAM addresses reach only its own cell. It goes in the producer's cell's DRAM, and a send stage moves it into the ring as room appears. That is what `q_p` and send do now, for every commit; with a direct `spsc` output, they handle only the overflow.
+
+### 4.6 The debug check (P6)
 
 Under `KOIBL_DEBUG_HANDLES`, every block has a generation word that every wait increments, and the inline operations take the generation read when the stage copied the fields; a mismatch traps with the stage and output. The release build has neither.
 
@@ -110,5 +118,5 @@ To come (P7): `koibl_io`'s size (largest block times `KOIBL_MAX_IO`, in 4 KB of 
 
 - **M11-Q1** (P5): Is the in-place gain worth having (R18-Q1)? A stage switch is about 423 cycles and the copy about 2 cycles a word, so it likely matters only for long records. If not, `spmc` is dropped.
 - **M11-Q2** (P1): Does a union of blocks fit DMEM with `KOIBL_MAX_IO` outputs, or does `koibl_io` need blocks sized per stage (a table of offsets the worker uses)?
-- **M11-Q3** (P3): A producer writing an `spsc` ring in another cell makes remote stores from a busy stage, where send did it from a stage that only sends. Does it stall on the ring's room more than send did, and does the worker's "can run" test need a fresher `head`?
-- **M11-Q4** (P2): Where should an `spsc` ring within a cell live? In some tile's DMEM, the consumer unpinned reads it with remote loads; in DRAM, it reads it with DRAM loads. Measure both against `mpmc`.
+- **M11-Q3** (P3): Does a producer that writes straight into another cell's ring stop more often than it does with send between them? With send, the producer emits into `q_p`, in its own cell's DRAM, and only send waits when the ring (`KOIBL_RING_WORDS`, 112 words) is full; `q_p` absorbs up to 64 more items meanwhile. Without send, a full ring stops the producer itself. Measure on g1_koibl and kvg2 across cells; if it does, the fix is the spill below (overflow into the producer's own DRAM, drained by a send stage), or a larger ring.
+- **M11-Q4** (P2), *answered by user* (2026-12-29): "tile's memory if it fits, spill to DRAM." See [4.5](#45-where-an-spsc-ring-lives).
