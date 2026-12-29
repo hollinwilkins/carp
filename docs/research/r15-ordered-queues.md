@@ -29,6 +29,7 @@
 - [Prior work](#prior-work)
 - [kvg2 on ordered queues](#kvg2-on-ordered-queues)
 - [Across cells](#across-cells)
+- [Parallel scans: three to benchmark](#parallel-scans-three-to-benchmark)
 - [Plan](#plan)
 - [Open questions](#open-questions)
 
@@ -196,6 +197,66 @@ Atomics never cross a cell: a tile's DRAM addresses reach only its own cell, and
 
 With one producer cell (kvg2's `KVG_SPREAD`: geoms in cell 0, bands in cells 1-3) no split is needed: every ticket is dynamic in cell 0, the order stages live in cell 0, and their output queues are bridged to the bands like any other cross-cell queue. That is what plan step 3 builds.
 
+## Parallel scans: three to benchmark
+
+A monoid join has one owner, so one tile at a time does every insert and
+release. The producers already compute the values in parallel; the owner
+does the bookkeeping, one queue pop, an insert of at most two combines, and
+a release of one more combine per ticket. That is a bottleneck only when
+tickets are small and the combine is cheap, so the owner's fixed cost per
+ticket outweighs a producer's work (R15-Q3).
+
+*From user* (2026-12-29): "I think 1 and 2 would be good implementations to
+benchmark against each other, in addition to the existing implementation."
+The three:
+
+| | Name | How | Serial part | Order of results |
+|---|---|---|---|---|
+| **J** | The join (today) | A producer sends (ticket, value) per ticket; the owner inserts and releases an exclusive scan | everything but the values | in order, from the owner |
+| **R** | Reduce, scan, propagate | A producer combines a block of *K* items and writes their local prefixes in place; the owner (J) scans the block totals; a propagate stage with many instances adds each block's prefix to its items | one ticket per *K* items | any order, per block |
+| **L** | Decoupled look-back | No owner. A producer publishes its block's total with flag A, walks back over its predecessors until a flag P, publishes its inclusive prefix with P, and writes its items | none; a walk per block | any order, per block |
+
+**L in koibl:**
+- **Each descriptor word has one writer, so it needs no compare-and-swap.**
+  The flag shares the word with a value of 30 bits or less, as in
+  `scan_lookback`; a wider value is written first, then `koibl_fence`, then
+  the flag.
+- **A waiting producer parks.** It returns `KOIBL_BLOCKED` after
+  `koibl_yield_on` the word it reads, so it doesn't hold its worker. That
+  answers the objection under [Prior work](#prior-work), with the
+  following argument. Call *t* the oldest ticket without flag A. Every
+  ticket before *t* has published its total, so *t*'s walk reaches ticket
+  0's P without waiting. The walk may be long (up to the window), but it
+  always ends. Its producer is running, since an instance holds one ticket
+  and claims in order. So the wait-for chain ends at *t*, as for the join
+  (see [Bounds and forward progress](#bounds-and-forward-progress)).
+- **The window** is kept as for the join: descriptors in a ring of *W*
+  slots, a ticket claimed only once the slot's previous ticket has P.
+- **Across cells it doesn't work as is:** a walk reads its predecessors'
+  words with loads, and DRAM addresses reach only their own cell. Within a
+  cell, then, with the [per-cell split](#across-cells) between cells.
+
+**R** is the join with tickets *K* times coarser and a stage added after
+it. Per-curve flattening does the first part already (B28). Its release
+still adds the line-count prefix to the records in the owner, which R
+moves into the propagate stage.
+
+**What to measure.** A koibl graph benchmark: an exclusive scan of *N*
+values in DRAM into an output array, checked against a sequential scan, in
+three graphs, one per variant. Swept:
+- block size *K*: 1, 16, 256 (J's *K* = 1 is today's prefix-sum example);
+- producers: 1 up to the workers in the cell;
+- work per item, even and uneven (a few items 100 times slower), because
+  L's walks wait when tickets finish out of order and J's don't;
+- the monoid: a 32-bit add, and a wider one with a costlier combine (an
+  affine map, or kvg2's path monoid).
+
+Report cycles per element, the owner's share of busy cycles (J, R), the
+walk length and its DRAM loads (L), and each variant's code size. Run on
+the CPU runtime for correctness, then the simulator for cycles, one run at
+a time. The raw `scan_lookback` (B9) is the floor for L without koibl's
+stage costs.
+
 ## Plan
 
 1. **Join library** (`koibl/device/koibl_join.h`): window, insert, release for a value monoid and for chunk concatenation, running in a consumer's step (option A). Tests in the style of `bench/manycore/q_mpmc`:
@@ -219,4 +280,5 @@ What was built differs from the plan in small ways:
 | R15-Q2 | Window *W*: how far ahead must geoms run to hide one slow draw group? | Plan step 2 |
 | R15-Q3 | Is an insert on the band's time (option A) cheap enough, or does it need its own stage (B)? | Plan steps 1-2 |
 | R15-Q4 | Across cells: per-cell joins plus a merge, or a reserve per sending cell in one join? Static ticket split, or a ticket bridge? | Plan step 3 |
+| R15-Q6 | Which scan is fastest, and where: the join (J), reduce-scan-propagate (R) or decoupled look-back (L), by block size, producers, unevenness and monoid? | [Parallel scans](#parallel-scans-three-to-benchmark) |
 | R15-Q5 | Per-curve flattening: does the path-monoid scan plus line-count scan beat per-path flattening once geoms balance by cost? | Answered (B28): yes on uneven paths, 9–10% with 3–4 geoms at K = 16; +2% with one geom; no change when paths fit one block |
