@@ -41,7 +41,7 @@ After M8:
 | P1 | Vendor bsg_manycore's tile pieces; koiblcc builds the tile program itself (no bench.mk) | Done (ecec964) |
 | P2 | The mailbox at a fixed address; the stack table in the tile program; stacks assigned by tile 0's setup from a host-sized stack heap | Done (0ee74ec) |
 | P3 | BlackParrot out of koiblcc: hb-bench.sh builds it from `foo.koibl.host.c` | Done (a859201) |
-| P4 | Tests: x86, the board (against M7), one multi-cell simulation | x86 passes; the board and the simulation run with M9's P5 |
+| P4 | Tests: x86, the board (against M7), one multi-cell simulation | x86 and the board pass (§5); the simulation runs with M9's P5 |
 | P5 | Docs | |
 
 ## 4. Design
@@ -81,7 +81,22 @@ The tile build (prefix-sum, the mailbox program): `koibl_mbox` at 0x10; `koibl__
 
 x86 (`SEEDS=2 scripts/koibl-cpu-test.sh`, all 10 programs): pass.
 
-The board, against M7: with M9's P5.
+The board, BlackParrot as host (hammerblade bitstream, 2×2), against M7 (2026-12-29, logs `logs/hb-board-*-20261229-11*`). All 12 programs pass: switch, g1_koibl, order, yield, hostq, hostq_bench, hostq_idle, kvg, kvg2, prefix-sum, and the hand-written g1_api, g1_bp and bp_mmio.
+
+| Measure | M7 | M8 |
+|---|---|---|
+| switch, cycles per switch | 423 | 421 |
+| g1_koibl stream w=1/2/3/4, cycles/item | 371.44 / 179.14 / 121.15 / 91.83 | 369.36 / 179.49 / 121.72 / 91.88 |
+| yield w=1, cycles | 1,492,150 | 1,491,945 |
+| order scan w=1, cycles | 871,010 | 872,649 |
+| prefix-sum n=10000, cycles | 5,656,948 | 5,667,780 |
+| hostq_bench latency w=1 / w=4 | 4438 / 3818 | 4756 / 4080 |
+| hostq_bench stream w=1 / w=4 | 228.3 / 155.7 | 228.1 / 158.8 |
+| hostq_bench in w=1 / w=4 | 128.4 / 76.7 | 128.9 / 77.3 |
+
+The tiles' numbers are M7's to within 0.3%. hostq_bench's latency is 7% higher, the same on a second run. It is the one measure that goes through BlackParrot's host stage for each record; B32 (after M7) moved BlackParrot's host coroutines to minicoro, the likely cause (not checked).
+
+The hand-written tests (`tests/*/Makefile`, bench.mk and their own bsg_link.ld) put the mailbox at 0x8, not 0x10. They hung until `KOIBL_MBOX_ADDR` became a default that `hb_prebuild_bp` overrides from the tile ELF.
 
 ## 6. Open questions
 

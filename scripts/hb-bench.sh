@@ -77,9 +77,11 @@ hb_prebuild_bp() {
     "$bin/riscv64-unknown-elf-nm" "$elf" |
         awk '$3 == "koibl_mbox" { printf "#define KOIBL_MBOX 0x%sU\n", $1; f = 1 }
              END { if (!f) print "#error koibl_mbox not in the tile program" }' > "$out/$bp/mbox.h"
-    # bp/flags: extra compiler flags for this program ($HB_REPO is expanded)
-    local flags=""
-    [[ -f "$src/flags" ]] && flags="$(eval echo "$(cat "$src/flags")")"
+    # bp/flags: extra compiler flags for this program ($HB_REPO is expanded).
+    # koibl.c's BlackParrot side finds the mailbox at KOIBL_MBOX_ADDR, 0x10 in
+    # koiblcc's builds; a bench.mk build puts it elsewhere.
+    local flags="-DKOIBL_MBOX_ADDR=$(awk '{ print $3 }' "$out/$bp/mbox.h")"
+    [[ -f "$src/flags" ]] && flags+=" $(eval echo "$(cat "$src/flags")")"
     rm -f "$out/$bp.riscv"
     # shellcheck disable=SC2086
     "$bin/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d \

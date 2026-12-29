@@ -215,8 +215,12 @@ typedef struct { uint32_t ring, size, head, _pad; } koibl_recv_state;
 // The tiles' mailbox (koibl_mbox, in each tile's memory), at a fixed
 // address: koiblcc's linker script (koibl/driver/koibl-tile.ld) places it
 // right after crt.S's interrupt table, so a host needs nothing from the
-// tile build to launch it (milestone8.md 4.2).
+// tile build to launch it (milestone8.md 4.2). A tile program linked some
+// other way (tests/*/Makefile's bench.mk builds, with their own bsg_link.ld)
+// has it elsewhere: its host passes -DKOIBL_MBOX_ADDR (scripts/hb-bench.sh).
+#ifndef KOIBL_MBOX_ADDR
 #define KOIBL_MBOX_ADDR 0x10u
+#endif
 #define KOIBL_MB_GO     0   // sequence number; BlackParrot writes it last; < 0 stops
 #define KOIBL_MB_DESC   1   // koibl_desc address
 #define KOIBL_MB_DONE   2   // tile 0: the sequence number when the run is over
