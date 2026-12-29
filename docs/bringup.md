@@ -1777,3 +1777,25 @@ platform."
   (4.3× at one item per ticket, 12–20% from 16), loses for uneven work
   (2.6×). W1 beats the join by 43% on near-even segment lengths and ties it
   on very uneven ones, so kvg2 keeps its join (milestone10.md 5.3).
+
+#### B38. Queue kinds and handles (M11, 2026-12-29)
+
+- **Blocks per port.** The tiles' `koibl_io` has one block per input and
+  output, a union of the kinds (`mpmc`, `spsc`), with a 4-bit kind per port
+  in one word (`koibl_io.kinds`). It is 240 bytes, against M10's 268.
+- **`spsc` is the bridge ring.** Send and recv are one ordinary step,
+  `koibl__copy`. A single-instance producer writes the other cell's ring
+  itself, and a sole consumer reads it if the ring holds the queue's
+  capacity (`KOIBL_BRIDGE_DIRECT`). kvg2 across cells takes 57% fewer
+  steps. The host rings already had the same layout, so host queues are
+  `spsc` too, and the tiles' `koibl__send` and `koibl__recv` are gone.
+- **Spans**: `koibl_out_span` / `koibl_out_wrote` on every backend, and
+  `koibl_io_get_{out,in}_{mpmc,spsc}`. `-DKOIBL_DEBUG_HANDLES` fails a run
+  that writes a span after a wait (`KOIBL_ERR_HANDLE`, `tests/handles`).
+- **`spmc` dropped**: in-place emits save 13–16 cycles an item
+  (`tests/emitbench`), but only with a strided typed emit.
+- **Cost**: against M10 on manycore2c, switch is +9.7% (I-cache placement:
+  the hot runtime and stage code exceed the 4 KB I-cache) and hostq_bench's
+  one-worker round trip +5%. Everything else is within ±1% or faster. x86
+  suite, board set and the 4×2 and BlackParrot 2×2 grid checks pass
+  (milestone11.md 5).

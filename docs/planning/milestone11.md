@@ -1,6 +1,6 @@
 # Milestone 11: explicit io types, typed handles over queue kinds
 
-Status: **in progress** (P1-P7 done), after M10, last of M12, M13, M10, M11 (*from user*, 2026-12-29). Runs "across cells" are on M13's two-cell bitstream, not the simulator (*from user*, 2026-12-29: "Don't bother with hardware simulation tests anymore"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **done** (2026-12-29), after M10, last of M12, M13, M10, M11 (*from user*, 2026-12-29). Runs "across cells" are on M13's two-cell bitstream, not the simulator (*from user*, 2026-12-29: "Don't bother with hardware simulation tests anymore"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -62,7 +62,7 @@ Done when:
 | P5 | R18-Q1: a microbenchmark of in-place emits against the buffer and copy, by record length; `spmc` if it pays | Done ([4.10](#410-p5-spmc-is-dropped)): in place saves 13-16 cycles an item (3% at one item, 15% at 64), but only with a typed, strided emit; the layout `koibl_emit` could write in place costs every queue 5-8%. `spmc` is dropped |
 | P6 | The debug check (a generation counter every wait bumps) | Done ([4.11](#411-p6-as-built)): spans (`koibl_out_span`, `koibl_out_wrote`) and the kind getters on tiles and hosts; `-DKOIBL_DEBUG_HANDLES` fails a run that writes a span after a wait with `KOIBL_ERR_HANDLE`, on one cell and across cells. The release build is unchanged (switch 645 on both) |
 | P7 | Tests: x86 (jittered), the board, across cells; measurements | Done ([5](#5-measurements)): x86 suite (23 tests, jittered) passes; the board set passes on manycore2c, one cell and across cells, and the grid checks (backends, handles, hostq on the 4×2; backends, handles on BlackParrot's 2×2) pass. Against M10: switch +9.7%, everything else within ±1% or faster; `koibl_io` 240 bytes (−28), `koibl_worker` +180 bytes |
-| P8 | Docs: bringup.md, R18, README's stage API, overview.md | |
+| P8 | Docs: bringup.md, R18, README's stage API, overview.md | Done: bringup.md B38, R18 (Q1 answered, Q5 built, the kinds table), overview.md. README is left alone: it has the user's own uncommitted edits, and M11 removed nothing from the stage API it describes |
 
 ## 4. Design
 

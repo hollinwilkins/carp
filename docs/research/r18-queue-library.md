@@ -266,8 +266,8 @@ host's choice ([milestone11.md](../planning/milestone11.md)):
 |---|---|---|
 | `mpmc` | t2t | `koibl_mpmc`, today's queue |
 | `spsc` | c2c | the bridges' ring: one writer per word, no atomics, commits as frames; can cross cells |
-| `spmc` | t2tdirect | one producer, emits written straight into DRAM slots |
-| `host_spsc` | | the host's rings, only if they can't be `spsc` |
+| `spmc` | t2tdirect | one producer, emits written straight into DRAM slots; dropped in M11 (R18-Q1) |
+| `host_spsc` | | the host's rings, only if they can't be `spsc`; not needed: they are `spsc` (M11 P4) |
 
 What was called c2cdirect is not a kind: it is a producer given an `spsc`
 output into the consumer's cell, so the host leaves out the send stage.
@@ -321,6 +321,11 @@ each way.
 - **R18-Q1.** Is the in-place gain worth having? A stage switch is about
   423 cycles (M7) and the copy about 2 cycles a word, so it likely matters
   only for stages that emit long records. Measure before building.
+  **Answered** (M11 P5, `tests/emitbench`): in place saves 13-16 cycles an
+  item, 3% at one-item records and 15% at 64. An `mpmc` slot is
+  `{seq, value}`, so only a typed, strided emit gets it, and the linear
+  layout the generic emit could use costs every queue 5-8%. `spmc` is
+  dropped ([milestone11.md 4.10](../planning/milestone11.md#410-p5-spmc-is-dropped)).
 - **R18-Q2.** Does pinning (for tile-memory kinds) fit the worker loop's
   "run the most downstream stage" rule without starving other stages?
 - **R18-Q3.** Broadcast with consumers at different speeds: hold credits
@@ -342,3 +347,8 @@ each way.
   [The rules for a handle](#the-rules-for-a-handle)). Left to check when
   building it: the costs above, and a debug build that catches a field
   copy kept across a wait (a generation counter every wait bumps).
+  **Built** (M11): blocks per port, spans (`koibl_out_span`,
+  `koibl_out_wrote`) and `-DKOIBL_DEBUG_HANDLES`, which counts each stage's
+  waits in its coroutine and fails the run with `KOIBL_ERR_HANDLE`.
+  `koibl_io` is 240 bytes (M10: 268) and `koibl_worker` 180 bytes larger
+  ([milestone11.md 4.11, 5](../planning/milestone11.md#411-p6-as-built)).
