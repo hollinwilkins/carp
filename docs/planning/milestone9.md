@@ -42,7 +42,7 @@ Done when:
 | P2 | manycore-example on the KV260 at 2×2 (no BlackParrot): utilization, timing, P1's programs | Sized from the BlackParrot build's routed design instead (§5.2); no 2×2 manycore-only bitstream |
 | P3 | A bigger machine, sized from P2; bitstream; P1's programs | Done: 4×2 (`board/kv260/machines`, patch 0006), 10 of 10 programs pass (§5.3) |
 | P4 | koiblcc and the scripts take the machine | Done (7c747e9, e0510cd, 9d165a5) |
-| P5 | Tests with M8's (x86, both bitstreams, one multi-cell simulation); docs | |
+| P5 | Tests with M8's (x86, both bitstreams, one multi-cell simulation); docs | Done: x86, the BlackParrot flow (milestone8.md §5), the ARM flow on both bitstreams and the simulation pass; bringup.md B34 |
 
 ## 4. Design
 

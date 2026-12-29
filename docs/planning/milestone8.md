@@ -41,8 +41,8 @@ After M8:
 | P1 | Vendor bsg_manycore's tile pieces; koiblcc builds the tile program itself (no bench.mk) | Done (ecec964) |
 | P2 | The mailbox at a fixed address; the stack table in the tile program; stacks assigned by tile 0's setup from a host-sized stack heap | Done (0ee74ec) |
 | P3 | BlackParrot out of koiblcc: hb-bench.sh builds it from `foo.koibl.host.c` | Done (a859201) |
-| P4 | Tests: x86, the board (against M7), one multi-cell simulation | x86 and the board pass (§5); the simulation runs with M9's P5 |
-| P5 | Docs | |
+| P4 | Tests: x86, the board (against M7), one multi-cell simulation | Done: all pass (§5) |
+| P5 | Docs | Done (bringup.md B33) |
 
 ## 4. Design
 
@@ -95,6 +95,8 @@ The board, BlackParrot as host (hammerblade bitstream, 2×2), against M7 (2026-1
 | hostq_bench in w=1 / w=4 | 128.4 / 76.7 | 128.9 / 77.3 |
 
 The tiles' numbers are M7's to within 0.3%. hostq_bench's latency is 7% higher, the same on a second run. It is the one measure that goes through BlackParrot's host stage for each record; B32 (after M7) moved BlackParrot's host coroutines to minicoro, the likely cause (not checked).
+
+One multi-cell simulation (`pod_X2Y2_ruche_X4Y2_hbm`, 2×2 cells of 4×2 tiles; g1_koibl with `-DN_IDS=256 -DG1_PHASES=0x108 -DG1_SPREAD=1`, built with `koiblcc --hb`): PASS, stream w=4 122.59 cycles per item in 180 steps (M7: 124.00 in 178). 96 s of wall time, 8.2 GB peak RSS.
 
 The hand-written tests (`tests/*/Makefile`, bench.mk and their own bsg_link.ld) put the mailbox at 0x8, not 0x10. They hung until `KOIBL_MBOX_ADDR` became a default that `hb_prebuild_bp` overrides from the tile ELF.
 
