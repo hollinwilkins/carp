@@ -21,7 +21,7 @@ for sc in "${SCENES[@]}"; do
     [[ -n "$PREP" ]] && continue
     out="$REPO/build/kvg/sweep/$sc.txt"
     echo "== $sc"
-    HB_TIMEOUT=${HB_TIMEOUT:-7200} HB_BENCH_ARGS="-I$REPO/third_party/koivg -I$REPO/tests/kvg -I$dir -DKVG_PNG=0 -DKVG_CONFIGS=1" \
+    HB_TIMEOUT=${HB_TIMEOUT:-7200} HB_BENCH_ARGS="-I$REPO/dependencies/koivg -I$REPO/tests/kvg -I$dir -DKVG_PNG=0 -DKVG_CONFIGS=1" \
         "$REPO/scripts/hb-board.sh" run kvg kvg 2 2 > "$out.log" 2>&1 || true
     grep -E "^(kvg|stream|bulk|== rc)" "$out.log" | tee "$out"
 done

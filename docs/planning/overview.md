@@ -168,7 +168,7 @@ Left for later, from the earlier outline (*from user:* hardware changes are opti
 | `bench/manycore/` | Microbenchmark programs, one folder each (as `wake_latency`) | M1 (exists) |
 | `tests/` | Programs that check results on the board and in simulation | M1 |
 | `koibl/plugin/`, `koibl/driver/` | The Clang plugin and compiler driver | M2 |
-| `third_party/koivg/` | Our copy of koivg | M3 |
+| `dependencies/koivg/` | Our copy of koivg | M3 |
 | `scripts/` | Build, simulation and board scripts (`hb-sim.sh`, `hb-board.sh`, …) | exists |
 | `patches/` | Patches to upstream submodules | exists |
 

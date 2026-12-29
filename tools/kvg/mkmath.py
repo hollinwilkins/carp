@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate third_party/koivg/kvg_math.h from newlib's fdlibm float sources.
+"""Generate dependencies/koivg/kvg_math.h from newlib's fdlibm float sources.
 
 The tiles, BlackParrot and the x86 reference must agree bit for bit, so all
 three use these same float functions instead of their own libm.  Exact

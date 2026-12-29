@@ -1,6 +1,6 @@
 # kvg-tool (x86, koicc) and kvg_dev_gen.h. Run from the repo: make -C tools/kvg
 REPO := $(abspath ../..)
-KOIVG := $(REPO)/third_party/koivg
+KOIVG := $(REPO)/dependencies/koivg
 OUT := $(REPO)/build/kvg
 KOICC ?= $(HOME)/.t3/projects/koicc/build/bin/koicc
 CFLAGS := -O2 -g -I$(KOIVG) -I$(KOIVG)/dependencies/kb -Wno-unused-function -fno-fast-math -ffp-contract=off \

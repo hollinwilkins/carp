@@ -1,6 +1,6 @@
 # R14: splitting koivg's draw step into a koibl pipeline
 
-**Status:** first pass from source reading (2026-12-27). Line numbers are in our `third_party/koivg/koivg.h`. Nothing here has been built.
+**Status:** first pass from source reading (2026-12-27). Line numbers are in our `dependencies/koivg/koivg.h`. Nothing here has been built.
 
 **Question** (*from the user*, after M3: "So this is just to get something rendering?"): M3's `draw` stage does a whole draw (flatten, tile, sort, strips) in one step on one tile. How should that work be split into koibl stages, with bounded queues between them, so that koibl runs koivg's pipeline rather than one big step?
 

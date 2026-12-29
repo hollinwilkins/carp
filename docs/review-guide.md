@@ -12,7 +12,7 @@ This repo holds about 9,100 lines of our own code, plus a 490-line patch set:
 Not ours, and not for line-by-line review:
 
 - `zynq-parrot/`, a submodule, never edited.
-- `third_party/koivg/`, a verbatim copy of koivg (see `PROVENANCE.md`), except for `kvg_dev.h`.
+- `dependencies/koivg/`, a verbatim copy of koivg (see `PROVENANCE.md`), except for `kvg_dev.h`.
 - `kvg_dev_gen.h`, which `tools/kvg/extract.py` generates from koivg.
 
 The guide reads in order of risk: the parts where a bug costs the most come first.

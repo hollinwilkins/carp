@@ -1,6 +1,6 @@
 # R15: out-of-order work, in-order joins, and monoid joins
 
-**Status:** plan steps 1-4 built and measured (2026-12-28; step 4, per-curve flattening by tag blocks with a line-count scan in the join, in [bringup.md B28](../bringup.md)): `koibl/include/koibl_order.h`, `tests/order`, and kvg2's `KVG2_ORDER=1`. Results in [bringup.md B24-B26](../bringup.md#r15-out-of-order-work-and-in-order-joins): the joins pass on x86 and the board at 1-4 workers; kvg2 on tickets and joins is byte-identical everywhere, 1-14% faster than `path % G` on the shapes scenes, 21-25% faster on a skewed scene with 2-4 geoms, and 7% faster across four cells in simulation. Line numbers are in our `third_party/koivg/koivg.h` and the koibl tree.
+**Status:** plan steps 1-4 built and measured (2026-12-28; step 4, per-curve flattening by tag blocks with a line-count scan in the join, in [bringup.md B28](../bringup.md)): `koibl/include/koibl_order.h`, `tests/order`, and kvg2's `KVG2_ORDER=1`. Results in [bringup.md B24-B26](../bringup.md#r15-out-of-order-work-and-in-order-joins): the joins pass on x86 and the board at 1-4 workers; kvg2 on tickets and joins is byte-identical everywhere, 1-14% faster than `path % G` on the shapes scenes, 21-25% faster on a skewed scene with 2-4 geoms, and 7% faster across four cells in simulation. Line numbers are in our `dependencies/koivg/koivg.h` and the koibl tree.
 
 **Question** (*from the user*, after M5):
 - "We need to have queues that can run out of order operations, and then a way to join back together in order."

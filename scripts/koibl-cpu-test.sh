@@ -18,7 +18,7 @@ TESTS=("$@")
 SEEDS="${SEEDS:-4}" SCENE="${SCENE:-shapes-16-256}"
 SD="$REPO/build/kvg/sweep/$SCENE"
 CC="$REPO/koibl/driver/koiblcc"
-KVG=(-I"$REPO/third_party/koivg" -I"$REPO/tests/kvg" -I"$SD" -DKVG_PNG=0)
+KVG=(-I"$REPO/dependencies/koivg" -I"$REPO/tests/kvg" -I"$SD" -DKVG_PNG=0)
 fails=0
 
 build() {   # build NAME SOURCE ARGS...

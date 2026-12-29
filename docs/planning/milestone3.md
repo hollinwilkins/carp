@@ -49,15 +49,15 @@ In order. Each phase ends with something that runs.
 
 | Phase | Status | Where |
 |---|---|---|
-| P1 our copy of koivg, the scene tool and the references | Done | `third_party/koivg/`, `tools/kvg/` |
-| P2 the device subset and the graph on x86 | Done (bit-exact) | `third_party/koivg/kvg_dev.h`, `tests/kvg/kvg.c`, `koibl/host/x86/` |
+| P1 our copy of koivg, the scene tool and the references | Done | `dependencies/koivg/`, `tools/kvg/` |
+| P2 the device subset and the graph on x86 | Done (bit-exact) | `dependencies/koivg/kvg_dev.h`, `tests/kvg/kvg.c`, `koibl/host/x86/` |
 | P3 the graph on the board | Done (bit-exact, PNG identical; [bringup.md B15](../bringup.md)) | `tests/kvg/` |
 | P4 measurements | Done ([bringup.md B20](../bringup.md)) | `tests/kvg/`, `tools/kvg/` |
 | P5 write-up | Done (B15, B19, B20; [milestone5.md](milestone5.md) carries on) | `docs/` |
 
 ### 3.1 P1: our copy of koivg, the scene tool and the references
 
-- `third_party/koivg/`: `koivg.h` and the hw headers it needs, from hw `d177f61`, with the **hybrid backend removed** (*from user*). The removal is one commit so it can be read on its own.
+- `dependencies/koivg/`: `koivg.h` and the hw headers it needs, from hw `d177f61`, with the **hybrid backend removed** (*from user*). The removal is one commit so it can be read on its own.
 - `tools/kvg/kvg-scene`: an x86 program built with koicc. Given a scene name and size, it:
   1. generates the scene through koivg's API (a seeded random set of filled and stroked paths, [4.1](#41-the-pipeline));
   2. renders it with the **CPU backend**, and writes the reference PNG (RGBA8, sRGB-encoded, as `kvg_encode` writes it) and the float target;
@@ -67,7 +67,7 @@ In order. Each phase ends with something that runs.
 
 ### 3.2 P2: the device subset and the graph on x86
 
-- `third_party/koivg/kvg_dev.h`: the subset of `koivg.h` the stages call (types, flattening and stroking, tile walk, strip and cell helpers, blend), copied with the source line of each piece. It must compile for RV32 (tiles), RV64 (BlackParrot) and x86.
+- `dependencies/koivg/kvg_dev.h`: the subset of `koivg.h` the stages call (types, flattening and stroking, tile walk, strip and cell helpers, blend), copied with the source line of each piece. It must compile for RV32 (tiles), RV64 (BlackParrot) and x86.
 - `tests/kvg/kvg.c`: the koibl program, one source file: the `draw` and `fine` stages and BlackParrot's `main` ([4.2](#42-the-graph)).
 - `koibl/host/x86/`: a host runtime for x86 that runs a koibl program with `koibl_run_host`, so the whole program runs natively. The x86 run must reproduce the reference PNG byte for byte before anything goes to the board.
 
@@ -152,7 +152,7 @@ Queue and scratch high-water marks are what's compared with the GPU's lines, til
 
 | Path | Contents |
 |---|---|
-| `third_party/koivg/` | Our copy of koivg and the hw headers (hybrid removed), and `kvg_dev.h` |
+| `dependencies/koivg/` | Our copy of koivg and the hw headers (hybrid removed), and `kvg_dev.h` |
 | `tools/kvg/` | `kvg-scene` and `kvg-gpu` (x86, koicc), scene generator shared by both |
 | `tests/kvg/kvg.c` | The koibl program |
 | `koibl/host/x86/` | x86 host runtime |

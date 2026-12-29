@@ -1,7 +1,7 @@
 // koivg's CPU backend as a koibl graph (docs/planning/milestone3.md 4.1-4.3):
 // the stages run on the tiles, main() on BlackParrot. Built by koiblcc:
 //
-//   koibl/driver/koiblcc tests/kvg/kvg.c -I$PWD/third_party/koivg -I$PWD/tests/kvg \
+//   koibl/driver/koiblcc tests/kvg/kvg.c -I$PWD/dependencies/koivg -I$PWD/tests/kvg \
 //       -I$PWD/build/kvg/sweep/shapes-16-256 [-DKVG_PNG=0] [-DKVG_CONFIGS=1] [--x86]
 //   (scripts/kvg-sweep.sh makes the scene directories)
 //
