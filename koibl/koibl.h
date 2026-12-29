@@ -1163,6 +1163,94 @@ __host__ static inline void koibl_join_setup(koibl_dptr join, uint32_t wn) {
     koibl_write(join, hd, sizeof hd);
 }
 
+/* ------------------------------------------------------------ look-back scan */
+
+// Decoupled look-back (milestone10.md 4.1, R15 "Parallel scans"): an
+// exclusive scan with no owner. Ticket s publishes its block's total (A),
+// walks back over its predecessors' descriptors, combining totals until it
+// meets an inclusive prefix (P), then publishes its own inclusive prefix.
+// A predecessor that has published nothing yet is waited for with
+// koibl_yield_on on its state word; the oldest ticket without a total
+// never waits, so the walk can't deadlock.
+//
+// One descriptor per ticket, [state, aggregate[mw], inclusive[mw]] words,
+// for at most `tickets` tickets: each field is written once, before the state
+// that announces it, so a reader that sees the state reads a settled value.
+// (A ring of descriptors reused by ticket s + W needs more care: a slow walker
+// may still be reading slot s; milestone10.md M10-Q4.) Values are mw 32-bit
+// words; one tile in a cell, or a CPU thread, may be any ticket.
+typedef struct {
+    uint32_t tickets, mw;    int32_t _p[6];
+    volatile int32_t w[];                  // tickets descriptors
+} koibl_lookback;
+
+#define KOIBL_LB_EMPTY 0
+#define KOIBL_LB_AGG 1
+#define KOIBL_LB_INCL 2
+static inline uint32_t koibl_lookback_bytes(uint32_t tickets, uint32_t mw) {
+    return (uint32_t)sizeof(koibl_lookback) + 4u * tickets * (1u + 2u * mw);
+}
+static inline volatile int32_t *koibl__lb_desc(koibl_lookback *lb, uint32_t s) {
+    return lb->w + s * (1u + 2u * lb->mw);
+}
+// Ticket s's field (KOIBL_LB_AGG or _INCL) := the value at v, then its state.
+static inline void koibl__lb_publish(koibl_lookback *lb, uint32_t s, int32_t state, const void *v) {
+    volatile int32_t *d = koibl__lb_desc(lb, s);
+    const int32_t *src = (const int32_t *)v;
+    volatile int32_t *f = d + 1 + (state == KOIBL_LB_INCL ? lb->mw : 0u);
+    for (uint32_t i = 0; i < lb->mw; i++) f[i] = src[i];
+    koibl_mem_fence();                     // the value before the state that announces it
+    d[0] = state;
+}
+// Ticket t's state, once it has one (waits on its word), and its value: the
+// inclusive prefix if the state is KOIBL_LB_INCL, else the block's total.
+static inline int32_t koibl__lb_read(koibl_lookback *lb, uint32_t t, void *v) {
+    volatile int32_t *d = koibl__lb_desc(lb, t);
+    int32_t st;
+    while ((st = d[0]) == KOIBL_LB_EMPTY) koibl_yield_on(d, KOIBL_LB_EMPTY);
+    koibl_mem_fence();                     // the state before the value (CPU threads)
+    volatile int32_t *f = d + 1 + (st == KOIBL_LB_INCL ? lb->mw : 0u);
+    int32_t *dst = (int32_t *)v;
+    for (uint32_t i = 0; i < lb->mw; i++) dst[i] = f[i];
+    return st;
+}
+// KOIBL_LOOKBACK_SCAN(lb, s, T, op, identity, total, prefix): ticket s with
+// block total `total` (T, an associative op(a, b), a first) sets prefix to
+// op of every earlier ticket's total, and publishes its inclusive prefix.
+#define KOIBL_LOOKBACK_SCAN(lb, s, T, op, identity, total, prefix)                    \
+    do {                                                                               \
+        koibl_lookback *lb_ = (lb);                                                    \
+        const uint32_t s_ = (s);                                                       \
+        const T tot_ = (total);                                                        \
+        T agg_ = (identity);                                                           \
+        if (s_ == 0) {                                                                 \
+            koibl__lb_publish(lb_, 0, KOIBL_LB_INCL, &tot_);                           \
+        } else {                                                                       \
+            koibl__lb_publish(lb_, s_, KOIBL_LB_AGG, &tot_);                           \
+            for (uint32_t t_ = s_ - 1u;; t_--) {                                       \
+                T v_;                                                                  \
+                const int32_t st_ = koibl__lb_read(lb_, t_, &v_);                      \
+                agg_ = op(v_, agg_);                                                   \
+                if (st_ == KOIBL_LB_INCL) break;                                       \
+            }                                                                          \
+            const T inc_ = op(agg_, tot_);                                             \
+            koibl__lb_publish(lb_, s_, KOIBL_LB_INCL, &inc_);                          \
+        }                                                                              \
+        (prefix) = agg_;                                                               \
+    } while (0)
+
+// Before a run: every descriptor empty.
+__host__ static inline void koibl_lookback_setup(koibl_dptr lb, uint32_t tickets, uint32_t mw) {
+    int32_t hd[8] = { (int32_t)tickets, (int32_t)mw };
+    koibl_write(lb, hd, sizeof hd);
+    static const int32_t zero[64];
+    const uint32_t words = tickets * (1u + 2u * mw);
+    for (uint32_t i = 0; i < words; i += 64) {
+        const uint32_t n = words - i < 64 ? words - i : 64;
+        koibl_write(lb + (uint32_t)sizeof hd + 4u * i, zero, 4u * n);
+    }
+}
+
 #ifdef KOIBL_PLATFORM_BP
 /* ================================================================
  * BlackParrot: reaching the tiles and their DRAM (milestone1.md, P6)
