@@ -1,9 +1,0 @@
-L=1 : typed=0 per_item_x100=6890 
-L=1 -DKOIBL_SPMC: typed=16384 per_item_x100=8783 
-L=1 -DKOIBL_SPMC -DKOIBL_SPMC_CHECK=64: typed=16384 per_item_x100=7624 
-L=16 : typed=0 per_item_x100=6784 
-L=16 -DKOIBL_SPMC: typed=1024 per_item_x100=7197 
-L=16 -DKOIBL_SPMC -DKOIBL_SPMC_CHECK=64: typed=1024 per_item_x100=7024 
-L=64 : typed=0 per_item_x100=7037 
-L=64 -DKOIBL_SPMC: typed=256 per_item_x100=7034 
-L=64 -DKOIBL_SPMC -DKOIBL_SPMC_CHECK=64: typed=256 per_item_x100=7180 
