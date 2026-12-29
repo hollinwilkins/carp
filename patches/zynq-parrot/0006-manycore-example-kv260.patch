@@ -28,7 +28,7 @@ index 8a95b82..57bf3c0 100644
  VSOURCES += $(BASEJUMP_STL_DIR)/bsg_noc/bsg_mesh_stitch.sv
  VSOURCES += $(BASEJUMP_STL_DIR)/bsg_noc/bsg_mesh_router.sv
 diff --git a/cosim/manycore-example/v/top_zynq.sv b/cosim/manycore-example/v/top_zynq.sv
-index 88afe31..4caf6c0 100644
+index 88afe31..44c8758 100644
 --- a/cosim/manycore-example/v/top_zynq.sv
 +++ b/cosim/manycore-example/v/top_zynq.sv
 @@ -102,7 +102,10 @@ import bsg_tag_pkg::*;
@@ -43,3 +43,16 @@ index 88afe31..4caf6c0 100644
  
    // Connect Shell to AXI Bus Interface S00_AXI
    bsg_zynq_pl_shell #
+@@ -197,7 +200,11 @@ import bsg_tag_pkg::*;
+   localparam bsg_machine_wh_cid_width_lp  = `BSG_SAFE_CLOG2(bsg_machine_wh_ruche_factor_gp*2);
+   localparam bsg_machine_wh_len_width_lp  = `BSG_SAFE_CLOG2(1 + ((bsg_machine_llcache_line_words_gp * bsg_machine_llcache_data_width_lp) / bsg_machine_llcache_channel_width_gp));
+   localparam bsg_machine_wh_cord_width_lp = bsg_machine_noc_coord_x_width_gp;
+-  localparam lg_wh_ruche_factor_lp = `BSG_SAFE_CLOG2(bsg_machine_wh_ruche_factor_gp);
++  // koi-blade: $clog2, not BSG_SAFE_CLOG2 (which gives 1 for 1). The DMA id
++  // below starts at bit lg(ruche factor) of the vcache's x; with a ruche
++  // factor of 1 SAFE_CLOG2 skipped bit 0, so on a 4-wide mesh vcaches x and
++  // x+1 shared a DRAM window and overwrote each other's lines.
++  localparam lg_wh_ruche_factor_lp = $clog2(bsg_machine_wh_ruche_factor_gp);
+ 
+   localparam num_vcaches_per_link_lp = (2*bsg_machine_pods_x_gp*bsg_machine_pod_tiles_x_gp)/bsg_machine_wh_ruche_factor_gp/2;
+   localparam num_dma_lp              = 2*bsg_machine_pods_y_gp*2*bsg_machine_wh_ruche_factor_gp*num_vcaches_per_link_lp;
