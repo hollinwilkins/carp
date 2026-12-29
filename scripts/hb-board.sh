@@ -95,8 +95,9 @@ do_run() {
     mkdir -p "$REPO/logs"
     # Same collateral flow as hb-sim.sh (skip_zeros=0), built in the
     # verilator directory, which has the NBF rules (Makefile.collateral).
-    # A BlackParrot program in tests/BP/bp is built after the tile program
-    # (it needs the tile ELF's koibl_mbox) and found through ZP_RISCV_DIR.
+    # The BlackParrot program (a koibl program's host side, or tests/BP/bp,
+    # which needs the tile ELF's koibl_mbox) is built after the tile program
+    # and found through ZP_RISCV_DIR.
     (cd "$EX/verilator" && rm -f ./*.nbf combined.riscv ./*.riscv32 ./*.riscv64 ./*.rv64o &&
         hb_prebuild_mc "$MC" "$TX" "$TY" "$EX/verilator" &&
         bpdir="$(hb_prebuild_bp "$BP" "$MC" "$REPO/build/bp")" &&

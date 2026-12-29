@@ -9,9 +9,9 @@
 #   N_ITERS=200) come from $HB_BENCH_ARGS.
 hb_prebuild_mc() {
     local prog="$1" tx="$2" ty="$3" dest="$4"
-    # A koibl program: tests/PROG/PROG.c (no Makefile) or examples/PROG/PROG.c,
-    # built by koiblcc (both sides; hb_prebuild_bp then picks up the
-    # BlackParrot ELF).
+    # A koibl program: tests/PROG/PROG.c (no Makefile) or examples/PROG/PROG.c.
+    # koiblcc builds the tile program; hb_prebuild_bp builds BlackParrot's
+    # from koiblcc's PROG.koibl.host.c.
     local kdir=""
     if [[ -f "$HB_REPO/tests/$prog/$prog.c" && ! -f "$HB_REPO/tests/$prog/Makefile" ]]; then kdir=tests
     elif [[ -f "$HB_REPO/examples/$prog/$prog.c" ]]; then kdir=examples; fi
@@ -44,20 +44,35 @@ hb_prebuild_mc() {
 # hb_prebuild_bp BP_PROG MC_PROG OUTDIR
 #   If tests/BP_PROG/bp/main.c exists, build it for BlackParrot as
 #   OUTDIR/BP_PROG.riscv and print OUTDIR (pass it to Makefile.collateral as
-#   ZP_RISCV_DIR, where %.riscv64 finds BP programs). The tile program's
-#   koibl_mbox address (from MC_PROG's ELF) goes into OUTDIR/BP_PROG/mbox.h.
+#   ZP_RISCV_DIR, where %.riscv64 finds BP programs). A koibl program
+#   (koiblcc built MC_PROG == BP_PROG) is its PROG.koibl.host.c with
+#   koibl.c, built with BlackParrot's toolchain and HB_BENCH_ARGS' -D, -I,
+#   -f and -O options; the tiles' mailbox is at KOIBL_MBOX_ADDR. For a
+#   hand-written tests/BP_PROG/bp, the tile program's koibl_mbox address
+#   (from MC_PROG's ELF) goes into OUTDIR/BP_PROG/mbox.h.
 #   Prints nothing for an upstream BP program (e.g. hello_world).
 hb_prebuild_bp() {
     local bp="$1" mc="$2" out="$3"
-    if [[ -f "$HB_REPO/build/koibl/$bp/$bp.riscv" && "$bp" == "$mc" ]]; then
-        mkdir -p "$out" && cp "$HB_REPO/build/koibl/$bp/$bp.riscv" "$out/" && echo "$out"
+    local bin="$ZP_DIR/install/bin"
+    local host="$HB_REPO/build/koibl/$bp/$bp.koibl.host.c"
+    if [[ -f "$host" && "$bp" == "$mc" ]]; then
+        local args=() a src
+        for a in ${HB_BENCH_ARGS:-}; do [[ "$a" == -[DIfO]* ]] && args+=("$a"); done
+        src="$HB_REPO/examples/$bp"; [[ -f "$src/$bp.c" ]] || src="$HB_REPO/tests/$bp"
+        mkdir -p "$out"; rm -f "$out/$bp.riscv"
+        "$bin/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d \
+            -fno-fast-math -ffp-contract=off -fno-math-errno ${args[@]+"${args[@]}"} \
+            --specs=dramfs.specs --specs=perch.specs -ffunction-sections -Wl,--gc-sections \
+            -I"$src" -I"$HB_REPO/koibl" -o "$out/$bp.riscv" "$host" "$HB_REPO/koibl/koibl.c" -lm 2>&1 |
+            grep -v "RWX permissions" >&2 || true
+        [[ -f "$out/$bp.riscv" ]] || { echo "bp build failed: $host" >&2; return 1; }
+        echo "$out"
         return 0
     fi
     local src="$HB_REPO/tests/$bp/bp"
     [[ -f "$src/main.c" ]] || return 0
     local elf="$HB_REPO/tests/$mc/main.riscv"
     [[ -f "$elf" ]] || elf="$HB_REPO/bench/manycore/$mc/main.riscv"
-    local bin="$ZP_DIR/install/bin"
     mkdir -p "$out/$bp"
     "$bin/riscv64-unknown-elf-nm" "$elf" |
         awk '$3 == "koibl_mbox" { printf "#define KOIBL_MBOX 0x%sU\n", $1; f = 1 }
