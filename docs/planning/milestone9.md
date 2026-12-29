@@ -40,7 +40,7 @@ Done when:
 |---|---|---|
 | P1 | The zynq replicant platform; a koibl program's cuda-lite host built for the A53 and run on the existing bitstream | Done (ef7fbd2): 10 of 10 programs pass |
 | P2 | manycore-example on the KV260 at 2×2 (no BlackParrot): utilization, timing, P1's programs | Sized from the BlackParrot build's routed design instead (§5.2); no 2×2 manycore-only bitstream |
-| P3 | A bigger machine, sized from P2; bitstream; P1's programs | 4×2 (`board/kv260/machines`, patch 0006); bitstream building |
+| P3 | A bigger machine, sized from P2; bitstream; P1's programs | Done: 4×2 (`board/kv260/machines`, patch 0006), 10 of 10 programs pass (§5.3) |
 | P4 | koiblcc and the scripts take the machine | Done (7c747e9, e0510cd, 9d165a5) |
 | P5 | Tests with M8's (x86, both bitstreams, one multi-cell simulation); docs | |
 
@@ -100,6 +100,25 @@ All pass. Wall time includes the bitstream reload and the kernel load. Cycles ar
 | The rest (shell, AXI, DMA) | ~5.5K |
 
 Without BlackParrot, a 4×2 mesh (8 tiles, 8 vcaches) comes to about 5.5K + 8 × 7.2K + 8 × 2.25K ≈ 81K LUTs, near the BlackParrot design's 70%. By the same count, 3×3 (9 tiles, 6 vcaches) is about 84K (72%), and 4×3 (12 tiles, 8 vcaches) about 110K (94%), which does not fit. 4×2 is the pick: a power-of-two width like the machines bsg_replicant ships, and the 4×2 tile group koibl's cuda-lite host already assumes (`KOIBL_HB_TG`). 3×3 is M9-Q3. The manycore's worst path is 14.3 ns (the vanilla core's execute pipeline), inside 40 MHz's 25 ns. The design's worst path was in BlackParrot.
+
+### 5.3 P3: the manycore alone, 4×2 at 40 MHz
+
+The bitstream: 78,334 LUTs (67%), 44 BRAM tiles, 16 DSPs; WNS +11.19 ns at 40 MHz (25 ns period); about 33 minutes to build. The first build hung every koibl program: two vcaches on one wormhole link shared a DMA id, and with it a DRAM window (bringup.md B34). Patch 0006 fixes it. `dram-probe` passes on the fixed bitstream.
+
+All ten programs pass on the whole 4×2 mesh, with tile group = mesh:
+
+| Program | 4×2, 40 MHz | 2×2, 20 MHz (§5.1) | Kernel time, 4×2 / 2×2 |
+|---|---|---|---|
+| switch, cycles per switch | 617 | 425 | 0.73 |
+| g1_koibl stream w=4, cycles/item | 133.06 | 97.20 | 0.68 |
+| order scan w=1, cycles | 1,375,198 | 927,158 | 0.74 |
+| yield w=1, cycles | 2,314,680 | 1,498,084 | 0.77 |
+| hostq_bench latency w=1, round trip | 9,100 | 5,966 | 0.76 |
+| kvg stream D=2 F=2 w=4, cycles | 62,189,729 | 42,994,358 | 0.72 |
+| kvg2 stream G=1 F=3 w=4, cycles | 24,920,362 | 17,596,130 | 0.71 |
+| prefix-sum n=10000, cycles | 9,458,509 | 6,076,792 | 0.78 |
+
+Cycles are the A53's clock converted at ACLK_MHZ (§4.1), so they include the host's time. At twice the clock, a program costs about 1.45× the cycles, which is about 0.72× the time. DRAM and the A53 work in nanoseconds, so their share costs twice the cycles at 40 MHz. These runs use up to 4 workers (the programs' sweeps); the four extra tiles are there for wider graphs and more cells.
 
 ## 6. Open questions
 
