@@ -79,11 +79,15 @@ Other notes:
 - The default checkout also clones Linux, Yocto, SPEC wrappers etc. inside
   black-parrot-sdk. The whole `zynq-parrot/` tree is now **23 GB**, including
   builds.
-- Remote: `origin = git@github-hammerblade:hollinwilkins/carp.git`
+- Remote: `origin = git@github-hammerblade:hollinwilkins/koi-blade.git`
   (ssh alias with deploy key `~/.ssh/id_ed25519_hammerblade`). The repo was
-  `hammerblade-bringup` until 2026-12-28, when the user renamed it to `carp`.
-- Working copy: `~/.t3/projects/carp`. The old path
-  `~/.t3/projects/hammerblade-bringup` is a symlink to it and must stay:
+  `hammerblade-bringup` until 2026-12-28, then `carp`, then `koi-blade`
+  the same day (user renames); the runtime's prefix went from `carp_` to
+  `koibl_` with it (`koibl/koibl.h`, `koiblcc`). Log files from before the
+  rename keep their `carp` names.
+- Working copy: `~/.t3/projects/koi-blade`. The old paths
+  `~/.t3/projects/carp` and `~/.t3/projects/hammerblade-bringup` are
+  symlinks to it, and the second must stay:
   `tools/host` (libtool `.la`, Boost cmake) and the builds under
   `zynq-parrot/` have the old absolute path baked in.
 
@@ -732,9 +736,9 @@ How the runtime got there:
 
 The tile side and BlackParrot's side are built together. `hb-board.sh run MC BP`
 builds `tests/BP/bp/*.c` with the rv64 toolchain (`hb_prebuild_bp` in
-`scripts/hb-bench.sh`). The tile ELF's `carp_mbox` address goes into a generated
+`scripts/hb-bench.sh`). The tile ELF's `koibl_mbox` address goes into a generated
 `mbox.h`, and `ZP_RISCV_DIR` points `Makefile.collateral` at `build/bp`.
-The host library is `carp/host/bp/carp_bp.h`.
+The host library is `koibl/host/bp/koibl_bp.h`.
 
 **How BlackParrot reaches the tiles.**
 - An address with bits [39:38] = `11` is a compute-tile packet: word EPA in
@@ -810,12 +814,12 @@ every ~256 cycles.
 - The ARM-hosted G1 after the `g1_run.c` refactor and the 512 MiB fix:
   452/230/152/109 and 453/243/220/199, unchanged.
 
-### B13–B14. carp API, plugin and single-source G1 (M2, 2026-12-27)
+### B13–B14. koibl API, plugin and single-source G1 (M2, 2026-12-27)
 
 Design: [milestone2.md](planning/milestone2.md). Research: [R10](research/r10-single-source.md).
 
 **BlackParrot reads and writes DRAM coherently with the tiles through the
-vcache window** (`carp_bp_dram_ptr`, `bp_me_manycore_mmio.sv:149-155`; the
+vcache window** (`koibl_bp_dram_ptr`, `bp_me_manycore_mmio.sv:149-155`; the
 EVA → vcache/EPA mapping is `bsg_manycore_dram_hash_function.sv` with IPOLY
 off). In `bp_mmio`, tile 0 wrote 256 words that BlackParrot read back with 0
 mismatches, and BlackParrot wrote 256 that tile 0 checked with 0 mismatches.
@@ -823,11 +827,11 @@ Costs: **59 cycles per word to load, 24 to store.** In the same run, the
 back-to-back tile-store test gave 39.9 cycles per store against 18.9 in B11:
 BlackParrot's MMIO store cost varies between runs (not investigated).
 
-**B13. G1 through the API** (`tests/g1_api`, hand-split; `tests/g1_carp`,
-one source file built by `carpcc`). Cycles per sub-item end to end, as
+**B13. G1 through the API** (`tests/g1_api`, hand-split; `tests/g1_koibl`,
+one source file built by `koiblcc`). Cycles per sub-item end to end, as
 measured by BlackParrot (B12's method):
 
-| Phase | M1 `g1_bp` | `g1_api`, first link order | `g1_api`, fixed link order | `g1_carp` (one file) |
+| Phase | M1 `g1_bp` | `g1_api`, first link order | `g1_api`, fixed link order | `g1_koibl` (one file) |
 |---|---|---|---|---|
 | stream w=1 | 453.1 | 494.4 | 451.4 | 437.5 |
 | stream w=2 | 231.2 | 250.5 | 231.1 | 224.3 |
@@ -835,25 +839,25 @@ measured by BlackParrot (B12's method):
 | stream w=4 | 110.4 | 120.5 | 110.9 | **107.2** |
 | bulk w=1 | 594.0 | 632.6 | 592.3 | 578.4 |
 | bulk w=4 | 340.9 | 348.7 | 341.0 | 334.8 |
-| BlackParrot alone (`carp_run_host`) | — | — | — | 548.8 |
+| BlackParrot alone (`koibl_run_host`) | — | — | — | 548.8 |
 
 Every run gave 0 errors against the sequential reference, with the same
 queue high-water marks as M1.
 
-**The 9% in the second column was the I-cache.** With `carp_main.o` linked
+**The 9% in the second column was the I-cache.** With `koibl_main.o` linked
 between `worker.o` and the stage code, `g1_step_acc` sat at 0x1180–0x1448,
-which wraps modulo 4 KB onto `has_work` and `carp_worker` (0x128–0x77c). The
+which wraps modulo 4 KB onto `has_work` and `koibl_worker` (0x128–0x77c). The
 worker loop and a stage then evicted each other on every step. Moving the cold
 code last fixed it. The worker plus G1's four steps take about 4.1 KB of code
-(`carp_worker` 1,432 bytes; steps 112, 924, 696 and 712 bytes; the steps are
-large because `carp_mpmc_try_pop` is inlined with its 4-wide pipelined loads).
-`carpcc` links the worker, then the stages, then cold code.
+(`koibl_worker` 1,432 bytes; steps 112, 924, 696 and 712 bytes; the steps are
+large because `koibl_mpmc_try_pop` is inlined with its 4-wide pipelined loads).
+`koiblcc` links the worker, then the stages, then cold code.
 
 **B14. Build costs and checks.**
-- `carpcc tests/g1_carp/g1_carp.c`: plugin pass 0.07 s, tile build 0.55 s,
+- `koiblcc tests/g1_koibl/g1_koibl.c`: plugin pass 0.07 s, tile build 0.55 s,
   BlackParrot build 0.4 s.
 - The plugin's 8 check tests pass (`tests/plugin/run.sh`).
-- Stack report (`build/carp/g1_carp/stack.txt`):
+- Stack report (`build/koibl/g1_koibl/stack.txt`):
   - DMEM data and bss end at 1,664 bytes (the worker's stage cache and
     output buffer are most of it);
   - runtime frames below a step are 832 bytes;
@@ -861,7 +865,7 @@ large because `carp_mpmc_try_pop` is inlined with its 4-wide pipelined loads).
   - so at least 1,472 bytes of the 4 KB are free.
 
 
-### M3: koivg's CPU backend as a carp graph
+### M3: koivg's CPU backend as a koibl graph
 
 **B15. First image on the board** (2026-12-27, `tests/kvg/kvg.c`, scene
 `shapes-16` at 256×256: 21 draws, 16 paths, 407 strips, 3,988 alpha words).
@@ -882,7 +886,7 @@ first image as PNG hex; `tools/kvg/png-from-log.py` extracts it.
   configuration matches, and the board's PNG is byte-identical to
   `kvg-tool`'s. This took three things:
   - no `-ffast-math`, plus `-ffp-contract=off` and `-fno-math-errno`
-    (carpcc);
+    (koiblcc);
   - one float libm for all three machines: `kvg_math.h`, newlib's fdlibm
     sources (`tools/kvg/mkmath.py`). glibc's `sinf`/`powf` differ by up to
     1 ulp;
@@ -892,13 +896,13 @@ first image as PNG hex; `tools/kvg/png-from-log.py` extracts it.
 - **Stack: koivg is too deep for DMEM.** `kvg__cpu_flatten_path` is an
   896-byte frame even uninlined, and the chain through the stroker and
   Euler flattener is 2.7 KB. Only 1.6 KB of DMEM is free under the runtime.
-  `carp_deep_call` runs `draw_strips` on a 16 KB DRAM stack per draw
+  `koibl_deep_call` runs `draw_strips` on a 16 KB DRAM stack per draw
   instance; the tile stack of `kvg_draw` is then 144 bytes.
 - **Code: 48.8 KB of tile text** against a 4 KB I-cache (flatten 7.7 KB,
   strips 7.2 KB, Euler 5.6 KB, fine 2.8 KB).
 - **A hang that x86 missed.** The MPMC queue masks slot indices with
   `cap - 1`, so capacities must be powers of two. A bulk queue of 1,127
-  hung the board. `carp_queue_new` now rounds up.
+  hung the board. `koibl_queue_new` now rounds up.
 - **Console.** The 263 KB PNG printed as hex in the same 36 s wall run as
   the five configurations, so console speed (M3-Q1) is not a limit at this
   size.
@@ -951,13 +955,13 @@ there is no BlackParrot. The machine `pod_X2Y2_ruche_X4Y2_hbm` is 2×2 cells
   of cycles is a few hours. So small multi-cell frames are overnight jobs on
   the workstation, and the big CPU is for sweeps and bigger cells.
 
-#### B17. carp on the simulator: one cell, then four
+#### B17. koibl on the simulator: one cell, then four
 
-(2026-12-27, [milestone4.md](planning/milestone4.md) P1–P2.) `carpcc --hb`
-builds a carp program for bsg_replicant: the host side links
-`carp/host/hb` (x86 over cuda-lite), and the tiles run `carp_kernel`, carp's
+(2026-12-27, [milestone4.md](planning/milestone4.md) P1–P2.) `koiblcc --hb`
+builds a koibl program for bsg_replicant: the host side links
+`koibl/host/hb` (x86 over cuda-lite), and the tiles run `koibl_kernel`, koibl's
 unchanged worker loop as a cuda-lite kernel on the cell's 4×2 tile group.
-`tests/g1_carp` with 256 ids (`-DN_IDS=256`), 4 workers per cell:
+`tests/g1_koibl` with 256 ids (`-DN_IDS=256`), 4 workers per cell:
 
 | Run | Cells | Cycles per item | Steps | Errors |
 |---|---|---|---|---|
@@ -983,25 +987,25 @@ unchanged worker loop as a cuda-lite kernel on the cell's 4×2 tile group.
   item is copied twice more, and the 4 accumulators wait on the bridges.
   Measuring the bridge itself is P4.
 
-### M5: carp_yield, code layout and stale tile programs
+### M5: koibl_yield, code layout and stale tile programs
 
 **B18. kvg is 3–10% slower when libc moves in the I-cache** (2026-12-27,
 `tests/kvg` on shapes-16-256 with the sweep configs, compared with
 `build/kvg/sweep/shapes-16-256.txt`).
-- `carp_yield` (cee2177) added 0x1e0 bytes of assembly to `carp_main.c`'s
+- `koibl_yield` (cee2177) added 0x1e0 bytes of assembly to `koibl_main.c`'s
   `.text`. Every function below 0xaf00 kept its address. `memcpy`,
   `memset`, `ceilf`, `fmaxf` and `fminf` moved up by 0x1e0, and kvg got
   about 10% slower in every config (D2F2 w1: 133.6M → 147M cycles).
-- Moving the assembly to its own section, `.text.carp_deep`, puts it after
+- Moving the assembly to its own section, `.text.koibl_deep`, puts it after
   libc: `bsg_link.ld` puts `*(.text)` before `*(.text.*)`. libc then sits
-  0x30 below its M3 address, because the old 0x30-byte `carp_deep_call`
+  0x30 below its M3 address, because the old 0x30-byte `koibl_deep_call`
   left `.text`. kvg runs 1.8–3.2% slower than M3.
 - Padding `.text` back by 0x30 bytes, a scratch experiment not kept, gives
   M3's layout exactly. kvg is then within ±0.5% of M3 in all 19 configs. So
   the whole slowdown is code placement: the tile I-cache is 4 KB, and the
   hot code is about 0xb000 bytes.
-- Decision: keep `.text.carp_deep` and add no padding. A pad would only fit
-  this binary. Compare kvg variants built from the same carp runtime, and
+- Decision: keep `.text.koibl_deep` and add no padding. A pad would only fit
+  this binary. Compare kvg variants built from the same koibl runtime, and
   treat differences of a few percent between builds as layout noise unless
   a layout-matched build confirms them.
 
@@ -1024,7 +1028,7 @@ logs in `build/kvg2/sweep/`).
 - The new graph is `geom[G]` → 7-word tile records by tile row → `band[F]`.
   geom runs koivg's `kvg__cpu_flatten_path` unchanged on its DRAM stack. Its
   lines go to a window of *L* lines through `extract.py`'s hook on
-  `kvg__line_put`, and it calls `carp_yield` when the window is full. The
+  `kvg__line_put`, and it calls `koibl_yield` when the window is full. The
   step tile-walks the window and sends the tiles. Each band sorts its rows'
   tiles per draw, builds strips with `kvg__cpu_draw_strips`, blends, and
   encodes.
@@ -1074,7 +1078,7 @@ shapes-16-256, 4 workers unless noted, cycles in millions ("M3" columns use
   kept a whole draw's lines, tiles and strips in a 2 MB scratch, whose
   high-water mark was 11 KB on this scene.
 
-**B20. M3 P4: koivg on carp across the scene set** (2026-12-27,
+**B20. M3 P4: koivg on koibl across the scene set** (2026-12-27,
 `scripts/kvg-sweep.sh`, results in `build/kvg/sweep/*.txt`; GPU and CPU
 baselines from `kvg-tool gpu` and `kvg-tool scene` in
 `build/kvg/baselines/gpu-cpu.txt`). Eight generated scenes: 16 to 1,024
@@ -1096,7 +1100,7 @@ Time, in millions of manycore cycles (2×2 tiles; *w* = worker tiles):
 | shapes-1024-512 | 1,308 | 4,509 | 2,680 | 2,319 | 2,317 | 4,316 | 3,331 | 1,810 | 1,433 | 2,772 s |
 
 - D4 F4 is the fastest config on every scene: 3.1–3.7× over one worker.
-  With four workers and twelve stages, carp keeps all the tiles busy.
+  With four workers and twelve stages, koibl keeps all the tiles busy.
 - Fine-heavy scenes (few shapes) want F; draw-heavy scenes (many shapes)
   want D. With 1,024 shapes, D1 F4 is barely faster than D1 F1. B19 found
   that fine's time is mostly the sRGB encode.
@@ -1186,9 +1190,9 @@ shapes-256-256: 311 draws, 7,003 lines; `-DKVG2_L=`; logs
   - L = 4: 14.1M more for 1,585 yields.
 
   Each yield includes the step it ends and the step that resumes. That is
-  carp's scheduling (claiming the stage, checking room), geom's per-step
+  koibl's scheduling (claiming the stage, checking room), geom's per-step
   setup (it rebuilds the batch descriptor from the scene in DRAM), and
-  `carp_deep_call`'s 54 register saves and loads to DRAM. The context
+  `koibl_deep_call`'s 54 register saves and loads to DRAM. The context
   switch itself is the small part.
 - At *L* = 32 the yields cost under 1% (87 of them). geom then needs a
   768-byte window and a tile buffer of about 208 tiles (2.5 KB).
@@ -1230,15 +1234,15 @@ shapes-256-256: 311 draws, 7,003 lines; `-DKVG2_L=`; logs
 
 ### R15: out-of-order work and in-order joins
 
-#### B24. carp_order.h and tests/order
+#### B24. koibl_order.h and tests/order
 
 (2026-12-28, [R15](research/r15-ordered-queues.md) plan step 1; log
-`logs/hb-board-order.order.2x2-20261228-082437.log`.) `carp/include/carp_order.h`
+`logs/hb-board-order.order.2x2-20261228-082437.log`.) `koibl/include/koibl_order.h`
 has a ticket counter, a chunk pool with a reserve for the head ticket, the
-concatenation join and `CARP_MJOIN_DEFINE`, the monoid join that merges a
-ticket with its neighbours' runs. `carp.h` gained `carp_atomic_add` and
-`carp_mem_fence` for stage code (an `amoadd` and a fence on the tiles, plain
-operations under `carp_run_host`).
+concatenation join and `KOIBL_MJOIN_DEFINE`, the monoid join that merges a
+ticket with its neighbours' runs. `koibl.h` gained `koibl_atomic_add` and
+`koibl_mem_fence` for stage code (an `amoadd` and a fence on the tiles, plain
+operations under `koibl_run_host`).
 
 `tests/order`, 400 tickets, 3 producers each holding two tickets and
 favouring the younger, against sequential results:
@@ -1256,7 +1260,7 @@ favouring the younger, against sequential results:
   stage only with input or `pending`, `worker.c:232`) never ran it again.
   On x86 more input happened to arrive. Any stage that holds output it
   couldn't emit needs the flag.
-- A macro that expands to several declarations doesn't survive the carp
+- A macro that expands to several declarations doesn't survive the koibl
   plugin's rewrite of the main file (it blanked the line), so the monoid
   instance is in a header (`tests/order/order_monoid.h`).
 
@@ -1319,47 +1323,47 @@ Each order stage's output queue crosses cells through a bridge, so there are
   G×F graph: 7% fewer cycles, 23% fewer steps. 58 descriptors arrived
   before their group was the head.
 - **The bridges' 64-word frame limit applies.** The first run stopped at
-  once: `carp_run: a bound on a queue between cells is over
-  CARP_BRIDGE_MAX_BATCH`. An order stage feeding a band in another cell
+  once: `koibl_run: a bound on a queue between cells is over
+  KOIBL_BRIDGE_MAX_BATCH`. An order stage feeding a band in another cell
   now emits at most 9 records (63 words) a step, 18 in one cell.
 - 4,407 s wall, peak 8.2 GB and 2.5 GB of swap: an unrelated compile ran on
   the workstation for most of the run and was paused near the end, so this
   wall time says nothing about the simulator's speed.
 
-## The CPU runtime: carp on threads for testing (2026-12-28)
+## The CPU runtime: koibl on threads for testing (2026-12-28)
 
-#### B27. carp_run on x86 runs the tiles' worker loop on threads
+#### B27. koibl_run on x86 runs the tiles' worker loop on threads
 
-(*From user:* "a CPU runtime for carp that we can use for testing".) Until
-now x86 `carp_run` was `carp_run_host`: one thread, which always scans
+(*From user:* "a CPU runtime for koibl that we can use for testing".) Until
+now x86 `koibl_run` was `koibl_run_host`: one thread, which always scans
 downstream first and always picks the first producer. That order hid B25's
 hang (a join out of room without `pending`), which showed only on the board
 at w = 3.
 
-- **`carp/host/x86/carp_cpu.c`**: `carp_run` starts `opts.workers` threads.
+- **`koibl/host/x86/koibl_cpu.c`**: `koibl_run` starts `opts.workers` threads.
   Each runs worker.c's loop: scan downstream first, claim a stage with an
   atomic swap, check input (or `pending`, or closed inputs) and room,
-  reserve `bound` credits, step, commit, close the outputs on `CARP_DONE`,
-  and give the credits back on `CARP_BLOCKED`. The queues are the tiles'
-  own Q3 mpmc code (`carp/device/carp_queue.h`), built with `CARP_CPU`, so
+  reserve `bound` credits, step, commit, close the outputs on `KOIBL_DONE`,
+  and give the credits back on `KOIBL_BLOCKED`. The queues are the tiles'
+  own Q3 mpmc code (`koibl/device/koibl_queue.h`), built with `KOIBL_CPU`, so
   `prim.h`'s amoadd, amoswap and fence become sequentially consistent
   compiler atomics. The stage code is the host pass's, as before; only
-  `carp_pop` and `carp_emit` go through `carp_hio`'s new `pop`/`buf`.
+  `koibl_pop` and `koibl_emit` go through `koibl_hio`'s new `pop`/`buf`.
 - **Per-tile state is per thread.** `__device__` globals (one copy per tile
-  on the board) are `_Thread_local` on x86 (`carp.h`). `carp_atomic_add`
-  and `carp_mem_fence` are real atomics on x86 (`carp_order.h`'s tickets
-  and pools). `carp_deep_call` and `carp_yield` (`carp_deep.c`) keep the
+  on the board) are `_Thread_local` on x86 (`koibl.h`). `koibl_atomic_add`
+  and `koibl_mem_fence` are real atomics on x86 (`koibl_order.h`'s tickets
+  and pools). `koibl_deep_call` and `koibl_yield` (`koibl_deep.c`) keep the
   current context per thread and lock the stack table: a stage that yields
   on one thread resumes on whichever thread claims it next, as on the tiles.
 - **For tests**: a watchdog stops a run when no step has finished for
-  `CARP_CPU_TIMEOUT` s (default 5). It returns error −2 and prints each
+  `KOIBL_CPU_TIMEOUT` s (default 5). It returns error −2 and prints each
   stage's done/pending flags and each queue's ready/credits/open counts.
-  `CARP_CPU_WORKERS=N` overrides the thread count (1–64).
-  `CARP_CPU_JITTER=1` with `CARP_CPU_SEED` starts each scan at a random
-  stage and yields the CPU at random between steps. `CARP_X86_SERIAL=1`
-  restores `carp_run_host`. Cycles are nanoseconds, from launch to the
+  `KOIBL_CPU_WORKERS=N` overrides the thread count (1–64).
+  `KOIBL_CPU_JITTER=1` with `KOIBL_CPU_SEED` starts each scan at a random
+  stage and yields the CPU at random between steps. `KOIBL_X86_SERIAL=1`
+  restores `koibl_run_host`. Cycles are nanoseconds, from launch to the
   last stage done.
-- `scripts/carp-cpu-test.sh` builds order, g1_carp, yield, kvg, kvg2 and kvg2
+- `scripts/koibl-cpu-test.sh` builds order, g1_koibl, yield, kvg, kvg2 and kvg2
   with `KVG2_ORDER=1` for x86. Each runs once as written, then with jitter
   for `SEEDS` seeds at 2, 3 and 8 threads.
 
@@ -1370,9 +1374,9 @@ What it found and checked:
   flattener wrote lines into the other's window: G = 2 configs lost 26–30
   of 502 lines and failed (`geom: error 1`). The board was never affected,
   since each tile has its own copy. Fixed by the `_Thread_local` above.
-- **A bug in the tiles' Q3 queue** (`carp_queue.h`). g1_carp at 8 threads
+- **A bug in the tiles' Q3 queue** (`koibl_queue.h`). g1_koibl at 8 threads
   under jitter hung in about one run in five. The watchdog's report showed
-  one worker in `carp_pop` holding 8 tickets of q1, with every item
+  one worker in `koibl_pop` holding 8 tickets of q1, with every item
   committed (tail = head) and the other stages starved. Credits bound how
   many items are in flight, but not which slots. A consumer stalled between
   taking ticket *t* and reading it lets the others read and refund ahead,
@@ -1382,7 +1386,7 @@ What it found and checked:
   - Fix: slot *i* starts free for ticket *i* (`seq = i`).
   - The consumer marks it free for ticket *t + cap* after reading, with a
     fence before the marks.
-  - A producer (`carp_mpmc_commit`, `try_push`) waits for `seq == t` before
+  - A producer (`koibl_mpmc_commit`, `try_push`) waits for `seq == t` before
     writing. That wait is bounded, because ticket *t − cap* has already
     been taken.
   - On a 2×2 board the stall would have to outlast about 120 other items,
@@ -1393,7 +1397,7 @@ What it found and checked:
     as the baseline, same session). kvg2's shapes-16-256 sweep is within
     noise: mean +0.6% with ORDER=0 and −0.5% with ORDER=1, every config
     within ±4%. All runs PASS and are byte-identical.
-  - g1_carp, which does nothing but queue traffic, pays for the producer's
+  - g1_koibl, which does nothing but queue traffic, pays for the producer's
     free-mark loads: stream 441→520 cycles/item at w=1 and 109→129 at w=4
     (+18%); bulk +7–13%. tests/order is +11–22%.
   - The four loads of a group go out before any compare. The consumer's
@@ -1402,20 +1406,20 @@ What it found and checked:
     1%, so the remaining cost is the producer's wait.
 - The watchdog also reports a worker that never returns after the stop (one
   spinning in a queue or a step): it prints the dump with each busy
-  worker's stage and place (in a step, in `carp_pop`, committing), then
+  worker's stage and place (in a step, in `koibl_pop`, committing), then
   exits.
 - **B25 again, on the workstation**: tests/order with `pending` removed from
-  `c_reorder` passes under `CARP_X86_SERIAL=1`. On threads it deadlocks at
+  `c_reorder` passes under `KOIBL_X86_SERIAL=1`. On threads it deadlocks at
   w = 3 and 4, and the watchdog reports it after 5 s with `errors=1002`,
   which matches the board.
 - Pass on threads: tests/order (and 30 jitter seeds × 2/4/8/16 threads),
-  g1_carp, yield (stacks resumed across threads), kvg, kvg2 with ORDER 0 and 1
+  g1_koibl, yield (stacks resumed across threads), kvg, kvg2 with ORDER 0 and 1
   on shapes-16-256, and with `KVG_CONFIGS=3` on skew-256-512 and 1024-512
   (with ORDER 0 and 1, bad_rows = 0). Under jitter: 3 and 16 threads on skew.
   The `--hb` and BlackParrot builds still compile.
 - Speed: kvg2 on 1024-512 (ORDER=1, the five 4-worker configs) takes
-  0.35 s wall on threads, against 0.69 s under `CARP_X86_SERIAL=1`. The
-  whole `carp-cpu-test.sh` (6 tests × 13 runs, builds included) takes about
+  0.35 s wall on threads, against 0.69 s under `KOIBL_X86_SERIAL=1`. The
+  whole `koibl-cpu-test.sh` (6 tests × 13 runs, builds included) takes about
   3.5 min, most of it building.
 
 #### B28. Per-curve flattening: a path split into blocks of tags (R15 step 4)
@@ -1472,73 +1476,73 @@ Board, 4 workers, cycles (millions):
   tickets keep each geom's chunk demand small, so younger geoms rarely run
   out of pool.
 
-## carp in one header (2026-12-28)
+## koibl in one header (2026-12-28)
 
-#### B29. carp.h, laid out like koicc's koi.h (*from user*)
+#### B29. koibl.h, laid out like koicc's koi.h (*from user*)
 
-The request: carp's runtime as a single-header source file, structured as
+The request: koibl's runtime as a single-header source file, structured as
 koicc and koivg structure theirs. koicc's `koi.h` is the model: a long
 comment on usage and keywords, the public API inside the include guard,
 then the runtime after `#ifdef KOI_IMPLEMENTATION` in `/* ==== */` banner
 sections with a `#ifdef` per backend, and `runtime/koi.c` is just the define
 and the include.
 
-- **`carp/carp.h` is the whole C side** (about 3,080 lines). It replaces
-  `carp/include/` (carp.h, carp_desc.h, carp_order.h), `carp/device/`
-  (prim.h, carp_queue.h, carp_sync.h, carp_runtime.h, worker.c,
-  carp_main.c, carp_bridge.c) and `carp/host/` (carp_host_internal.h,
-  carp_graph.c, carp_emu.c, carp_deep.c, bp/carp_bp.h, bp/carp_host.c,
-  x86/carp_x86.c, x86/carp_cpu.c, hb/carp_hb.c). The code moved
-  unchanged, apart from what's listed below. `carp/carp.c` is
-  `#define CARP_IMPLEMENTATION` plus `#include "carp.h"`. The plugin and
-  carpcc stay separate tools.
+- **`koibl/koibl.h` is the whole C side** (about 3,080 lines). It replaces
+  `koibl/include/` (koibl.h, koibl_desc.h, koibl_order.h), `koibl/device/`
+  (prim.h, koibl_queue.h, koibl_sync.h, koibl_runtime.h, worker.c,
+  koibl_main.c, koibl_bridge.c) and `koibl/host/` (koibl_host_internal.h,
+  koibl_graph.c, koibl_emu.c, koibl_deep.c, bp/koibl_bp.h, bp/koibl_host.c,
+  x86/koibl_x86.c, x86/koibl_cpu.c, hb/koibl_hb.c). The code moved
+  unchanged, apart from what's listed below. `koibl/koibl.c` is
+  `#define KOIBL_IMPLEMENTATION` plus `#include "koibl.h"`. The plugin and
+  koiblcc stay separate tools.
 - **Layout.** The public part: Platform, Keywords, the descriptor, the tile
   primitives and queues (tiles, and x86's implementation), the step API
   (tiles or host), shared words, the host API, ordered queues, and the
   BlackParrot helpers. The implementation: tiles (worker loop, bridges,
-  main), then the host (graph objects, building a graph, `carp_run_host`,
+  main), then the host (graph objects, building a graph, `koibl_run_host`,
   deep calls), then the platform: BlackParrot, x86 (buffers, then the CPU
   runtime) or cuda-lite.
-- **Platforms come from the target.** RV32 means the tiles (`CARP__TILE`),
-  RV64 means `CARP_PLATFORM_BP`, and x86-64 or AArch64 means
-  `CARP_PLATFORM_X86`. carpcc's `--hb` build sets `CARP_PLATFORM_HB`,
-  since it's x86 too. x86's implementation defines `CARP_CPU`,
-  `CARP_STATS` and `_GNU_SOURCE` before any include, as carp_cpu.c did. A
-  program that includes carp.h still sees what it saw before: on a host,
+- **Platforms come from the target.** RV32 means the tiles (`KOIBL__TILE`),
+  RV64 means `KOIBL_PLATFORM_BP`, and x86-64 or AArch64 means
+  `KOIBL_PLATFORM_X86`. koiblcc's `--hb` build sets `KOIBL_PLATFORM_HB`,
+  since it's x86 too. x86's implementation defines `KOIBL_CPU`,
+  `KOIBL_STATS` and `_GNU_SOURCE` before any include, as koibl_cpu.c did. A
+  program that includes koibl.h still sees what it saw before: on a host,
   no tile primitives or queues.
-- **The tiles' implementation is built as separate objects.** carp.c is
-  compiled with `CARP_IMPL_WORKER` into `carp_worker.o` and with
-  `CARP_IMPL_MAIN` into `carp_main.o`; under `--hb` it is also compiled
-  with `CARP_IMPL_BRIDGE`. The link order stays worker loop, then stages,
+- **The tiles' implementation is built as separate objects.** koibl.c is
+  compiled with `KOIBL_IMPL_WORKER` into `koibl_worker.o` and with
+  `KOIBL_IMPL_MAIN` into `koibl_main.o`; under `--hb` it is also compiled
+  with `KOIBL_IMPL_BRIDGE`. The link order stays worker loop, then stages,
   then cold code, which B18's I-cache layout depends on. With none of
-  these macros defined, carp.c builds every part. bench.mk has the two
+  these macros defined, koibl.c builds every part. bench.mk has the two
   rules (Makefile.builddefs' `%.o` recipe plus the define). `--hb` writes
-  one-line wrappers (`carp_worker.c` and the rest, plus `carp_host.c`)
+  one-line wrappers (`koibl_worker.c` and the rest, plus `koibl_host.c`)
   because replicant's makefiles build each object from a `.c` of the same
   name.
-- **Renamed:** carp_deep.c's static `find` and `find_locked` became
+- **Renamed:** koibl_deep.c's static `find` and `find_locked` became
   `deep_find` and `deep_find_locked`, because the BlackParrot and cuda-lite
   hosts define their own `find` and everything is now one translation
-  unit. carp_runtime.h's copy of the `carp_status` enum is gone; it is
+  unit. koibl_runtime.h's copy of the `koibl_status` enum is gone; it is
   declared once for both sides. Comments that named another file now name
   its section. Docs written before B29 still cite the old paths; the list
   of replaced files above maps each one to its section.
 - **Checked:**
   - Tile code is byte-identical (`.text` and `.text.dram`, objcopy and
-    cmp) for g1_carp, order, yield, kvg and kvg2 (ORDER=1, CURVES=16), for
+    cmp) for g1_koibl, order, yield, kvg and kvg2 (ORDER=1, CURVES=16), for
     every hand-written tile program (g1, g1_api, g1_bp, bp_mmio, deadlock
     and the nine microbenchmarks), and for the `--hb` kernel. So the
     I-cache layout and every board timing so far still hold.
   - The tile symbol maps (`nm -n -S`) are identical.
   - BlackParrot's ELF differs only in what one translation unit changes:
-    a few small functions are now inlined (`carp_cycles`, `carp__hq_hwm`,
-    `carp_cells`), and the deep-call statics appear because BlackParrot
+    a few small functions are now inlined (`koibl_cycles`, `koibl__hq_hwm`,
+    `koibl_cells`), and the deep-call statics appear because BlackParrot
     now links them.
   - The cuda-lite host objects need the same external symbols as before.
-  - `scripts/carp-cpu-test.sh` passes (SEEDS=2), and so does
+  - `scripts/koibl-cpu-test.sh` passes (SEEDS=2), and so does
     `tests/plugin/run.sh`.
   - Board (after powering the KV260 back on through the smart plug, which
-    was off): g1_carp passes, with cycles/item within 1% of its last run
+    was off): g1_koibl passes, with cycles/item within 1% of its last run
     (w=1 520.35 against 520.34). kvg2 with ORDER=1 and CURVES=16 on
     shapes-16-256 passes all 16 configs with bad_rows=0 and errors=0.
 
@@ -1547,30 +1551,30 @@ and the include.
 (2026-12-28, [milestone6.md](planning/milestone6.md); board logs
 `logs/hb-board-{g1_carp,order,yield,switch,kvg,kvg2}.*-20261228-14*` and
 `-15*`; baselines from a worktree at 9a730c1, run the same day.) Every
-stage is now `void f(State *, carp_io *)`, a coroutine: `carp_pop` waits
-for input and returns 0 at end of stream, `carp_emit` waits for room.
+stage is now `void f(State *, koibl_io *)`, a coroutine: `koibl_pop` waits
+for input and returns 0 at end of stream, `koibl_emit` waits for room.
 - **The runtime made step functions slower first, through the I-cache.**
   The first M6 runtime was ~4.7 KB of hot code ahead of the stages. The
   step version of tests/order then ran scan w=1 in 1.41M cycles against
   0.98M at 9a730c1: `s_scan` sat on the worker loop's sets (`nm -S -n`,
-  addresses mod 4096). One copy of `carp_mpmc_try_pop` and of the commit,
-  the cold paths in `.text.carp_cold`, and `carp__coro_switch` moved from
-  `.text.carp_deep` (after libc, where it shared sets with the worker
+  addresses mod 4096). One copy of `koibl_mpmc_try_pop` and of the commit,
+  the cold paths in `.text.koibl_cold`, and `koibl__coro_switch` moved from
+  `.text.koibl_deep` (after libc, where it shared sets with the worker
   loop) into `.text` brought blocking order to 0.90M at w=1. B18's lesson
   again: the hot set must fit in 4 KB, and code after libc isn't
   automatically out of the way.
 - **A switch costs ~190 cycles more than a step** (`tests/switch`: 404
   against 214), after both coroutine modes moved to one register switch
   that keeps the worker's registers in DMEM and loads the stage's
-  `carp_coro` in one round trip. Before, a resume through
-  `carp_deep_call` saved the worker's registers in DRAM too: 636 cycles.
+  `koibl_coro` in one round trip. Before, a resume through
+  `koibl_deep_call` saved the worker's registers in DRAM too: 636 cycles.
 - **DMEM mode is slower than DRAM mode** in every streaming run: 752
   cycles a switch, because the live stack is copied out at every wait
   (and in when another stage used the area). The default is DRAM mode
-  (`CARP_CORO_DMEM` 0); see milestone6.md section 6 for the user's
+  (`KOIBL_CORO_DMEM` 0); see milestone6.md section 6 for the user's
   scratchpad question.
 - **Refill** (commit and re-reserve in place when a reservation fills)
-  cut g1_carp's streaming steps from ~3,000 to ~800: stream w=1 355.77
+  cut g1_koibl's streaming steps from ~3,000 to ~800: stream w=1 355.77
   cycles per item against 520.35 for step style.
 - **Locals in DRAM.** kvg2's band runs all its code on its DRAM stack
   now, encode included. The memo's `memcpy(bits, p, 12)` compiled to 12
@@ -1579,34 +1583,34 @@ for input and returns 0 at end of stream, `carp_emit` waits for room.
   loops and the row mask computed instead of stored, the per-pixel loop
   has no stack access (objdump). kvg2 then went from 10–22% slower than
   step style to 5–8% slower than step style with the same fix.
-- **End of stream:** `carp_pop` treats a closed input as exhausted only
+- **End of stream:** `koibl_pop` treats a closed input as exhausted only
   when `head == tail` (a refund from another consumer's over-claim may be
   in flight), so two consumers can't each see the queue empty because of
   the other's overshoot. Found by reading the Q3 counters, not by a
   failure.
-- **Removed:** `carp_deep_call` (tile assembly, host versions, the plugin's
+- **Removed:** `koibl_deep_call` (tile assembly, host versions, the plugin's
   `deep` call-graph lines). The plugin now rejects
-  `carp_status f(...)` stages. `carp_step_fn` stays internal for the
+  `koibl_status f(...)` stages. `koibl_step_fn` stays internal for the
   bridges and M1's hand-written tests (tests/g1 still builds and runs).
-- **Checked:** `scripts/carp-cpu-test.sh` (SEEDS=3 and 4) passes for
-  order, g1_carp, yield, kvg, kvg2, kvg2-order and switch;
+- **Checked:** `scripts/koibl-cpu-test.sh` (SEEDS=3 and 4) passes for
+  order, g1_koibl, yield, kvg, kvg2, kvg2-order and switch;
   `KVG2_CURVES=8` passes jittered on x86; `tests/plugin/run.sh` passes;
   every program passes on the board.
 - **Across cells** (simulator, pod X2Y2, `-DN_IDS=256 -DG1_SPREAD=1`,
-  accumulators in cells 1–3): g1_carp stream w=4 passes at 137.49 cycles
+  accumulators in cells 1–3): g1_koibl stream w=4 passes at 137.49 cycles
   per item in 173 steps, against 215.9 in 992 steps for step style (table
   above). The host phase passes too (`errors=0`; its cycle count reads 0
   in the simulator, so no number). Bulk mode is left out: it refuses
-  queues between cells by design (`carp_run: bulk mode can't run queues
+  queues between cells by design (`koibl_run: bulk mode can't run queues
   between cells`).
 
 #### B31. The host as a stage, on the board (M7 P1–P2)
 
 (2026-12-28, [milestone7.md](planning/milestone7.md) section 5.1; board
 logs `logs/hb-board-{hostq,hostq_bench,switch,g1_carp,order,yield,kvg,kvg2}.*-20261228-1[6-9]*`.)
-A graph runs until the host closes its outputs: `carp_host_stage(g)`,
-`carp_start` returns the host's `carp_io`, and the host uses `carp_emit`,
-`carp_pop` and `carp_close` on it like any stage; `carp_wait` ends the run.
+A graph runs until the host closes its outputs: `koibl_host_stage(g)`,
+`koibl_start` returns the host's `koibl_io`, and the host uses `koibl_emit`,
+`koibl_pop` and `koibl_close` on it like any stage; `koibl_wait` ends the run.
 - **`tests/hostq` passes on the KV260 at 1–4 workers**, with 1024- and
   24-word host rings, and with the same job, echo and tick counts as x86.
   `tests/hostq_bench` moves 1M items each way and ends cleanly.
@@ -1614,17 +1618,17 @@ A graph runs until the host closes its outputs: `carp_host_stage(g)`,
   item at w=1 against 128 host to tiles; round trip ~4,400 cycles.
 - **Bug: the host buffered without bound.** BlackParrot exited with 128
   and thousands of "Errant request packet" lines: the host drained output
-  rings into a buffer nobody popped until malloc ran into the carp heap.
+  rings into a buffer nobody popped until malloc ran into the koibl heap.
   Now inputs are drained only while their buffer is empty (everything
-  inside `carp_wait`, so a full ring can't deadlock the run), and
+  inside `koibl_wait`, so a full ring can't deadlock the run), and
   BlackParrot fails loudly if a buffer reaches 0x84000000.
 - **The closed mask is in the pending word** (bits 16 and up), so
-  `carp_rt_stage` stays 192 bytes and the scan loads nothing more.
+  `koibl_rt_stage` stays 192 bytes and the scan loads nothing more.
 - **tests/switch: 4% slower than M6 (423 against 405 cycles).** Bisected on
   the board: an `int *` out-parameter from `has_work` alone grew
-  `carp_worker` by ~200 bytes and cost 16 cycles per switch; a DMEM static
+  `koibl_worker` by ~200 bytes and cost 16 cycles per switch; a DMEM static
   instead, branch hints and a cold `finish_stage` brought 448 down to 423.
-- **g1_carp streaming is 2–4% slower, from placement only**: one P2 build
+- **g1_koibl streaming is 2–4% slower, from placement only**: one P2 build
   ran stream w=1 at 348 (faster than M6), the last at 371, with only the
   worker loop changed. The hot set is ~5 KB against the 4 KB I-cache (B18,
   B30). Bulk, order, yield, kvg and kvg2 are within 1% of M6 or faster.
@@ -1634,7 +1638,7 @@ A graph runs until the host closes its outputs: `carp_host_stage(g)`,
   receive with a timeout). The first timeout stopped outside the clock
   window, and the next cycle-counter read failed its assertion (`read()
   must be called when clk_i == 1`); it now counts only in-window empty
-  tries. g1_carp across cells: 124.00 cycles per item against M6's 137.49,
+  tries. g1_koibl across cells: 124.00 cycles per item against M6's 137.49,
   since the bridges wait on the ring's word.
 - **An idle host queue** (M7 P4, `tests/hostq_idle`, board) costs a busy
   graph ~2% at one worker (its recv's tail word is loaded on every scan),

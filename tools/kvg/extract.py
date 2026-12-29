@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extracts the subset of koivg.h that the carp stages call into kvg_dev.h.
+"""Extracts the subset of koivg.h that the koibl stages call into kvg_dev.h.
 
 Usage: extract.py koivg.h out.h root1 root2 ...
 

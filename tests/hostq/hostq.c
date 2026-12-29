@@ -9,15 +9,15 @@
 // time, between pops of random sizes and the odd stall (backpressure: the
 // graph fills the rings and waits for the host). work answers each job with
 // [id, sum] on results, and echoes its first ECHO jobs on echo, as records of
-// 3-7 words, then closes echo with carp_close. gen takes tokens from control
+// 3-7 words, then closes echo with koibl_close. gen takes tokens from control
 // and emits that many ticks, numbered; the host closes control after a
 // random number of tokens. The host closes jobs once it has sent them all,
-// pops part of what is left, and lets carp_wait collect the rest.
+// pops part of what is left, and lets koibl_wait collect the rest.
 //
 // Checks: every job answered once with the right sum; every echo record
 // valid and unique, at most 2 * ECHO of them; the ticks 0..T-1 in order,
 // T the tokens' sum; and the run without error.
-#include "carp.h"
+#include "koibl.h"
 
 #define JOB 4               // words per job: [id, a, b, c]
 #ifndef JOBS_MIN
@@ -29,7 +29,7 @@
 #ifndef TOKENS_MIN
 #define TOKENS_MIN 50       // control tokens per run: TOKENS_MIN..TOKENS_MIN+99
 #endif
-#define ECHO 40             // echoed records per work instance before carp_close
+#define ECHO 40             // echoed records per work instance before koibl_close
 #ifndef STALL
 #define STALL 200000        // cycles (ns on x86) of a stall
 #endif
@@ -47,27 +47,27 @@ static inline int job_sum(const int *r) { return r[1] + 3 * r[2] + 7 * r[3]; }
 static inline int echo_len(int id) { return id % 5 + 1; }
 static inline int echo_word(int id, int k) { return id * 31 + k; }
 
-__stage__ void hq_work(work_t *s, carp_io *io) {
+__stage__ void hq_work(work_t *s, koibl_io *io) {
     int r[JOB];
-    while (carp_pop(io, 0, r, JOB) == JOB) {       // whole jobs: every commit and pop is JOB words
-        carp_emit_n(io, 0, (const int[]){ r[0], job_sum(r) }, 2);
+    while (koibl_pop(io, 0, r, JOB) == JOB) {       // whole jobs: every commit and pop is JOB words
+        koibl_emit_n(io, 0, (const int[]){ r[0], job_sum(r) }, 2);
         if (s->echo_left) {
             int e[2 + 5], len = echo_len(r[0]);
             e[0] = r[0];
             e[1] = len;
             for (int k = 0; k < len; k++) e[2 + k] = echo_word(r[0], k);
-            carp_emit_n(io, 1, e, len + 2);
-            if (--s->echo_left == 0) carp_close(io, 1);
+            koibl_emit_n(io, 1, e, len + 2);
+            if (--s->echo_left == 0) koibl_close(io, 1);
         }
         s->done++;
     }
 }
 
-__stage__ void hq_gen(gen_t *s, carp_io *io) {
+__stage__ void hq_gen(gen_t *s, koibl_io *io) {
     int t;
-    while (carp_pop(io, 0, &t, 1)) {
+    while (koibl_pop(io, 0, &t, 1)) {
         s->tokens++;
-        for (int k = 0; k < t; k++) carp_emit(io, 0, (int)s->next++);
+        for (int k = 0; k < t; k++) koibl_emit(io, 0, (int)s->next++);
     }
 }
 
@@ -125,10 +125,10 @@ static void take_ticks(const int *v, int n) {
 static int a_[JOBS_MAX], b_[JOBS_MAX], c_[JOBS_MAX];
 
 // One host input: pops up to max items and checks them.
-static int take(carp_io *io, int i, int max, int wait, parse_t *pr, parse_t *pe) {
+static int take(koibl_io *io, int i, int max, int wait, parse_t *pr, parse_t *pe) {
     int v[64];
     if (max > 64) max = 64;
-    int n = wait ? carp_pop(io, i, v, max) : carp_try_pop(io, i, v, max);
+    int n = wait ? koibl_pop(io, i, v, max) : koibl_try_pop(io, i, v, max);
     if (i == 0) take_results(v, n, pr, a_, b_, c_);
     else if (i == 1) take_echo(v, n, pe);
     else take_ticks(v, n);
@@ -142,31 +142,31 @@ static int run_once(int workers) {
     const int ntokens = TOKENS_MIN + (int)rnd(TOKENS_MIN < 50 ? TOKENS_MIN : 100);
     for (int k = 0; k < njobs; k++) { a_[k] = (int)rnd(1000); b_[k] = (int)rnd(1000); c_[k] = (int)rnd(1000); }
 
-    carp_graph *g = carp_graph_new();
-    carp_queue *jobs = carp_queue_new(g, 64), *control = carp_queue_new(g, 16);
-    carp_queue *results = carp_queue_new(g, 32), *echo = carp_queue_new(g, 64), *ticks = carp_queue_new(g, 32);
-    carp_stage *host = carp_host_stage(g);
-    carp_output(host, jobs, 4 * JOB);               // host output 0
-    carp_output(host, control, 4);                  // host output 1
-    carp_input(host, results);                      // host input 0
-    carp_input(host, echo);                         // host input 1
-    carp_input(host, ticks);                        // host input 2
-    carp_stage *work[2];
+    koibl_graph *g = koibl_graph_new();
+    koibl_queue *jobs = koibl_queue_new(g, 64), *control = koibl_queue_new(g, 16);
+    koibl_queue *results = koibl_queue_new(g, 32), *echo = koibl_queue_new(g, 64), *ticks = koibl_queue_new(g, 32);
+    koibl_stage *host = koibl_host_stage(g);
+    koibl_output(host, jobs, 4 * JOB);               // host output 0
+    koibl_output(host, control, 4);                  // host output 1
+    koibl_input(host, results);                      // host input 0
+    koibl_input(host, echo);                         // host input 1
+    koibl_input(host, ticks);                        // host input 2
+    koibl_stage *work[2];
     for (int w = 0; w < 2; w++) {
-        work[w] = carp_stage_new(g, hq_work, &(work_t){ ECHO, 0 }, sizeof(work_t));
-        carp_input(work[w], jobs);
-        carp_output(work[w], results, 8);
-        carp_output(work[w], echo, 8);
+        work[w] = koibl_stage_new(g, hq_work, &(work_t){ ECHO, 0 }, sizeof(work_t));
+        koibl_input(work[w], jobs);
+        koibl_output(work[w], results, 8);
+        koibl_output(work[w], echo, 8);
     }
-    carp_stage *gen = carp_stage_new(g, hq_gen, &(gen_t){ 0, 0 }, sizeof(gen_t));
-    carp_input(gen, control);
-    carp_output(gen, ticks, 8);
-    if (HOSTQ_SPREAD && carp_cells() > 1) {         // host rings in other cells' DRAM
-        carp_place(work[0], 1); carp_place(work[1], 1);   // jobs' consumers share a cell
-        carp_place(gen, carp_cells() > 2 ? 2 : 1);
+    koibl_stage *gen = koibl_stage_new(g, hq_gen, &(gen_t){ 0, 0 }, sizeof(gen_t));
+    koibl_input(gen, control);
+    koibl_output(gen, ticks, 8);
+    if (HOSTQ_SPREAD && koibl_cells() > 1) {         // host rings in other cells' DRAM
+        koibl_place(work[0], 1); koibl_place(work[1], 1);   // jobs' consumers share a cell
+        koibl_place(gen, koibl_cells() > 2 ? 2 : 1);
     }
 
-    carp_io *io = carp_start(g, (carp_run_opts){ .workers = workers });
+    koibl_io *io = koibl_start(g, (koibl_run_opts){ .workers = workers });
     parse_t pr = { .have = 0 }, pe = { .have = 0 };
     int sent = 0, tokens = 0, tick_sum = 0, stalls = 0;
     while (sent < njobs || tokens < ntokens) {
@@ -178,27 +178,27 @@ static int run_once(int workers) {
                 buf[JOB * k] = sent; buf[JOB * k + 1] = a_[sent];
                 buf[JOB * k + 2] = b_[sent]; buf[JOB * k + 3] = c_[sent];
             }
-            carp_emit_n(io, 0, buf, JOB * b);
-            if (sent == njobs) carp_close(io, 0);
+            koibl_emit_n(io, 0, buf, JOB * b);
+            if (sent == njobs) koibl_close(io, 0);
         } else if (a < 10 && tokens < ntokens) {
             const int t = 1 + (int)rnd(9);
-            carp_emit(io, 1, t);
+            koibl_emit(io, 1, t);
             tick_sum += t;
-            if (++tokens == ntokens) carp_close(io, 1);
+            if (++tokens == ntokens) koibl_close(io, 1);
         } else if (a < 14) {
             take(io, (int)rnd(3), 1 + (int)rnd(40), 0, &pr, &pe);
         } else if (a == 14) {
-            carp_poll(io);
+            koibl_poll(io);
         } else if (rnd(8) == 0) {                   // a stall: the graph waits on the host
-            const uint64_t t0 = carp_cycles();
-            while (carp_cycles() - t0 < STALL) { }
+            const uint64_t t0 = koibl_cycles();
+            while (koibl_cycles() - t0 < STALL) { }
             stalls++;
         }
     }
-    // Both outputs are closed. Pop some of what is left, then let carp_wait
+    // Both outputs are closed. Pop some of what is left, then let koibl_wait
     // collect the rest, and pop it after.
     for (int k = 0; k < 50; k++) take(io, (int)rnd(3), 1 + (int)rnd(40), 1, &pr, &pe);
-    carp_run_stats rs = carp_wait(io);
+    koibl_run_stats rs = koibl_wait(io);
     for (int i = 0; i < 3; i++)
         while (take(io, i, 64, 1, &pr, &pe)) { }
     if (rs.error) errors += 1000;
@@ -207,21 +207,21 @@ static int run_once(int workers) {
     if (n_ticks != (uint32_t)tick_sum) errors++;
     if (pr.have || pe.have) errors++;               // a record left half-read
     gen_t gs;
-    carp_state_read(gen, &gs, sizeof gs);
+    koibl_state_read(gen, &gs, sizeof gs);
     if (gs.tokens != (uint32_t)ntokens) errors++;
-    carp_print("hostq w="); carp_print_u((uint64_t)workers);
-    carp_print(" jobs="); carp_print_u((uint64_t)njobs);
-    carp_print(" echo="); carp_print_u(n_echo);
-    carp_print(" ticks="); carp_print_u(n_ticks);
-    carp_print(" stalls="); carp_print_u((uint64_t)stalls);
-    carp_print(" cycles="); carp_print_u(rs.cycles); carp_print(" steps="); carp_print_u(rs.steps);
-    carp_print(" errors="); carp_print_u(errors); carp_print("\n");
+    koibl_print("hostq w="); koibl_print_u((uint64_t)workers);
+    koibl_print(" jobs="); koibl_print_u((uint64_t)njobs);
+    koibl_print(" echo="); koibl_print_u(n_echo);
+    koibl_print(" ticks="); koibl_print_u(n_ticks);
+    koibl_print(" stalls="); koibl_print_u((uint64_t)stalls);
+    koibl_print(" cycles="); koibl_print_u(rs.cycles); koibl_print(" steps="); koibl_print_u(rs.steps);
+    koibl_print(" errors="); koibl_print_u(errors); koibl_print("\n");
     return errors != 0;
 }
 
 int main(void) {
     int bad = 0;
     for (int workers = 1; workers <= 4; workers += W_STEP) bad += run_once(workers);
-    carp_print(bad ? "hostq: FAIL\n" : "hostq: PASS\n");
-    carp_exit(bad);
+    koibl_print(bad ? "hostq: FAIL\n" : "hostq: PASS\n");
+    koibl_exit(bad);
 }

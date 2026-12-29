@@ -7,7 +7,7 @@
 // Both run 2048 instructions per iteration; ops = instructions, so the
 // difference in cycles/op times 4 is the cost of one line miss.
 #include "bench.h"
-#include "carp.h"
+#include "koibl.h"
 
 #ifndef N_ITERS
 #define N_ITERS 400

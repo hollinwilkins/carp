@@ -10,11 +10,11 @@
 //   17     remote load chain in tile (1,0)'s memory (1 hop)
 //   18     remote load chain in tile (1,1)'s memory (2 hops)
 //   19     fence with nothing outstanding
-// Banks follow carp_bank_of(): line (addr >> 5) & 3. If the mapping is
+// Banks follow koibl_bank_of(): line (addr >> 5) & 3. If the mapping is
 // right, phases 1-4 show two latencies (north row near tile (0,0)'s row,
 // south row farther) and x0 < x1 within a row.
 #include "bench.h"
-#include "carp.h"
+#include "koibl.h"
 
 #ifndef N_ITERS
 #define N_ITERS 20000
@@ -35,7 +35,7 @@ int main() {
     if (!(__bsg_x == 0 && __bsg_y == 0)) {
         bsg_wait_while(1);
     }
-    char *heap = (char *)CARP_HEAP_BASE;
+    char *heap = (char *)KOIBL_HEAP_BASE;
 
     // 0: local chain
     static volatile int *local_self;
@@ -46,20 +46,20 @@ int main() {
     for (int b = 0; b < 4; b++) {
         volatile int *w = (volatile int *)(heap + 32 * b);
         *w = (int)w;
-        if (carp_bank_of(w) != (unsigned)b) bsg_fail();
+        if (koibl_bank_of(w) != (unsigned)b) bsg_fail();
     }
-    carp_fence();
+    koibl_fence();
     for (int b = 0; b < 4; b++) chase(1 + b, (volatile int *)(heap + 32 * b), N_ITERS);
 
     // 5-8: amoadd chain
     for (int b = 0; b < 4; b++) {
         volatile int *w = (volatile int *)(heap + 4096 + 32 * b);
         *w = 0;
-        carp_fence();
+        koibl_fence();
         int z = bench_opaque_zero();
         bench_start(5 + b, N_ITERS);
         for (int i = 0; i < N_ITERS; i++) {
-            int r = carp_amoadd(w, 1);
+            int r = koibl_amoadd(w, 1);
             w = (volatile int *)((char *)w + (r & z));
         }
         bench_end(5 + b, N_ITERS);
@@ -74,7 +74,7 @@ int main() {
             *w = (int)(base + 8192 * ((k + 1) % 8));
         }
     }
-    carp_fence();
+    koibl_fence();
     for (int b = 0; b < 4; b++) chase(9 + b, (volatile int *)(heap + 65536 + 32 * b), N_ITERS);
 
     // 13-16: store then fence
@@ -83,7 +83,7 @@ int main() {
         bench_start(13 + b, N_ITERS);
         for (int i = 0; i < N_ITERS; i++) {
             *w = i;
-            carp_fence();
+            koibl_fence();
         }
         bench_end(13 + b, N_ITERS);
     }
@@ -92,13 +92,13 @@ int main() {
     for (int t = 0; t < 2; t++) {
         volatile int *rp = (volatile int *)bsg_remote_ptr(1, t, &chase_word);
         *rp = (int)rp;
-        carp_fence();
+        koibl_fence();
         chase(17 + t, rp, N_ITERS);
     }
 
     // 19: fence alone
     bench_start(19, N_ITERS);
-    for (int i = 0; i < N_ITERS; i++) carp_fence();
+    for (int i = 0; i < N_ITERS; i++) koibl_fence();
     bench_end(19, N_ITERS);
 
     bsg_finish();

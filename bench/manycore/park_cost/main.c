@@ -3,7 +3,7 @@
 // Phases 0-3: resume, S = 16, 64, 256, 1024. Phases 4-7: park, same sizes.
 // The copy loop is unrolled by 4 so the remote loads overlap. ops = copies.
 #include "bench.h"
-#include "carp.h"
+#include "koibl.h"
 
 #ifndef N_ITERS
 #define N_ITERS 2000
@@ -22,13 +22,13 @@ static void __attribute__((noinline)) copy_out(volatile int *dst, const int *src
     for (int i = 0; i < words; i += 4) {
         dst[i] = src[i]; dst[i + 1] = src[i + 1]; dst[i + 2] = src[i + 2]; dst[i + 3] = src[i + 3];
     }
-    carp_fence();
+    koibl_fence();
 }
 
 int main() {
     bsg_set_tile_x_y();
     if (!(__bsg_x == 0 && __bsg_y == 0)) bsg_wait_while(1);
-    volatile int *dram = (volatile int *)CARP_HEAP_BASE;
+    volatile int *dram = (volatile int *)KOIBL_HEAP_BASE;
     for (int s = 0; s < 4; s++) {
         int w = sizes[s] / 4;
         bench_start(s, N_ITERS);

@@ -1,11 +1,11 @@
-# R11: koivg's CPU backend, and how it maps onto carp
+# R11: koivg's CPU backend, and how it maps onto koibl
 
 **Status:** first pass from source reading and x86 builds (2026-12-27). koivg as vendored in koicc (`koicc/dependencies/hw`, hw commit `d177f61`, `koivg.h` 48,681 lines). Line numbers below are in that `koivg.h`.
-**Question:** How does koivg's CPU backend render a frame? Which parts can run on 4 KB tiles, how do they become carp stages, and how do we keep the final blend in draw order with bounded queues?
+**Question:** How does koivg's CPU backend render a frame? Which parts can run on 4 KB tiles, how do they become koibl stages, and how do we keep the final blend in draw order with bounded queues?
 **Answer:**
 - **The CPU backend does a whole draw in one job.** A batch of draws is one job (`kvg__cpu_batch_run`, `:45341`). For each draw it flattens the path to lines, walks the lines into 4×4-pixel tiles, sorts the tiles by row then column, and turns them into strips with alpha columns, all in a per-job scratch (`kvg__cpu_batch_draws`, `:45207`). Then a serial **join** concatenates the batches in draw order (`:45398`), **coarse** builds a command list per 256×4 wide tile (`:45750`), and **fine** blends each wide tile's commands into a float RGBA target (`:46436`).
 - **Per-draw work needs memory bounded by the draw, not the frame.** Flatten, tile, sort and strips only ever look at one draw. The frame-sized buffers are the joined strips and alphas, the command lists and the target.
-- **The carp graph we chose** (section [A carp graph for the CPU backend](#a-carp-graph-for-the-cpu-backend)): *D* `draw` instances, each doing the CPU backend's per-draw work for every *D*-th draw and **binning its strips by tile row** straight onto per-(draw instance, fine instance) queues; *F* `fine` instances, each owning every *F*-th tile row and **merging its *D* inputs in draw order** using end-of-draw markers. There is no join, coarse or command list. The ordered merge is a join, but a safe one: we show below that it can't deadlock with bounded queues.
+- **The koibl graph we chose** (section [A koibl graph for the CPU backend](#a-koibl-graph-for-the-cpu-backend)): *D* `draw` instances, each doing the CPU backend's per-draw work for every *D*-th draw and **binning its strips by tile row** straight onto per-(draw instance, fine instance) queues; *F* `fine` instances, each owning every *F*-th tile row and **merging its *D* inputs in draw order** using end-of-draw markers. There is no join, coarse or command list. The ordered merge is a join, but a safe one: we show below that it can't deadlock with bounded queues.
 - **koivg builds and runs on x86** with koicc (CPU backend and Vulkan on the RTX 2080 SUPER) once the hw libraries' `*_IMPLEMENTATION` macros are defined. That gives the image reference and the GPU high-water marks.
 
 ## Contents
@@ -14,7 +14,7 @@
 - [Records and sizes](#records-and-sizes)
 - [What the device code needs](#what-the-device-code-needs)
 - [Feature scope for M3](#feature-scope-for-m3)
-- [A carp graph for the CPU backend](#a-carp-graph-for-the-cpu-backend)
+- [A koibl graph for the CPU backend](#a-koibl-graph-for-the-cpu-backend)
   - [Why not the CPU backend's shape](#why-not-the-cpu-backends-shape)
   - [Draw order: the ordered merge](#draw-order-the-ordered-merge)
   - [Why the merge can't deadlock](#why-the-merge-cant-deadlock)
@@ -80,11 +80,11 @@ From the call graph of steps 3–6 and 10:
 
 With these, coarse's layer handling (`:45750-45830`) and fine's layer, mask and capture paths drop out. What's left of fine is `kvg__cpu_fine_strips`'s solid, `mix_normal` path.
 
-## A carp graph for the CPU backend
+## A koibl graph for the CPU backend
 
 ### Why not the CPU backend's shape
 
-Copying the CPU backend's structure stage for stage (batch → join → coarse → fine) would put a frame-sized join and frame-sized command lists in the middle. Those are exactly the buffers carp exists to avoid, and "bin as early as possible" (*from user*, via the PhD thread) points the other way. Each fine tile would also need the 16 KB wide-tile buffer, four times a tile's memory.
+Copying the CPU backend's structure stage for stage (batch → join → coarse → fine) would put a frame-sized join and frame-sized command lists in the middle. Those are exactly the buffers koibl exists to avoid, and "bin as early as possible" (*from user*, via the PhD thread) points the other way. Each fine tile would also need the 16 KB wide-tile buffer, four times a tile's memory.
 
 What we keep: the CPU backend's **per-draw** work, unchanged, as the body of one stage. It touches one draw at a time, so its memory is bounded by the largest draw, not by the frame.
 
@@ -111,7 +111,7 @@ Either way some stage can run, so the graph finishes, with every queue bounded. 
 
 ### A step that does nothing
 
-carp's worker treats "has input" as "runnable" ([R4 rule 4](r4-forward-progress.md#rules)). A fine instance whose wanted queue is empty but whose other queues have data would run a step that does nothing, and the worker restarts its scan from the most downstream stage, which is the same fine stage. With *F* ≥ workers, every worker could spin on fine steps and never reach a draw stage. So the runtime needs a way for a step to say "I made no progress": a status `CARP_BLOCKED` that the worker treats as "not run" and keeps scanning. This is a runtime change for M3.
+koibl's worker treats "has input" as "runnable" ([R4 rule 4](r4-forward-progress.md#rules)). A fine instance whose wanted queue is empty but whose other queues have data would run a step that does nothing, and the worker restarts its scan from the most downstream stage, which is the same fine stage. With *F* ≥ workers, every worker could spin on fine steps and never reach a draw stage. So the runtime needs a way for a step to say "I made no progress": a status `KOIBL_BLOCKED` that the worker treats as "not run" and keeps scanning. This is a runtime change for M3.
 
 ## Building koivg on x86
 

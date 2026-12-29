@@ -1,18 +1,18 @@
-// carp-plugin: the device pass of carpcc (docs/planning/milestone2.md, 4.1;
-// docs/research/r10-single-source.md). Built on koicc's architecture: carp.h
-// turns carp's keywords into annotate() attributes under __CARP_DEVICE__,
+// koibl-plugin: the device pass of koiblcc (docs/planning/milestone2.md, 4.1;
+// docs/research/r10-single-source.md). Built on koicc's architecture: koibl.h
+// turns koibl's keywords into annotate() attributes under __KOIBL_DEVICE__,
 // this plugin reads them, checks the device rules, and writes
 //   dev=FILE   the source with host-only definitions blanked (line numbers
 //              kept), then the tiles' stage table and main();
 //   host=FILE  BlackParrot's stage table, a file that #includes the source;
 //   callgraph=FILE  "stage NAME", "coro NAME" (it runs as a coroutine: every
 //              stage, milestone6.md) and "call CALLER CALLEE" lines for
-//              device code, which carpcc combines with GCC's -fstack-usage.
+//              device code, which koiblcc combines with GCC's -fstack-usage.
 //
-//   clang --target=riscv32-unknown-elf -D__CARP_DEVICE__ -fsyntax-only \
-//     -fplugin=carp-plugin.so -Xclang -plugin -Xclang carp \
-//     -Xclang -plugin-arg-carp -Xclang dev=foo.carp.dev.c \
-//     -Xclang -plugin-arg-carp -Xclang host=foo.carp.host.c foo.c
+//   clang --target=riscv32-unknown-elf -D__KOIBL_DEVICE__ -fsyntax-only \
+//     -fplugin=koibl-plugin.so -Xclang -plugin -Xclang koibl \
+//     -Xclang -plugin-arg-koibl -Xclang dev=foo.koibl.dev.c \
+//     -Xclang -plugin-arg-koibl -Xclang host=foo.koibl.host.c foo.c
 //
 // Without dev=/host= it only checks (useful with -Xclang -verify).
 #include "clang/AST/ASTConsumer.h"
@@ -87,23 +87,23 @@ public:
   Consumer(CompilerInstance &CI, std::string Dev, std::string Host, std::string Graph)
       : DevOut(std::move(Dev)), HostOut(std::move(Host)), GraphOut(std::move(Graph)), D(CI.getDiagnostics()) {
     ERecursion = D.getCustomDiagID(DiagnosticsEngine::Error,
-        "carp: device code may not be recursive: '%0' can reach itself (tile stacks share 4 KB)");
+        "koibl: device code may not be recursive: '%0' can reach itself (tile stacks share 4 KB)");
     EIndirect = D.getCustomDiagID(DiagnosticsEngine::Error,
-        "carp: device code may not call through a function pointer");
+        "koibl: device code may not call through a function pointer");
     EHostCall = D.getCustomDiagID(DiagnosticsEngine::Error,
-        "carp: device code calls '%0', which is host-only (__host__)");
+        "koibl: device code calls '%0', which is host-only (__host__)");
     EGlobal = D.getCustomDiagID(DiagnosticsEngine::Error,
-        "carp: device code uses the mutable global '%0'; tiles each have their own copy, so mark it "
+        "koibl: device code uses the mutable global '%0'; tiles each have their own copy, so mark it "
         "__device__ if that is intended, or make it const");
     ESignature = D.getCustomDiagID(DiagnosticsEngine::Error,
-        "carp: a __stage__ function must be 'void %0(State *state, carp_io *io)'");
+        "koibl: a __stage__ function must be 'void %0(State *state, koibl_io *io)'");
     ELayout = D.getCustomDiagID(DiagnosticsEngine::Error,
-        "carp: State type %0 of stage '%1' differs between BlackParrot (RV64) and the tiles (RV32): "
+        "koibl: State type %0 of stage '%1' differs between BlackParrot (RV64) and the tiles (RV32): "
         "%2");
     WSlow = D.getCustomDiagID(DiagnosticsEngine::Warning,
-        "carp: %0 arithmetic in device code is done in software on the tiles (RV32IMAF)");
-    NCycle = D.getCustomDiagID(DiagnosticsEngine::Note, "carp: '%0' is called here");
-    NField = D.getCustomDiagID(DiagnosticsEngine::Note, "carp: field declared here");
+        "koibl: %0 arithmetic in device code is done in software on the tiles (RV32IMAF)");
+    NCycle = D.getCustomDiagID(DiagnosticsEngine::Note, "koibl: '%0' is called here");
+    NField = D.getCustomDiagID(DiagnosticsEngine::Note, "koibl: field declared here");
   }
 
   void HandleTranslationUnit(ASTContext &Ctx) override {
@@ -122,7 +122,7 @@ public:
         defOf[F->getCanonicalDecl()] = F;
         bool inMain = SM.isInMainFile(SM.getExpansionLoc(F->getBeginLoc()));
         if (inMain) mainDefs.push_back(F);
-        if (hasAnnotation(F, "carp_stage")) stages.push_back(F);
+        if (hasAnnotation(F, "koibl_stage")) stages.push_back(F);
       } else if (auto *V = dyn_cast<VarDecl>(TD)) {
         if (SM.isInMainFile(SM.getExpansionLoc(V->getBeginLoc()))) mainVars.push_back(V);
       }
@@ -166,7 +166,7 @@ private:
                 S->getParamDecl(1)->getType()->isPointerType();
       if (ok) {
         QualType IoT = S->getParamDecl(1)->getType()->getPointeeType().getUnqualifiedType();
-        ok = IoT.getAsString().find("carp_io") != std::string::npos;
+        ok = IoT.getAsString().find("koibl_io") != std::string::npos;
         ok = ok && S->getReturnType()->isVoidType();
       }
       if (!ok) {
@@ -197,7 +197,7 @@ private:
       }
     }
     T = T.getCanonicalType();
-    if (T->isPointerType() || T->isBlockPointerType()) { Why = "it holds a pointer (use carp_dptr)"; return false; }
+    if (T->isPointerType() || T->isBlockPointerType()) { Why = "it holds a pointer (use koibl_dptr)"; return false; }
     if (auto *A = Ctx.getAsArrayType(T)) return portable(Ctx, A->getElementType(), Why, Loc);
     if (auto *B = T->getAs<BuiltinType>()) {
       switch (B->getKind()) {
@@ -227,15 +227,15 @@ private:
       auto It = uses.find(F);
       if (It == uses.end()) continue;
       const FunctionDecl *Def = defOf[F];
-      // Checks apply to the user's code; carp's own headers are trusted.
+      // Checks apply to the user's code; koibl's own headers are trusted.
       bool user = Def && SM.isInMainFile(SM.getExpansionLoc(Def->getBeginLoc()));
       if (!user) continue;
       Uses &U = It->second;
       for (auto L : U.indirect) D.Report(L, EIndirect);
       for (auto &[C, L] : U.calls)
-        if (hasAnnotation(C, "carp_host")) D.Report(L, EHostCall) << C->getName();
+        if (hasAnnotation(C, "koibl_host")) D.Report(L, EHostCall) << C->getName();
       for (auto &[V, L] : U.globals)
-        if (!V->getType().isConstQualified() && !hasAnnotation(V, "carp_device") &&
+        if (!V->getType().isConstQualified() && !hasAnnotation(V, "koibl_device") &&
             SM.isInMainFile(SM.getExpansionLoc(V->getLocation())))
           D.Report(L, EGlobal) << V->getName();
       for (auto &[T, L] : U.slow)
@@ -323,18 +323,18 @@ private:
     llvm::sys::fs::make_absolute(Abs);
     std::error_code EC;
     llvm::raw_fd_ostream OS(DevOut, EC);
-    if (EC) { llvm::errs() << "carp-plugin: " << DevOut << ": " << EC.message() << "\n"; return; }
+    if (EC) { llvm::errs() << "koibl-plugin: " << DevOut << ": " << EC.message() << "\n"; return; }
     OS << "#line 1 \"" << Abs << "\"\n" << Text;
     if (!Text.empty() && Text.back() != '\n') OS << "\n";
-    OS << "\n/* carp-plugin: the stage table and the tiles' main() */\n";
-    OS << "carp_step_fn const carp__kinds[] = {";
-    for (auto *S : stages) OS << " (carp_step_fn)" << S->getName() << ",";
+    OS << "\n/* koibl-plugin: the stage table and the tiles' main() */\n";
+    OS << "koibl_step_fn const koibl__kinds[] = {";
+    for (auto *S : stages) OS << " (koibl_step_fn)" << S->getName() << ",";
     if (stages.empty()) OS << " 0";
-    OS << " };\nconst int carp__n_kinds = " << stages.size() << ";\n";
-    // Under cuda-lite (carpcc --hb) the runtime owns main; carp_cuda.c's
-    // carp_kernel reads the table instead.
-    OS << "#ifndef CARP_NO_MAIN\n"
-          "int main(void) { return carp_device_main(carp__kinds, carp__n_kinds); }\n"
+    OS << " };\nconst int koibl__n_kinds = " << stages.size() << ";\n";
+    // Under cuda-lite (koiblcc --hb) the runtime owns main; koibl_cuda.c's
+    // koibl_kernel reads the table instead.
+    OS << "#ifndef KOIBL_NO_MAIN\n"
+          "int main(void) { return koibl_device_main(koibl__kinds, koibl__n_kinds); }\n"
           "#endif\n";
   }
 
@@ -345,19 +345,19 @@ private:
     llvm::sys::fs::make_absolute(Abs);
     std::error_code EC;
     llvm::raw_fd_ostream OS(HostOut, EC);
-    if (EC) { llvm::errs() << "carp-plugin: " << HostOut << ": " << EC.message() << "\n"; return; }
+    if (EC) { llvm::errs() << "koibl-plugin: " << HostOut << ": " << EC.message() << "\n"; return; }
     PrintingPolicy PP(Ctx.getLangOpts());
-    OS << "/* carp-plugin: BlackParrot's stage table for " << Abs << " */\n";
+    OS << "/* koibl-plugin: BlackParrot's stage table for " << Abs << " */\n";
     OS << "#include \"" << Abs << "\"\n";
-    OS << "const carp_kind_info carp__host_kinds[] = {\n";
+    OS << "const koibl_kind_info koibl__host_kinds[] = {\n";
     for (auto *S : stages) {
       QualType ST = S->getParamDecl(0)->getType()->getPointeeType();
       std::string Size = ST->isVoidType() ? "0xffffffffu" : "sizeof(" + ST.getUnqualifiedType().getAsString(PP) + ")";
       const char *Coro = S->getReturnType()->isVoidType() ? "1" : "0";   // a blocking stage
-      OS << "    { (carp_any_fn)" << S->getName() << ", \"" << S->getName() << "\", " << Size << ", " << Coro << " },\n";
+      OS << "    { (koibl_any_fn)" << S->getName() << ", \"" << S->getName() << "\", " << Size << ", " << Coro << " },\n";
     }
     if (stages.empty()) OS << "    { 0, 0, 0, 0 },\n";
-    OS << "};\nconst int carp__n_kinds = " << stages.size() << ";\n";
+    OS << "};\nconst int koibl__n_kinds = " << stages.size() << ";\n";
   }
 };
 
@@ -380,5 +380,5 @@ protected:
   ActionType getActionType() override { return ReplaceAction; }
 };
 
-FrontendPluginRegistry::Add<Action> P("carp", "carp device pass");
+FrontendPluginRegistry::Add<Action> P("koibl", "koibl device pass");
 } // namespace

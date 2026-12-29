@@ -5,7 +5,7 @@
 <text x="30" y="33" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">geom[G]: every G-th path</text>
 <rect x="40" y="60" width="260" height="70" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
 <text x="170.0" y="83.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">flatten (koivg, unchanged)</text>
-<text x="170.0" y="100.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">on the DRAM stack; carp_yield</text>
+<text x="170.0" y="100.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">on the DRAM stack; koibl_yield</text>
 <text x="170.0" y="117.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">when the line window fills</text>
 <rect x="40" y="190" width="260" height="70" rx="8" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
 <text x="170.0" y="213.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">tile walk</text>

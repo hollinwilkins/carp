@@ -10,7 +10,7 @@
 // Phase w-1: w = 1..4 workers (the other tiles idle). Tile (0,0) checks
 // every output against a sequential scan; result w-1: errors (0 = good).
 #include "bench.h"
-#include "carp.h"
+#include "koibl.h"
 
 #ifndef N_ITEMS
 #define N_ITEMS 65536
@@ -26,7 +26,7 @@ static volatile int ticket __attribute__((section(".dram")));
 int main() {
     bsg_set_tile_x_y();
     int id = __bsg_y * 2 + __bsg_x, round = 0;
-    volatile int *in = (volatile int *)CARP_HEAP_BASE;
+    volatile int *in = (volatile int *)KOIBL_HEAP_BASE;
     volatile int *out = in + N_ITEMS;
     volatile int *desc = out + N_ITEMS;
     if (id == 0) for (int i = 0; i < N_ITEMS; i++) in[i] = (i * 7) & 3;
@@ -34,13 +34,13 @@ int main() {
         if (id == 0) {
             for (int p = 0; p < NPART; p++) desc[p] = 0;
             ticket = 0;
-            carp_fence();
+            koibl_fence();
         }
-        carp_barrier(&bar, 4, &round);
+        koibl_barrier(&bar, 4, &round);
         if (id == 0) bench_start(w - 1, N_ITEMS);
         if (id < w) {
             int p;
-            while ((p = carp_amoadd(&ticket, 1)) < NPART) {
+            while ((p = koibl_amoadd(&ticket, 1)) < NPART) {
                 volatile int *x = in + p * PART;
                 int agg = 0;
                 for (int i = 0; i < PART; i += 4) agg += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
@@ -62,16 +62,16 @@ int main() {
                 for (int i = 0; i < PART; i++) { y[i] = prefix; prefix += x[i]; }
             }
         }
-        carp_barrier(&bar, 4, &round);
+        koibl_barrier(&bar, 4, &round);
         if (id == 0) {
             bench_end(w - 1, N_ITEMS);
             int errors = 0, run = 0;
             for (int i = 0; i < N_ITEMS; i++) { if (out[i] != run) errors++; run += in[i]; }
             bench_result(w - 1, errors);
             for (int i = 0; i < N_ITEMS; i++) out[i] = -1;
-            carp_fence();
+            koibl_fence();
         }
-        carp_barrier(&bar, 4, &round);
+        koibl_barrier(&bar, 4, &round);
     }
     if (id == 0) bsg_finish();
     bsg_wait_while(1);

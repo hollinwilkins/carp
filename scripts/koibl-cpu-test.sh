@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# carp's tests on the CPU runtime (carp.h, x86; bringup.md B27):
+# koibl's tests on the CPU runtime (koibl.h, x86; bringup.md B27):
 # each test built for x86, run once as written (1-4 workers), then with
-# CARP_CPU_JITTER for several seeds and 2, 3 and 8 threads.
+# KOIBL_CPU_JITTER for several seeds and 2, 3 and 8 threads.
 #
-#   scripts/carp-cpu-test.sh [TEST...]   (default: order g1_carp yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle)
+#   scripts/koibl-cpu-test.sh [TEST...]   (default: order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle)
 #
-# hostq also runs once on carp_run_host (CARP_X86_SERIAL=1); hostq-small is
+# hostq also runs once on koibl_run_host (KOIBL_X86_SERIAL=1); hostq-small is
 # hostq with 24-word host rings, so they wrap and fill often.
 #
 # Environment: SEEDS (default 4), SCENE (default shapes-16-256, from
@@ -14,10 +14,10 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTS=("$@")
-[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_carp yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle)
+[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle)
 SEEDS="${SEEDS:-4}" SCENE="${SCENE:-shapes-16-256}"
 SD="$REPO/build/kvg/sweep/$SCENE"
-CC="$REPO/carp/driver/carpcc"
+CC="$REPO/koibl/driver/koiblcc"
 KVG=(-I"$REPO/third_party/koivg" -I"$REPO/tests/kvg" -I"$SD" -DKVG_PNG=0)
 fails=0
 
@@ -50,17 +50,17 @@ for t in "${TESTS[@]}"; do
                 kvg2)       build kvg2 "$REPO/tests/kvg2/kvg2.c" "${KVG[@]}" ;;
                 kvg2-order) build kvg2-order "$REPO/tests/kvg2/kvg2.c" "${KVG[@]}" -DKVG2_ORDER=1 ;;
             esac || { fails=$((fails + 1)); continue; } ;;
-        hostq-small) build hostq-small "$REPO/tests/hostq/hostq.c" -DCARP_HOST_RING_WORDS=24 || { fails=$((fails + 1)); continue; } ;;
+        hostq-small) build hostq-small "$REPO/tests/hostq/hostq.c" -DKOIBL_HOST_RING_WORDS=24 || { fails=$((fails + 1)); continue; } ;;
         *)          build "$t" "$REPO/tests/$t/$t.c" || { fails=$((fails + 1)); continue; } ;;
     esac
     n0=$fails
     check "$t"
     runs=$((1 + 3 * SEEDS))
-    if [[ $t == hostq* ]]; then check "$t" CARP_X86_SERIAL=1; runs=$((runs + 1)); fi
+    if [[ $t == hostq* ]]; then check "$t" KOIBL_X86_SERIAL=1; runs=$((runs + 1)); fi
     for seed in $(seq 1 "$SEEDS"); do
-        for w in 2 3 8; do check "$t" CARP_CPU_JITTER=1 CARP_CPU_SEED="$seed" CARP_CPU_WORKERS="$w"; done
+        for w in 2 3 8; do check "$t" KOIBL_CPU_JITTER=1 KOIBL_CPU_SEED="$seed" KOIBL_CPU_WORKERS="$w"; done
     done
     ((fails == n0)) && echo "$t: PASS ($runs runs)"
 done
-((fails == 0)) || { echo "carp-cpu-test: $fails failed"; exit 1; }
-echo "carp-cpu-test: PASS"
+((fails == 0)) || { echo "koibl-cpu-test: $fails failed"; exit 1; }
+echo "koibl-cpu-test: PASS"

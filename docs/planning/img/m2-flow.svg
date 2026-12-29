@@ -2,18 +2,18 @@
 <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#555"/></marker></defs>
 <rect width="1000" height="580" fill="#ffffff"/>
 <rect x="20" y="15" width="960" height="300" rx="10" fill="none" stroke="#b5b5b5" stroke-width="1.2" stroke-dasharray="4 4"/>
-<text x="30" y="33" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">Build: carpcc g1.c</text>
+<text x="30" y="33" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#666" text-anchor="start">Build: koiblcc g1.c</text>
 <rect x="40" y="70" width="150" height="60" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
 <text x="115.0" y="96.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">g1.c</text>
 <text x="115.0" y="113.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">one source</text>
 <rect x="240" y="70" width="190" height="60" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
 <text x="335.0" y="96.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">Clang plugin</text>
-<text x="335.0" y="113.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">carp-plugin.so</text>
+<text x="335.0" y="113.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">koibl-plugin.so</text>
 <rect x="480" y="45" width="210" height="50" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
-<text x="585.0" y="66.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">g1.carp.dev.c</text>
+<text x="585.0" y="66.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">g1.koibl.dev.c</text>
 <text x="585.0" y="83.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">tile source</text>
 <rect x="480" y="125" width="210" height="50" rx="8" fill="#f4f4f4" stroke="#888888" stroke-width="1.6"/>
-<text x="585.0" y="146.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">g1.carp.host.c</text>
+<text x="585.0" y="146.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">g1.koibl.host.c</text>
 <text x="585.0" y="163.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">stage table</text>
 <rect x="740" y="45" width="220" height="50" rx="8" fill="#e8f0fe" stroke="#3b6fd8" stroke-width="1.6"/>
 <text x="850.0" y="66.5" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">manycore GCC</text>

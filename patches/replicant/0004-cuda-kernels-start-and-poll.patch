@@ -146,7 +146,7 @@ index c19e4e4f..ccbd2259 100644
 +        // after timeout + 1 tries that found the FIFO empty (NOT_VALID: in
 +        // the clock window, so the model stops where a received packet
 +        // would leave it; the DPI cycle counter can be read there). A poll
-+        // that lets the simulation go on; carp's milestone7.md P3.
++        // that lets the simulation go on; koibl's milestone7.md P3.
 +        if (timeout < -1) {
 +                manycore_pr_err(mc, "%s: timeout must be -1 or >= 0\n", __func__);
                  return HB_MC_INVALID;

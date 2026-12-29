@@ -4,7 +4,7 @@
 // the consumers' sums (together N(N/2-1)/2 * 2 ... checked by the parser's
 // reader; see the test below: sum of both = 2 * (N/2)(N/2-1)/2).
 #include "bench.h"
-#include "carp.h"
+#include "koibl.h"
 
 #ifndef N_ITEMS
 #define N_ITEMS 65536
@@ -16,32 +16,32 @@ static const int ks[3] = {1, 4, 16};
 
 int main() {
     bsg_set_tile_x_y();
-    carp_mpmc *q = (carp_mpmc *)CARP_HEAP_BASE;
+    koibl_mpmc *q = (koibl_mpmc *)KOIBL_HEAP_BASE;
     int prod = __bsg_x == 0, cidx = __bsg_y;
     int half = N_ITEMS / 2;
     int round = 0;
     for (int ph = 0; ph < 3; ph++) {
         int k = ks[ph];
-        if (__bsg_x == 0 && __bsg_y == 0) carp_mpmc_init(q, CAP);
-        carp_barrier(&bar, 4, &round);
+        if (__bsg_x == 0 && __bsg_y == 0) koibl_mpmc_init(q, CAP);
+        koibl_barrier(&bar, 4, &round);
         int buf[16];
         if (prod) {
             if (__bsg_y == 0) bench_start(ph, N_ITEMS);
             for (int i = 0; i < half; i += k) {
                 for (int j = 0; j < k; j++) buf[j] = i + j;
-                while (!carp_mpmc_try_push(q, buf, k)) { }
+                while (!koibl_mpmc_try_push(q, buf, k)) { }
             }
         } else {
             int sum = 0, got = 0;
             while (got < half) {
                 int want = half - got < k ? half - got : k;
-                int n = carp_mpmc_try_pop(q, buf, want);
+                int n = koibl_mpmc_try_pop(q, buf, want);
                 for (int j = 0; j < n; j++) sum += buf[j];
                 got += n;
             }
             bench_result(2 * ph + cidx, sum);
         }
-        carp_barrier(&bar, 4, &round);
+        koibl_barrier(&bar, 4, &round);
         if (__bsg_x == 0 && __bsg_y == 0) {
             bench_end(ph, N_ITEMS);
             int expect = 2 * (int)((unsigned)half * (unsigned)(half - 1) / 2u);

@@ -49,10 +49,10 @@ In order. Each phase ends with something that runs on the board.
 |---|---|---|
 | P1 measurement harness | Done | `bench/manycore/common/`, `scripts/hb-bench-run.sh` |
 | P2 primitive costs | Done | `bench/manycore/prim_*` |
-| P3 queues | Done | `carp/device/carp_queue.h`, `bench/manycore/q_*` |
-| P4 workers, scheduler, progress | Done | `carp/device/worker.c`, `bench/manycore/{deadlock,park_cost,scan_lookback}` |
+| P3 queues | Done | `koibl/device/koibl_queue.h`, `bench/manycore/q_*` |
+| P4 workers, scheduler, progress | Done | `koibl/device/worker.c`, `bench/manycore/{deadlock,park_cost,scan_lookback}` |
 | P5 hand-written graph | Done | `tests/g1/` |
-| P6 BlackParrot as host | Done | `carp/host/bp/`, `tests/bp_mmio/`, `tests/g1_bp/` |
+| P6 BlackParrot as host | Done | `koibl/host/bp/`, `tests/bp_mmio/`, `tests/g1_bp/` |
 
 ### 3.1 P1: measurement harness
 
@@ -73,7 +73,7 @@ Measure what every later design pays for ([section 5](#5-investigations), M1-I1 
 
 ### 3.3 P3: queues
 
-Implement the four queue designs of [R5](../research/r5-queues.md) in `carp/device/`, each with a throughput benchmark:
+Implement the four queue designs of [R5](../research/r5-queues.md) in `koibl/device/`, each with a throughput benchmark:
 - Q1: a single-producer ring in the consumer's tile memory, with batch size `k`, with and without the fence before `tail`;
 - Q2: lanes from several producers into one tile, with a doorbell word;
 - Q3: a many-to-many DRAM queue with credits, tickets and a sequence word per slot;
@@ -100,7 +100,7 @@ G1 ([4.5](#45-the-test-graph-g1)) written directly against the M1 runtime:
 ### 3.6 P6: BlackParrot as host
 
 Answer [R1](../research/r1-blackparrot-host.md)'s questions on the board (M1-I11 to M1-I13), then:
-- a small BlackParrot C library (`carp/host/bp/`) that writes tile configuration words with uncached stores and waits on a completion word. *Changed in P6:* the word is in tile 0's memory, polled by BlackParrot, because tiles cannot reach BlackParrot's scratchpad (M1-I12);
+- a small BlackParrot C library (`koibl/host/bp/`) that writes tile configuration words with uncached stores and waits on a completion word. *Changed in P6:* the word is in tile 0's memory, polled by BlackParrot, because tiles cannot reach BlackParrot's scratchpad (M1-I12);
 - a BlackParrot program that sets G1's parameters, starts the workers and reads the result.
 
 ## 4. Design
@@ -120,11 +120,11 @@ When no stage is runnable and work remains, the worker sleeps briefly (polls). W
 ### 4.2 Stages, state and the stage table
 
 ```c
-typedef enum { CARP_CONTINUE, CARP_DONE } carp_status;
-typedef carp_status (*carp_step_fn)(void *state, carp_io *io);
+typedef enum { KOIBL_CONTINUE, KOIBL_DONE } koibl_status;
+typedef koibl_status (*koibl_step_fn)(void *state, koibl_io *io);
 ```
 
-- `carp_io` gives the step its input queues (with what's available) and its output reservations.
+- `koibl_io` gives the step its input queues (with what's available) and its output reservations.
 - The stage table is an array in DRAM. Each entry holds:
   - the step function;
   - `State` (its DRAM address and size);
@@ -183,12 +183,12 @@ The expected sums are computed on the host from the same hash. G1 has no join, s
 
 | Path | Contents |
 |---|---|
-| `carp/include/carp_dev.h` | Device runtime API: primitives, queues, stage table, worker |
-| `carp/device/prim.h` | Inline wrappers for `amoadd`, `amoswap`, `fence`, `lr.w.aq` sleep, remote pointers |
-| `carp/device/queue_ring.c`, `queue_lanes.c`, `queue_mpmc.c` | Q1–Q3 |
-| `carp/device/worker.c` | Worker loop and scheduler |
-| `carp/device/carp_device.mk` | Make fragment a benchmark includes to build the runtime |
-| `carp/host/bp/` | BlackParrot host library (P6) |
+| `koibl/include/koibl_dev.h` | Device runtime API: primitives, queues, stage table, worker |
+| `koibl/device/prim.h` | Inline wrappers for `amoadd`, `amoswap`, `fence`, `lr.w.aq` sleep, remote pointers |
+| `koibl/device/queue_ring.c`, `queue_lanes.c`, `queue_mpmc.c` | Q1–Q3 |
+| `koibl/device/worker.c` | Worker loop and scheduler |
+| `koibl/device/koibl_device.mk` | Make fragment a benchmark includes to build the runtime |
+| `koibl/host/bp/` | BlackParrot host library (P6) |
 | `bench/manycore/common/bench.h` | Marker and result helpers |
 | `bench/manycore/<name>/` | One benchmark each |
 | `tests/g1/`, `tests/g1_bp/` | G1 for the ARM-started and BlackParrot-started runs |

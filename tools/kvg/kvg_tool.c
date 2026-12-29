@@ -1,9 +1,9 @@
-// kvg-tool: koivg on x86 for carp's M3 (docs/planning/milestone3.md 3.1).
+// kvg-tool: koivg on x86 for koibl's M3 (docs/planning/milestone3.md 3.1).
 //
 //   kvg-tool scene NAME W H OUTDIR   the scene on koivg's CPU backend: the
 //                                    reference image (PNG, raw RGBA8, raw
 //                                    float target), the encoded scene for the
-//                                    carp program (blob and C header), sizes
+//                                    koibl program (blob and C header), sizes
 //   kvg-tool gpu NAME W H            the same scene on koivg's Vulkan backend
 //                                    (the RTX 2080 SUPER): buffer high-water marks
 //

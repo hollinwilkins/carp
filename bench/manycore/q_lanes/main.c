@@ -5,7 +5,7 @@
 // when all are empty. Phase 0: all three producers; phase 1: one producer
 // (for comparison). Result p: the consumer's sum.
 #include "bench.h"
-#include "carp.h"
+#include "koibl.h"
 
 #ifndef N_ITEMS
 #define N_ITEMS 65536
@@ -13,9 +13,9 @@
 #define CAP 128
 #define K 16
 
-CARP_RING_DECLARE(lane0, CAP);
-CARP_RING_DECLARE(lane1, CAP);
-CARP_RING_DECLARE(lane2, CAP);
+KOIBL_RING_DECLARE(lane0, CAP);
+KOIBL_RING_DECLARE(lane1, CAP);
+KOIBL_RING_DECLARE(lane2, CAP);
 volatile int head_copy;
 volatile int doorbell;
 static volatile int bar __attribute__((section(".dram")));
@@ -31,47 +31,47 @@ int main() {
         int nprod = ph == 0 ? 3 : 1;
         int per = (N_ITEMS / nprod / K) * K;
         if (cons) { lane0.tail = lane1.tail = lane2.tail = 0; doorbell = 0; } else head_copy = 0;
-        carp_fence();
-        carp_barrier(&bar, 4, &round);
+        koibl_fence();
+        koibl_barrier(&bar, 4, &round);
         if (me >= 0 && me < nprod) {
-            carp_ring_prod p;
-            if (me == 0) carp_ring_prod_init(&p, lane0, CAP, 1, 0, head_copy, 0);
-            if (me == 1) carp_ring_prod_init(&p, lane1, CAP, 1, 0, head_copy, 0);
-            if (me == 2) carp_ring_prod_init(&p, lane2, CAP, 1, 0, head_copy, 0);
-            volatile int *bell = carp_tile_ptr(1, 0, &doorbell);
+            koibl_ring_prod p;
+            if (me == 0) koibl_ring_prod_init(&p, lane0, CAP, 1, 0, head_copy, 0);
+            if (me == 1) koibl_ring_prod_init(&p, lane1, CAP, 1, 0, head_copy, 0);
+            if (me == 2) koibl_ring_prod_init(&p, lane2, CAP, 1, 0, head_copy, 0);
+            volatile int *bell = koibl_tile_ptr(1, 0, &doorbell);
             int buf[K];
             if (me == 0) bench_start(ph, per * nprod);
             for (int i = 0; i < per; i += K) {
                 for (int j = 0; j < K; j++) buf[j] = i + j;
-                carp_ring_push_wait(&p, buf, K);
+                koibl_ring_push_wait(&p, buf, K);
                 *bell = (p.tail << 2) | me;
             }
         } else if (cons) {
-            carp_ring_cons c[3];
-            carp_ring_cons_init(&c[0], lane0, CAP, px[0], py[0], head_copy, CAP / 4);
-            carp_ring_cons_init(&c[1], lane1, CAP, px[1], py[1], head_copy, CAP / 4);
-            carp_ring_cons_init(&c[2], lane2, CAP, px[2], py[2], head_copy, CAP / 4);
+            koibl_ring_cons c[3];
+            koibl_ring_cons_init(&c[0], lane0, CAP, px[0], py[0], head_copy, CAP / 4);
+            koibl_ring_cons_init(&c[1], lane1, CAP, px[1], py[1], head_copy, CAP / 4);
+            koibl_ring_cons_init(&c[2], lane2, CAP, px[2], py[2], head_copy, CAP / 4);
             int sum = 0, got = 0, total = per * nprod;
             while (got < total) {
                 int bell = doorbell, any = 0;
                 for (int l = 0; l < nprod; l++) {
-                    int n = carp_ring_avail(&c[l]);
+                    int n = koibl_ring_avail(&c[l]);
                     if (!n) continue;
                     any = 1;
-                    for (int j = 0; j < n; j++) sum += carp_ring_peek(&c[l], j);
-                    carp_ring_pop(&c[l], n);
+                    for (int j = 0; j < n; j++) sum += koibl_ring_peek(&c[l], j);
+                    koibl_ring_pop(&c[l], n);
                     got += n;
                 }
                 if (!any) {
-                    for (int l = 0; l < nprod; l++) carp_ring_flush(&c[l]);
-                    carp_wait_change(&doorbell, bell);
+                    for (int l = 0; l < nprod; l++) koibl_ring_flush(&c[l]);
+                    koibl_wait_change(&doorbell, bell);
                 }
             }
-            for (int l = 0; l < nprod; l++) carp_ring_flush(&c[l]);
+            for (int l = 0; l < nprod; l++) koibl_ring_flush(&c[l]);
             bench_end(ph, total);
             bench_result(ph, sum);
         }
-        carp_barrier(&bar, 4, &round);
+        koibl_barrier(&bar, 4, &round);
     }
     if (cons) bsg_finish();
     bsg_wait_while(1);

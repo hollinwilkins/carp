@@ -1,8 +1,8 @@
 // koivg's draw step split into a pipeline (docs/planning/milestone5.md,
 // docs/research/r14-draw-stage-split.md): the stages run on the tiles,
-// main() on BlackParrot. Built by carpcc like tests/kvg:
+// main() on BlackParrot. Built by koiblcc like tests/kvg:
 //
-//   carp/driver/carpcc tests/kvg2/kvg2.c -I$PWD/third_party/koivg -I$PWD/tests/kvg \
+//   koibl/driver/koiblcc tests/kvg2/kvg2.c -I$PWD/third_party/koivg -I$PWD/tests/kvg \
 //       -I$PWD/build/kvg/sweep/shapes-16-256 [-DKVG_PNG=0] [-DKVG_CONFIGS=1] [-DKVG2_L=32] [--x86]
 //
 //   geom[0..G-1] --q[g][b]--> band[0..F-1]
@@ -33,7 +33,7 @@
 //
 // KVG2_ORDER=1 (docs/research/r15-ordered-queues.md): geoms take draw groups
 // from a ticket counter instead of path mod G, write each band's records
-// into chunks of that band's pool (carp.h, ordered queues), and send descriptors to
+// into chunks of that band's pool (koibl.h, ordered queues), and send descriptors to
 // order[b], which joins the tickets back into draw order and streams the
 // records, with the same end-of-group markers, to band b:
 //
@@ -46,7 +46,7 @@
 // descriptor carries) to each record's line as it releases the blocks in
 // order, and sends the end-of-group marker after a group's last block.
 #define KVG_DEV_LINE_PUT 1
-#include "carp.h"
+#include "koibl.h"
 #include "kvg_dev.h"
 #include "kvg_scene.h"
 #include "png.h"
@@ -84,7 +84,7 @@ _Static_assert(sizeof(kvg__tile) == 12 && sizeof(kvg__line) == 24, "koivg's tile
 // States hold only 32-bit words: BlackParrot (RV64) writes them, the tiles
 // (RV32) and x86 read them.
 typedef struct {
-    carp_dptr scene, owner, scratch;
+    koibl_dptr scene, owner, scratch;
     uint32_t seg_bytes;        // scratch: the flattener's segments, then the window, then the tiles
     uint32_t L, tiles_cap;     // window lines; tiles one window makes at most
     uint32_t g, F;
@@ -92,14 +92,14 @@ typedef struct {
     uint32_t error, overflow;
     uint32_t groups, yields, lines, tiles, words, tiles_hwm;   // yields: windows sent mid-flatten
     // KVG2_ORDER
-    carp_dptr counter, group_start, pool[MAX_F], join[MAX_F];
+    koibl_dptr counter, group_start, pool[MAX_F], join[MAX_F];
     uint32_t n_groups, ticket, starved;
     int32_t chunk[MAX_F];      // the chunk each band's records go to (-1: none)
     uint32_t fill[MAX_F];
 } geom_t;
 
 typedef struct {
-    carp_dptr scene, owner, target, out, scratch;
+    koibl_dptr scene, owner, target, out, scratch;
     uint32_t rec_words, temp_cap, alphas_cap, strips_cap;   // scratch: records, then kvg__cpu_scratch's
     uint32_t f, F;
     uint32_t d, e;             // the group being merged: draws d..e-1
@@ -150,21 +150,21 @@ static kvg__bbox draw_clip(const kvg__cpu_batch *b, uint32_t local) {
 
 // The window the flattener's lines go to, and the tiles its lines make, in
 // geom's scratch after the segments
-static window *geom_window(const geom_t *s) { return (window *)((uint8_t *)carp_ptr(s->scratch) + s->seg_bytes); }
+static window *geom_window(const geom_t *s) { return (window *)((uint8_t *)koibl_ptr(s->scratch) + s->seg_bytes); }
 static kvg__tile *geom_tiles(const geom_t *s, window *w) {
     return (kvg__tile *)((uint8_t *)w + align16((uint32_t)sizeof(window) + s->L * (uint32_t)sizeof(kvg__line)));
 }
 
-static void geom_drain(geom_t *s, carp_io *io);
+static void geom_drain(geom_t *s, koibl_io *io);
 
 // koivg's flattener calls this for every line (extract.py's hook). A full
 // window is sent first; the flattener then goes on where it was.
 static void kvg_dev_line_put(unsigned line_i, koi_f32_2 p0, koi_f32_2 p1, unsigned coverage_index) {
-    geom_t *s = (geom_t *)carp_state();
+    geom_t *s = (geom_t *)koibl_state();
     window *w = geom_window(s);
     if (w->n == w->cap) {
         s->yields++;
-        geom_drain(s, carp_stage_io());
+        geom_drain(s, koibl_stage_io());
     }
     if (line_i != w->base + w->n) w->error = 1;
     w->lines[w->n++] = (kvg__line){ .p0 = p0, .p1 = p1, .coverage_index = coverage_index };
@@ -341,52 +341,52 @@ static uint32_t geom_walk(geom_t *s, uint32_t *sc, const window *w, kvg__tile *t
 
 // Sends the tiles, each to its row's band, in order (a band's records stay
 // in line order). q[g][b] has one producer, so a record's words stay together.
-static void geom_send(geom_t *s, carp_io *io, const window *w, const kvg__tile *tiles, uint32_t n) {
+static void geom_send(geom_t *s, koibl_io *io, const window *w, const kvg__tile *tiles, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         const kvg__tile t = tiles[i];
         const int q = (int)(kvg__tile_y(t.xy) % s->F);
         const kvg__line ln = w->lines[kvg__tile_line_index(t.line) - w->base];
-        carp_emit(io, q, (int)t.coverage_index);
-        carp_emit(io, q, (int)t.xy);
-        carp_emit(io, q, (int)t.line);
-        carp_emit(io, q, (int)fbits(ln.p0.x));
-        carp_emit(io, q, (int)fbits(ln.p0.y));
-        carp_emit(io, q, (int)fbits(ln.p1.x));
-        carp_emit(io, q, (int)fbits(ln.p1.y));
+        koibl_emit(io, q, (int)t.coverage_index);
+        koibl_emit(io, q, (int)t.xy);
+        koibl_emit(io, q, (int)t.line);
+        koibl_emit(io, q, (int)fbits(ln.p0.x));
+        koibl_emit(io, q, (int)fbits(ln.p0.y));
+        koibl_emit(io, q, (int)fbits(ln.p1.x));
+        koibl_emit(io, q, (int)fbits(ln.p1.y));
         s->words += REC;
     }
 }
 
 // KVG2_ORDER: band f's chunk sent to order[f] (descriptor {ticket, chunk};
 // every geom sends to order[f], so a record).
-static void geom_flush(geom_t *s, carp_io *io, uint32_t f) {
-    carp_pool *p = (carp_pool *)carp_ptr(s->pool[f]);
-    carp_chunk(p, s->chunk[f])[0] = s->fill[f];
-    carp_emit_n(io, (int)f, (const int[]){ (int)s->ticket, s->chunk[f] }, 2);
+static void geom_flush(geom_t *s, koibl_io *io, uint32_t f) {
+    koibl_pool *p = (koibl_pool *)koibl_ptr(s->pool[f]);
+    koibl_chunk(p, s->chunk[f])[0] = s->fill[f];
+    koibl_emit_n(io, (int)f, (const int[]){ (int)s->ticket, s->chunk[f] }, 2);
     s->chunk[f] = -1;
 }
 
 // KVG2_ORDER: geom_send's records into each band's chunks. Out of chunks, it
 // waits: the head group's geom for a chunk to come back (it may take the
 // reserve), any other for the head to move.
-static void geom_send_ordered(geom_t *s, carp_io *io, const window *w, const kvg__tile *tiles, uint32_t n) {
+static void geom_send_ordered(geom_t *s, koibl_io *io, const window *w, const kvg__tile *tiles, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         const kvg__tile t = tiles[i];
         const uint32_t f = kvg__tile_y(t.xy) % s->F;
-        carp_pool *p = (carp_pool *)carp_ptr(s->pool[f]);
+        koibl_pool *p = (koibl_pool *)koibl_ptr(s->pool[f]);
         if (s->chunk[f] >= 0 && s->fill[f] + REC > ORD_CW) geom_flush(s, io, f);
         while (s->chunk[f] < 0) {
-            const carp_join_head *j = (const carp_join_head *)carp_ptr(s->join[f]);
+            const koibl_join_head *j = (const koibl_join_head *)koibl_ptr(s->join[f]);
             const int32_t h = j->h, avail = p->avail;   // before the take: a later change wakes us
             const int head = (uint32_t)h == s->ticket;
-            const int32_t c = carp_pool_take(p, head ? 0u : ORD_KEEP);
+            const int32_t c = koibl_pool_take(p, head ? 0u : ORD_KEEP);
             if (c >= 0) { s->chunk[f] = c; s->fill[f] = 0; break; }
             s->starved++;
-            if (head) carp_yield_on(&p->avail, avail);
-            else carp_yield_on(&j->h, h);
+            if (head) koibl_yield_on(&p->avail, avail);
+            else koibl_yield_on(&j->h, h);
         }
         const kvg__line ln = w->lines[kvg__tile_line_index(t.line) - w->base];
-        uint32_t *q = carp_chunk(p, s->chunk[f]) + CARP_CHUNK_HEAD + s->fill[f];
+        uint32_t *q = koibl_chunk(p, s->chunk[f]) + KOIBL_CHUNK_HEAD + s->fill[f];
         q[0] = t.coverage_index; q[1] = t.xy; q[2] = t.line;
         q[3] = fbits(ln.p0.x); q[4] = fbits(ln.p0.y); q[5] = fbits(ln.p1.x); q[6] = fbits(ln.p1.y);
         s->fill[f] += REC;
@@ -395,41 +395,41 @@ static void geom_send_ordered(geom_t *s, carp_io *io, const window *w, const kvg
 }
 
 // The window's lines walked and sent; the window then starts after them.
-static void geom_drain(geom_t *s, carp_io *io) {
+static void geom_drain(geom_t *s, koibl_io *io) {
     window *w = geom_window(s);
     kvg__tile *tiles = geom_tiles(s, w);
-    const uint32_t n = geom_walk(s, (uint32_t *)carp_ptr(s->scene), w, tiles);
+    const uint32_t n = geom_walk(s, (uint32_t *)koibl_ptr(s->scene), w, tiles);
     if (KVG2_ORDER) geom_send_ordered(s, io, w, tiles, n);
     else geom_send(s, io, w, tiles, n);
     w->base += w->n;
     w->n = 0;
 }
 
-__stage__ void kvg_geom(geom_t *s, carp_io *io) {
-    uint32_t *sc = (uint32_t *)carp_ptr(s->scene);
+__stage__ void kvg_geom(geom_t *s, koibl_io *io) {
+    uint32_t *sc = (uint32_t *)koibl_ptr(s->scene);
     const kvgs_header *hd = (const kvgs_header *)sc;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
-    const uint32_t *owner = (const uint32_t *)carp_ptr(s->owner);
+    const uint32_t *owner = (const uint32_t *)koibl_ptr(s->owner);
     window *w = geom_window(s);
     uint32_t d = 0;
     for (;;) {
         uint32_t ta = 0, tb = 0;               // KVG2_CURVES: the ticket's tags (0, 0: the whole path)
         if (KVG2_ORDER) {                      // the next draw group by ticket, once every join admits it
-            s->ticket = carp_ticket_take(s->counter);
+            s->ticket = koibl_ticket_take(s->counter);
             if (s->ticket >= s->n_groups) return;
             for (uint32_t f = 0; f < s->F; f++) {
-                const carp_join_head *j = (const carp_join_head *)carp_ptr(s->join[f]);
+                const koibl_join_head *j = (const koibl_join_head *)koibl_ptr(s->join[f]);
                 for (;;) {
                     const int32_t h = j->h;    // before the check: a later change wakes us
-                    if (carp_join_admits(j, s->ticket)) break;
-                    carp_yield_on(&j->h, h);
+                    if (koibl_join_admits(j, s->ticket)) break;
+                    koibl_yield_on(&j->h, h);
                 }
             }
             if (KVG2_CURVES) {                 // units: {first draw, ta, tb, e or 0}
-                const uint32_t *u = (const uint32_t *)carp_ptr(s->group_start) + 4u * s->ticket;
+                const uint32_t *u = (const uint32_t *)koibl_ptr(s->group_start) + 4u * s->ticket;
                 d = u[0]; ta = u[1]; tb = u[2];
             } else {
-                d = ((const uint32_t *)carp_ptr(s->group_start))[s->ticket];
+                d = ((const uint32_t *)koibl_ptr(s->group_start))[s->ticket];
             }
         } else {
             while (d < hd->draws_n && !(owner[d] == s->g && DRAWN(&draws[d]))) d++;
@@ -449,16 +449,16 @@ __stage__ void kvg_geom(geom_t *s, carp_io *io) {
         s->e = e;
         w->base = w->n = w->error = 0;
         w->cap = s->L;
-        geom_flatten(sc, (kvg__segment *)carp_ptr(s->scratch), s->seg_bytes / (uint32_t)sizeof(kvg__segment), d, ta, tb, w);
+        geom_flatten(sc, (kvg__segment *)koibl_ptr(s->scratch), s->seg_bytes / (uint32_t)sizeof(kvg__segment), d, ta, tb, w);
         geom_drain(s, io);                     // the last window
         if (w->error) s->error |= w->error;
         for (uint32_t f = 0; f < s->F; f++) {
             if (KVG2_ORDER) {                  // the last chunk, then the close: {ticket, CLOSE | e}
                 if (s->chunk[f] >= 0) geom_flush(s, io, f);
                 // (KVG2_CURVES: the block's line count; order looks up the group's end)
-                carp_emit_n(io, (int)f, (const int[]){ (int)s->ticket, (int)(CARP_CJOIN_CLOSE | (KVG2_CURVES ? w->base : e)) }, 2);
+                koibl_emit_n(io, (int)f, (const int[]){ (int)s->ticket, (int)(KOIBL_CJOIN_CLOSE | (KVG2_CURVES ? w->base : e)) }, 2);
             } else {
-                carp_emit_n(io, (int)f, (const int[]){ (int)END_OF_GROUP, (int)e }, 2);
+                koibl_emit_n(io, (int)f, (const int[]){ (int)END_OF_GROUP, (int)e }, 2);
             }
             s->words += 2;
         }
@@ -470,47 +470,47 @@ __stage__ void kvg_geom(geom_t *s, carp_io *io) {
 /* ------------------------------------------------------------ order (KVG2_ORDER) */
 
 typedef struct {
-    carp_dptr pool, join, units;   // units: KVG2_CURVES's table (geom's group_start)
+    koibl_dptr pool, join, units;   // units: KVG2_CURVES's table (geom's group_start)
     uint32_t n_groups, released, error, ahead;
     uint32_t base;                 // KVG2_CURVES: lines of the group's blocks released so far
 } order_t;
 
-// Band b's join (carp_cjoin): descriptors from every geom in any order in,
+// Band b's join (koibl_cjoin): descriptors from every geom in any order in,
 // band b's records out in draw-group order, each group's end-of-group marker
 // after its last record. order[b] is band b's only producer, so records stay
 // whole.
-__stage__ void kvg_order(order_t *s, carp_io *io) {
-    carp_pool *p = (carp_pool *)carp_ptr(s->pool);
-    carp_cjoin *j = (carp_cjoin *)carp_ptr(s->join);
-    carp_cjoin_init(j, ORD_W);
+__stage__ void kvg_order(order_t *s, koibl_io *io) {
+    koibl_pool *p = (koibl_pool *)koibl_ptr(s->pool);
+    koibl_cjoin *j = (koibl_cjoin *)koibl_ptr(s->join);
+    koibl_cjoin_init(j, ORD_W);
     int t[2];
-    while (carp_pop_n(io, 0, t, 2) == 2) {
-        if ((uint32_t)t[0] != carp_join_h(&j->hd)) s->ahead++;
-        carp_cjoin_insert(j, p, (uint32_t)t[0], (uint32_t)t[1]);
+    while (koibl_pop_n(io, 0, t, 2) == 2) {
+        if ((uint32_t)t[0] != koibl_join_h(&j->hd)) s->ahead++;
+        koibl_cjoin_insert(j, p, (uint32_t)t[0], (uint32_t)t[1]);
         for (;;) {                             // all of the head's that has come
             uint32_t n, e;
-            const uint32_t *w = carp_cjoin_peek(j, p, &n);
+            const uint32_t *w = koibl_cjoin_peek(j, p, &n);
             if (n) {
                 // chunks hold whole records, so w starts at one; KVG2_CURVES: a
                 // block's lines, numbered from 0, follow the group's earlier blocks'
                 for (uint32_t i = 0; i < n; i++)
-                    carp_emit(io, 0, (int)(KVG2_CURVES && i % REC == 2u ? w[i] + (s->base << 1) : w[i]));
-                carp_cjoin_consume(j, p, n);
-            } else if (carp_cjoin_head_done(j, &e)) {
+                    koibl_emit(io, 0, (int)(KVG2_CURVES && i % REC == 2u ? w[i] + (s->base << 1) : w[i]));
+                koibl_cjoin_consume(j, p, n);
+            } else if (koibl_cjoin_head_done(j, &e)) {
                 if (KVG2_CURVES) {             // e: the block's lines; its group's end if it is the last block
-                    const uint32_t ge = ((const uint32_t *)carp_ptr(s->units))[4u * carp_join_h(&j->hd) + 3u];
+                    const uint32_t ge = ((const uint32_t *)koibl_ptr(s->units))[4u * koibl_join_h(&j->hd) + 3u];
                     if (ge) {
-                        carp_emit(io, 0, (int)END_OF_GROUP);
-                        carp_emit(io, 0, (int)ge);
+                        koibl_emit(io, 0, (int)END_OF_GROUP);
+                        koibl_emit(io, 0, (int)ge);
                         s->base = 0;
                     } else {
                         s->base += e;
                     }
                 } else {
-                    carp_emit(io, 0, (int)END_OF_GROUP);
-                    carp_emit(io, 0, (int)e);
+                    koibl_emit(io, 0, (int)END_OF_GROUP);
+                    koibl_emit(io, 0, (int)e);
                 }
-                carp_cjoin_release(j);
+                koibl_cjoin_release(j);
                 s->released++;
             } else {
                 break;                         // the head's next chunk or close hasn't come
@@ -527,8 +527,8 @@ __stage__ void kvg_order(order_t *s, carp_io *io) {
 // whole strip: kvg__cpu_fine_strips' solid, normal-mix path,
 // koivg.h:45410-45447; the same operations per lane)
 static __attribute__((noinline)) void band_blend(const band_t *s, const kvg__strip p, const uint32_t *alphas, const float *color) {
-    const kvgs_header *hd = (const kvgs_header *)carp_ptr(s->scene);
-    float *target = (float *)carp_ptr(s->target);
+    const kvgs_header *hd = (const kvgs_header *)koibl_ptr(s->scene);
+    float *target = (float *)koibl_ptr(s->target);
     const uint32_t sx = p.xy & 0xffffu, y0 = p.xy >> 16;
     const uint32_t m = kvg__strip_dense(p), solid = kvg__strip_solid(p), rows = kvg__strip_rows(p);
     const uint32_t W = hd->width, h = hd->height - y0 < 4u ? hd->height - y0 : 4u;
@@ -561,7 +561,7 @@ static void band_group(band_t *s, uint32_t *sc) {
     const kvgs_header *hd = (const kvgs_header *)sc;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
     const kvgs_batch *kb = (const kvgs_batch *)(sc + hd->batches_off) + draws[s->d].batch;
-    uint8_t *base = (uint8_t *)carp_ptr(s->scratch);
+    uint8_t *base = (uint8_t *)koibl_ptr(s->scratch);
     const uint32_t *rec = (const uint32_t *)base;
     const uint32_t nrec = s->rec_n / REC;
     kvg__cpu_scratch x;
@@ -644,9 +644,9 @@ static void band_group(band_t *s, uint32_t *sc) {
 // reuses its transfer: the same operations on the same inputs, so the same
 // bytes. On the tiles the powf was ~70% of the frame (bringup.md B19).
 static __attribute__((noinline)) void band_encode(band_t *s, uint32_t tr) {
-    const kvgs_header *hd = (const kvgs_header *)carp_ptr(s->scene);
-    const float *target = (const float *)carp_ptr(s->target);
-    uint32_t *out = (uint32_t *)carp_ptr(s->out);
+    const kvgs_header *hd = (const kvgs_header *)koibl_ptr(s->scene);
+    const float *target = (const float *)koibl_ptr(s->target);
+    uint32_t *out = (uint32_t *)koibl_ptr(s->out);
     const uint32_t W = hd->width, y1 = tr * 4u + 4u < hd->height ? tr * 4u + 4u : hd->height;
     uint32_t last[3] = { 0, 0, 0 };
     float e[3] = { 0, 0, 0 };
@@ -677,28 +677,28 @@ static __attribute__((noinline)) void band_encode(band_t *s, uint32_t tr) {
         }
 }
 
-__stage__ void kvg_band(band_t *s, carp_io *io) {
-    uint32_t *sc = (uint32_t *)carp_ptr(s->scene);
+__stage__ void kvg_band(band_t *s, koibl_io *io) {
+    uint32_t *sc = (uint32_t *)koibl_ptr(s->scene);
     const kvgs_header *hd = (const kvgs_header *)sc;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
-    const uint32_t *owner = (const uint32_t *)carp_ptr(s->owner);
+    const uint32_t *owner = (const uint32_t *)koibl_ptr(s->owner);
     const uint32_t rows = (hd->height + 3u) / 4u;
-    float *target = (float *)carp_ptr(s->target);
+    float *target = (float *)koibl_ptr(s->target);
     for (uint32_t tr = s->f; tr < rows; tr += s->F) {   // its rows cleared (the target's clear color)
         const uint32_t y1 = tr * 4u + 4u < hd->height ? tr * 4u + 4u : hd->height;
         for (size_t i = (size_t)tr * 4u * hd->width; i < (size_t)y1 * hd->width; i++)
             for (int k = 0; k < 4; k++) target[i * 4u + k] = hd->clear[k];
     }
-    uint32_t *rec = (uint32_t *)carp_ptr(s->scratch);
+    uint32_t *rec = (uint32_t *)koibl_ptr(s->scratch);
     for (uint32_t d = 0;;) {                   // the groups in draw order
         while (d < hd->draws_n && !DRAWN(&draws[d])) d++;
         if (d == hd->draws_n) break;
         const int in = (int)owner[d];
         int w0;
-        if (!carp_pop(io, in, &w0, 1)) { s->error = 1; return; }   // a geom stage stopped early
+        if (!koibl_pop(io, in, &w0, 1)) { s->error = 1; return; }   // a geom stage stopped early
         if ((uint32_t)w0 == END_OF_GROUP) {
             int e;
-            carp_pop_n(io, in, &e, 1);
+            koibl_pop_n(io, in, &e, 1);
             s->popped[in] += 2;
             s->d = d;
             s->e = (uint32_t)e;
@@ -712,17 +712,17 @@ __stage__ void kvg_band(band_t *s, carp_io *io) {
         s->popped[in] += REC;
         if (s->rec_n + REC > s->rec_words) {   // dropped: counted as overflow
             int drop[REC - 1];
-            carp_pop_n(io, in, drop, REC - 1);
+            koibl_pop_n(io, in, drop, REC - 1);
             s->overflow |= 8u;
             continue;
         }
         rec[s->rec_n] = (uint32_t)w0;
-        carp_pop_n(io, in, (int *)&rec[s->rec_n + 1u], REC - 1);
+        koibl_pop_n(io, in, (int *)&rec[s->rec_n + 1u], REC - 1);
         s->rec_n += REC;
     }
     for (uint32_t row = s->f; row < rows; row += s->F) {
         if (!(KVG2_SKIP & 1)) band_encode(s, row);
-        carp_yield();                          // a tile row at a time, as the step version
+        koibl_yield();                          // a tile row at a time, as the step version
     }
 }
 
@@ -770,9 +770,9 @@ static const kvgs_header *hd;
 // Per cell: each cell's stages read the scene and owner table, and its
 // bands write the target and image rows, in their own cell's DRAM (cell 0
 // only, unless KVG_SPREAD).
-static carp_dptr d_scene[MAX_CELLS], d_owner[MAX_CELLS], d_target[MAX_CELLS], d_out[MAX_CELLS];
-static carp_dptr d_gscratch[MAX_G], d_bscratch[MAX_F];
-static carp_dptr d_counter, d_groups, d_pool[MAX_F], d_join[MAX_F];   // KVG2_ORDER, in cell 0
+static koibl_dptr d_scene[MAX_CELLS], d_owner[MAX_CELLS], d_target[MAX_CELLS], d_out[MAX_CELLS];
+static koibl_dptr d_gscratch[MAX_G], d_bscratch[MAX_F];
+static koibl_dptr d_counter, d_groups, d_pool[MAX_F], d_join[MAX_F];   // KVG2_ORDER, in cell 0
 static uint32_t n_groups;
 static int n_cells = 1, cur_F = 1;
 static int band_cell(int f) { return n_cells > 1 ? 1 + f % (n_cells - 1) : 0; }
@@ -782,7 +782,7 @@ static uint8_t row_buf[4 * MAX_W];
 static const uint8_t *read_row(void *unused, uint32_t y) {
     (void)unused;
     const int f = (int)((y / KVG__TILE_HEIGHT) % (uint32_t)cur_F);   // the band that wrote row y
-    carp_read(row_buf, d_out[band_cell(f)] + y * hd->width * 4u, hd->width * 4u);
+    koibl_read(row_buf, d_out[band_cell(f)] + y * hd->width * 4u, hd->width * 4u);
     return row_buf;
 }
 
@@ -793,9 +793,9 @@ static void put_hex(void *unused, const uint8_t *p, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         line[at++] = "0123456789abcdef"[p[i] >> 4];
         line[at++] = "0123456789abcdef"[p[i] & 15];
-        if (at == 64) { line[at++] = '\n'; line[at] = 0; carp_print(line); at = 0; }
+        if (at == 64) { line[at++] = '\n'; line[at] = 0; koibl_print(line); at = 0; }
     }
-    if (!p) { line[at++] = '\n'; line[at] = 0; if (at > 1) carp_print(line); at = 0; }
+    if (!p) { line[at++] = '\n'; line[at] = 0; if (at > 1) koibl_print(line); at = 0; }
 }
 
 static uint32_t bad_rows(void) {
@@ -838,7 +838,7 @@ static void build_groups(void) {
             uint32_t a = pf;
             do {
                 const uint32_t z = pe - a > (uint32_t)KVG2_CURVES ? a + (uint32_t)KVG2_CURVES : pe;
-                if (n_groups == MAX_UNITS) { carp_print("kvg2: too many curve blocks\n"); carp_exit(1); }
+                if (n_groups == MAX_UNITS) { koibl_print("kvg2: too many curve blocks\n"); koibl_exit(1); }
                 uint32_t *u = start + 4u * n_groups++;
                 u[0] = d; u[1] = a; u[2] = z; u[3] = z == pe ? e : 0u;
                 a = z;
@@ -846,7 +846,7 @@ static void build_groups(void) {
         }
         d = e;
     }
-    carp_write(d_groups, start, n_groups * (KVG2_CURVES ? 16u : 4u));
+    koibl_write(d_groups, start, n_groups * (KVG2_CURVES ? 16u : 4u));
 }
 
 static int run(const config *c, int print_png) {
@@ -856,39 +856,39 @@ static int run(const config *c, int print_png) {
         const kvgs_draw *dr = (const kvgs_draw *)((const uint32_t *)hd + hd->draws_off) + d;
         owner[d] = KVG2_ORDER ? 0u : dr->path % (uint32_t)G;   // ordered: every band reads its one order stage
     }
-    for (int c = 0; c < n_cells; c++) carp_write(d_owner[c], owner, hd->draws_n * 4u);
+    for (int c = 0; c < n_cells; c++) koibl_write(d_owner[c], owner, hd->draws_n * 4u);
     cur_F = F;
 
-    carp_graph *g = carp_graph_new();
-    carp_queue *q[MAX_G][MAX_F], *oq[MAX_F];
-    carp_stage *gs[MAX_G], *bs[MAX_F], *os[MAX_F];
+    koibl_graph *g = koibl_graph_new();
+    koibl_queue *q[MAX_G][MAX_F], *oq[MAX_F];
+    koibl_stage *gs[MAX_G], *bs[MAX_F], *os[MAX_F];
     if (KVG2_ORDER) {                          // q[0][f]: descriptors to order[f]; oq[f]: records to band f
         const int32_t zero = 0;
-        carp_write(d_counter, &zero, 4);
+        koibl_write(d_counter, &zero, 4);
         for (int f = 0; f < F; f++) {
-            carp_pool_setup(d_pool[f], ORD_POOL, ORD_CW);
-            carp_join_setup(d_join[f], ORD_W);
-            q[0][f] = carp_queue_new(g, STREAM_CAP);
-            oq[f] = carp_queue_new(g, STREAM_CAP);
+            koibl_pool_setup(d_pool[f], ORD_POOL, ORD_CW);
+            koibl_join_setup(d_join[f], ORD_W);
+            q[0][f] = koibl_queue_new(g, STREAM_CAP);
+            oq[f] = koibl_queue_new(g, STREAM_CAP);
             order_t st = { .pool = d_pool[f], .join = d_join[f], .units = d_groups, .n_groups = n_groups };
-            os[f] = carp_stage_new(g, kvg_order, &st, sizeof st);
-            carp_input(os[f], q[0][f]);
+            os[f] = koibl_stage_new(g, kvg_order, &st, sizeof st);
+            koibl_input(os[f], q[0][f]);
             // whole records; a queue that crosses cells carries at most
-            // CARP_BRIDGE_MAX_BATCH words a step
-            carp_output(os[f], oq[f], band_cell(f) != 0 ? 9 * REC : 18 * REC);
+            // KOIBL_BRIDGE_MAX_BATCH words a step
+            koibl_output(os[f], oq[f], band_cell(f) != 0 ? 9 * REC : 18 * REC);
         }
     } else {
         for (int k = 0; k < G; k++)
             for (int f = 0; f < F; f++)
-                q[k][f] = carp_queue_new(g, c->bulk ? (int)popped[k][f] + bound : STREAM_CAP);
+                q[k][f] = koibl_queue_new(g, c->bulk ? (int)popped[k][f] + bound : STREAM_CAP);
     }
     for (int k = 0; k < G; k++) {
         geom_t st = { .scene = d_scene[0], .owner = d_owner[0], .scratch = d_gscratch[k], .seg_bytes = SEG_BYTES, .L = KVG2_L, .tiles_cap = TILES_CAP,
                       .g = (uint32_t)k, .F = (uint32_t)F,
                       .counter = d_counter, .group_start = d_groups, .n_groups = n_groups };
         for (int f = 0; f < F; f++) { st.pool[f] = d_pool[f]; st.join[f] = d_join[f]; st.chunk[f] = -1; }
-        gs[k] = carp_stage_new(g, kvg_geom, &st, sizeof st);
-        for (int f = 0; f < F; f++) carp_output(gs[k], q[KVG2_ORDER ? 0 : k][f], bound);
+        gs[k] = koibl_stage_new(g, kvg_geom, &st, sizeof st);
+        for (int f = 0; f < F; f++) koibl_output(gs[k], q[KVG2_ORDER ? 0 : k][f], bound);
     }
     for (int f = 0; f < F; f++) {
         const int c = band_cell(f);
@@ -896,44 +896,44 @@ static int run(const config *c, int print_png) {
                       .scratch = d_bscratch[f],
                       .rec_words = REC_WORDS, .temp_cap = TEMP_BYTES, .alphas_cap = ALPHA_WORDS, .strips_cap = STRIPS_N,
                       .f = (uint32_t)f, .F = (uint32_t)F };
-        bs[f] = carp_stage_new(g, kvg_band, &st, sizeof st);
-        carp_place(bs[f], c);
-        if (KVG2_ORDER) carp_input(bs[f], oq[f]);
-        else for (int k = 0; k < G; k++) carp_input(bs[f], q[k][f]);
+        bs[f] = koibl_stage_new(g, kvg_band, &st, sizeof st);
+        koibl_place(bs[f], c);
+        if (KVG2_ORDER) koibl_input(bs[f], oq[f]);
+        else for (int k = 0; k < G; k++) koibl_input(bs[f], q[k][f]);
     }
-    carp_run_stats rs = carp_run(g, (carp_run_opts){ .workers = c->workers, .bulk = c->bulk });
+    koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = c->workers, .bulk = c->bulk });
 
     uint32_t errors = rs.error ? 1000u : 0u, hwm = 0, qsum = 0, words = 0, yields = 0, lines = 0, tiles = 0, thwm = 0;
     uint32_t rec = 0, temp = 0, alphas = 0, strips = 0, starved = 0, ahead = 0;
     for (int k = 0; k < G; k++) {
         geom_t st;
-        carp_state_read(gs[k], &st, sizeof st);
-        if (st.error) { errors += 100; carp_print("geom: error "); carp_print_u(st.error); carp_print("\n"); }
-        if (st.overflow) { errors += 100; carp_print("geom: tile buffer overflow\n"); }
+        koibl_state_read(gs[k], &st, sizeof st);
+        if (st.error) { errors += 100; koibl_print("geom: error "); koibl_print_u(st.error); koibl_print("\n"); }
+        if (st.overflow) { errors += 100; koibl_print("geom: tile buffer overflow\n"); }
         words += st.words; yields += st.yields; lines += st.lines; tiles += st.tiles;
         if (st.tiles_hwm > thwm) thwm = st.tiles_hwm;
         starved += st.starved;
         for (int f = 0; f < F && (!KVG2_ORDER || k == 0); f++) {
-            const uint32_t h = carp_queue_hwm(q[k][f]);
+            const uint32_t h = koibl_queue_hwm(q[k][f]);
             if (h > hwm) hwm = h;
             qsum += h;
         }
     }
     for (int f = 0; f < F && KVG2_ORDER; f++) {
         order_t st;
-        carp_state_read(os[f], &st, sizeof st);
-        if (st.error) { errors += 100; carp_print("order: error "); carp_print_u(st.error); carp_print("\n"); }
+        koibl_state_read(os[f], &st, sizeof st);
+        if (st.error) { errors += 100; koibl_print("order: error "); koibl_print_u(st.error); koibl_print("\n"); }
         if (st.released != n_groups) errors += 100;
         ahead += st.ahead;
-        const uint32_t h = carp_queue_hwm(oq[f]);
+        const uint32_t h = koibl_queue_hwm(oq[f]);
         if (h > hwm) hwm = h;
         qsum += h;
     }
     for (int f = 0; f < F; f++) {
         band_t st;
-        carp_state_read(bs[f], &st, sizeof st);
+        koibl_state_read(bs[f], &st, sizeof st);
         if (st.error) errors += 10;
-        if (st.overflow) { errors += 100; carp_print("band: scratch overflow\n"); }
+        if (st.overflow) { errors += 100; koibl_print("band: scratch overflow\n"); }
         if (st.rec_hwm > rec) rec = st.rec_hwm;
         if (st.temp_hwm > temp) temp = st.temp_hwm;
         if (st.alphas_hwm > alphas) alphas = st.alphas_hwm;
@@ -942,25 +942,25 @@ static int run(const config *c, int print_png) {
     }
     const uint32_t bad = bad_rows();
     errors += bad;
-    carp_print(c->bulk ? "bulk   " : "stream "); carp_print("G="); carp_print_u((uint64_t)G);
-    carp_print(" F="); carp_print_u((uint64_t)F); carp_print(" w="); carp_print_u((uint64_t)c->workers);
-    carp_print(" L="); carp_print_u(KVG2_L);
-    carp_print(" cycles="); carp_print_u(rs.cycles); carp_print(" steps="); carp_print_u(rs.steps);
-    carp_print(" yields="); carp_print_u(yields); carp_print(" lines="); carp_print_u(lines);
-    carp_print(" tiles="); carp_print_u(tiles); carp_print(" words="); carp_print_u(words);
-    carp_print(" qhwm="); carp_print_u(hwm); carp_print(" qsum="); carp_print_u(qsum);
-    carp_print(" wtiles="); carp_print_u(thwm); carp_print(" rec="); carp_print_u(rec);
-    carp_print(" temp="); carp_print_u(temp); carp_print(" alphas="); carp_print_u(alphas);
-    carp_print(" strips="); carp_print_u(strips);
-    if (KVG2_ORDER) { carp_print(" groups="); carp_print_u(n_groups); carp_print(" ahead="); carp_print_u(ahead);
-                      carp_print(" starved="); carp_print_u(starved); }
-    carp_print(" bad_rows="); carp_print_u(bad);
-    carp_print(" errors="); carp_print_u(errors); carp_print("\n");
+    koibl_print(c->bulk ? "bulk   " : "stream "); koibl_print("G="); koibl_print_u((uint64_t)G);
+    koibl_print(" F="); koibl_print_u((uint64_t)F); koibl_print(" w="); koibl_print_u((uint64_t)c->workers);
+    koibl_print(" L="); koibl_print_u(KVG2_L);
+    koibl_print(" cycles="); koibl_print_u(rs.cycles); koibl_print(" steps="); koibl_print_u(rs.steps);
+    koibl_print(" yields="); koibl_print_u(yields); koibl_print(" lines="); koibl_print_u(lines);
+    koibl_print(" tiles="); koibl_print_u(tiles); koibl_print(" words="); koibl_print_u(words);
+    koibl_print(" qhwm="); koibl_print_u(hwm); koibl_print(" qsum="); koibl_print_u(qsum);
+    koibl_print(" wtiles="); koibl_print_u(thwm); koibl_print(" rec="); koibl_print_u(rec);
+    koibl_print(" temp="); koibl_print_u(temp); koibl_print(" alphas="); koibl_print_u(alphas);
+    koibl_print(" strips="); koibl_print_u(strips);
+    if (KVG2_ORDER) { koibl_print(" groups="); koibl_print_u(n_groups); koibl_print(" ahead="); koibl_print_u(ahead);
+                      koibl_print(" starved="); koibl_print_u(starved); }
+    koibl_print(" bad_rows="); koibl_print_u(bad);
+    koibl_print(" errors="); koibl_print_u(errors); koibl_print("\n");
     if (print_png && bad == 0) {
-        carp_print("PNG-BEGIN\n");
+        koibl_print("PNG-BEGIN\n");
         png_write_rows(read_row, 0, hd->width, hd->height, put_hex, 0);
         put_hex(0, 0, 0);
-        carp_print("PNG-END\n");
+        koibl_print("PNG-END\n");
     }
     return errors != 0;
 }
@@ -968,41 +968,41 @@ static int run(const config *c, int print_png) {
 int main(void) {
     hd = (const kvgs_header *)kvg_scene_blob;
     if (hd->magic != KVGS_MAGIC || hd->width > MAX_W || hd->draws_n > 4096) {
-        carp_print("kvg2: bad scene\n");
-        carp_exit(1);
+        koibl_print("kvg2: bad scene\n");
+        koibl_exit(1);
     }
-    if (KVG_SPREAD) n_cells = carp_cells() < MAX_CELLS ? carp_cells() : MAX_CELLS;
+    if (KVG_SPREAD) n_cells = koibl_cells() < MAX_CELLS ? koibl_cells() : MAX_CELLS;
     for (int c = 0; c < n_cells; c++) {
-        d_scene[c] = carp_alloc_in(c, kvg_scene_words * 4u);
-        carp_write(d_scene[c], kvg_scene_blob, kvg_scene_words * 4u);
-        d_owner[c] = carp_alloc_in(c, hd->draws_n * 4u);
-        d_target[c] = carp_alloc_in(c, hd->width * hd->height * 16u);
-        d_out[c] = carp_alloc_in(c, hd->width * hd->height * 4u);
+        d_scene[c] = koibl_alloc_in(c, kvg_scene_words * 4u);
+        koibl_write(d_scene[c], kvg_scene_blob, kvg_scene_words * 4u);
+        d_owner[c] = koibl_alloc_in(c, hd->draws_n * 4u);
+        d_target[c] = koibl_alloc_in(c, hd->width * hd->height * 16u);
+        d_out[c] = koibl_alloc_in(c, hd->width * hd->height * 4u);
     }
     const uint32_t gbytes = SEG_BYTES + align16((uint32_t)sizeof(window) + KVG2_L * (uint32_t)sizeof(kvg__line)) +
                             TILES_CAP * (uint32_t)sizeof(kvg__tile);
     for (int k = 0; k < MAX_G; k++) {
-        d_gscratch[k] = carp_alloc(gbytes);
+        d_gscratch[k] = koibl_alloc(gbytes);
     }
     for (int f = 0; f < MAX_F; f++) {      // in the cell band f runs in
-        d_bscratch[f] = carp_alloc_in(band_cell(f), 4u * REC_WORDS + TEMP_BYTES + 4u * ALPHA_WORDS + STRIPS_N * (uint32_t)sizeof(kvg__strip));
+        d_bscratch[f] = koibl_alloc_in(band_cell(f), 4u * REC_WORDS + TEMP_BYTES + 4u * ALPHA_WORDS + STRIPS_N * (uint32_t)sizeof(kvg__strip));
     }
     if (KVG2_ORDER) {
-        d_counter = carp_alloc(32);
-        d_groups = carp_alloc(KVG2_CURVES ? 16u * MAX_UNITS : hd->draws_n * 4u + 4u);
+        d_counter = koibl_alloc(32);
+        d_groups = koibl_alloc(KVG2_CURVES ? 16u * MAX_UNITS : hd->draws_n * 4u + 4u);
         for (int f = 0; f < MAX_F; f++) {
-            d_pool[f] = carp_alloc(carp_pool_bytes(ORD_POOL, ORD_CW));
-            d_join[f] = carp_alloc(carp_cjoin_bytes(ORD_W));
+            d_pool[f] = koibl_alloc(koibl_pool_bytes(ORD_POOL, ORD_CW));
+            d_join[f] = koibl_alloc(koibl_cjoin_bytes(ORD_W));
         }
         build_groups();
     }
-    carp_print("kvg2: "); carp_print_u(hd->width); carp_print("x"); carp_print_u(hd->height);
-    carp_print(" draws="); carp_print_u(hd->draws_n); carp_print(" strips="); carp_print_u(hd->strips_n);
-    carp_print(" alphas="); carp_print_u(hd->alphas_n); carp_print(" cells="); carp_print_u((uint64_t)n_cells); carp_print("\n");
+    koibl_print("kvg2: "); koibl_print_u(hd->width); koibl_print("x"); koibl_print_u(hd->height);
+    koibl_print(" draws="); koibl_print_u(hd->draws_n); koibl_print(" strips="); koibl_print_u(hd->strips_n);
+    koibl_print(" alphas="); koibl_print_u(hd->alphas_n); koibl_print(" cells="); koibl_print_u((uint64_t)n_cells); koibl_print("\n");
     int bad = 0;
     for (unsigned i = 0; i < sizeof configs / sizeof configs[0]; i++)
         if (!(KVG2_ORDER && configs[i].bulk))   // ordered: streaming only
             bad += run(&configs[i], KVG_PNG && i == 0);
-    carp_print(bad ? "kvg2: FAIL\n" : "kvg2: PASS\n");
-    carp_exit(bad);
+    koibl_print(bad ? "kvg2: FAIL\n" : "kvg2: PASS\n");
+    koibl_exit(bad);
 }

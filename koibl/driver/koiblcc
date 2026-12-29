@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# carpcc: build one carp source file into a tile program and a BlackParrot
+# koiblcc: build one koibl source file into a tile program and a BlackParrot
 # program (docs/planning/milestone2.md, 4.1).
 #
-#   carp/driver/carpcc foo.c [-o OUTDIR] [-DNAME=VALUE] [-IDIR] [-fFLAG] [-OLEVEL] [--x86] [--hb]
+#   koibl/driver/koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE] [-IDIR] [-fFLAG] [-OLEVEL] [--x86] [--hb]
 #
-# OUTDIR (default build/carp/foo) gets:
-#   foo.carp.dev.c, foo.carp.host.c   the plugin's output
+# OUTDIR (default build/koibl/foo) gets:
+#   foo.koibl.dev.c, foo.koibl.host.c   the plugin's output
 #   tile/main.riscv                   the tile ELF (manycore GCC, bench.mk)
 #   mbox.h                            the tiles' mailbox address
 #   foo.riscv                         the BlackParrot ELF
-#   foo.x86                           with --x86: the program for x86; carp_run runs
-#                                     a graph on threads (the CPU runtime, carp.h)
+#   foo.x86                           with --x86: the program for x86; koibl_run runs
+#                                     a graph on threads (the CPU runtime, koibl.h)
 #   hb/                               with --hb, instead of the tile and BlackParrot
 #                                     programs: a bsg_replicant example directory for
 #                                     the multi-cell simulator (milestone4.md 4.1);
@@ -18,7 +18,7 @@
 # -D and -I options go to every build, -f and -O to the compiles. Floats are
 # IEEE everywhere (no -ffast-math, no contraction into fused multiply-adds),
 # so the tiles, BlackParrot and x86 compute the same bits (milestone3.md 4.5).
-# Environment: bsg_tiles_X/Y (default 2 2), CARPCC_VERBOSE=1 prints the
+# Environment: bsg_tiles_X/Y (default 2 2), KOIBLCC_VERBOSE=1 prints the
 # commands.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -35,10 +35,10 @@ while (($#)); do
     esac
 done
 FP=(-fno-fast-math -ffp-contract=off -fno-math-errno)
-[[ -f "$SRC" ]] || { echo "usage: carpcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]" >&2; exit 2; }
+[[ -f "$SRC" ]] || { echo "usage: koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]" >&2; exit 2; }
 SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
 NAME="$(basename "$SRC" .c)"
-OUT="${OUT:-$REPO/build/carp/$NAME}"
+OUT="${OUT:-$REPO/build/koibl/$NAME}"
 mkdir -p "$OUT/tile"
 OUT="$(cd "$OUT" && pwd)"
 LLVM="${LLVM:-$HOME/.cache/koi-deps/llvm-21.1.8}"
@@ -46,19 +46,19 @@ TX="${bsg_tiles_X:-2}" TY="${bsg_tiles_Y:-2}"
 MACHINE=pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel
 IMP="$ZP_DIR/import"
 BIN="$ZP_DIR/install/bin"
-run() { [[ "${CARPCC_VERBOSE:-0}" == 1 ]] && echo "+ $*" >&2; "$@"; }
+run() { [[ "${KOIBLCC_VERBOSE:-0}" == 1 ]] && echo "+ $*" >&2; "$@"; }
 t0=$(date +%s.%N)
-stamp() { [[ "${CARPCC_VERBOSE:-0}" == 1 ]] && printf '  %-12s %.2fs\n' "$1" "$(echo "$(date +%s.%N) - $t0" | bc)" >&2; return 0; }
+stamp() { [[ "${KOIBLCC_VERBOSE:-0}" == 1 ]] && printf '  %-12s %.2fs\n' "$1" "$(echo "$(date +%s.%N) - $t0" | bc)" >&2; return 0; }
 
 # The plugin (rebuilt when its source changes).
-make -s -C "$REPO/carp/plugin" OUT="$REPO/build/plugin" >&2
+make -s -C "$REPO/koibl/plugin" OUT="$REPO/build/plugin" >&2
 
 # The tile build's Makefile. Link order: the worker loop and the stage code
 # first, cold code last, so the hot code shares the 4 KB I-cache without
 # overlapping itself (M2 P1).
 cat > "$OUT/tile/Makefile" <<MK
-BENCH_DEFS = -DCARP_STATS -D__CARP_DEVICE__ -fstack-usage ${FP[*]} ${DEFS[*]:-} ${FLAGS[*]:-}
-OBJECT_FILES = carp_worker.o $NAME.carp.dev.o carp_main.o carp_bridge.o
+BENCH_DEFS = -DKOIBL_STATS -D__KOIBL_DEVICE__ -fstack-usage ${FP[*]} ${DEFS[*]:-} ${FLAGS[*]:-}
+OBJECT_FILES = koibl_worker.o $NAME.koibl.dev.o koibl_main.o koibl_bridge.o
 include $REPO/bench/manycore/common/bench.mk
 vpath %.c $OUT
 print-opts:
@@ -80,37 +80,37 @@ done
 # (newlib's headers from the tile toolchain: clang has no riscv32 sysroot)
 run "$LLVM/bin/clang" --target=riscv32-unknown-elf -march=rv32imaf -mabi=ilp32f -fsyntax-only \
     -isystem "$ZP_DIR/install/riscv32-unknown-elf-dramfs/include" \
-    -D__CARP_DEVICE__ "${CLANG_OPTS[@]}" -Wno-unknown-warning-option \
-    -fplugin="$REPO/build/plugin/carp-plugin.so" -Xclang -plugin -Xclang carp \
-    -Xclang -plugin-arg-carp -Xclang dev="$OUT/$NAME.carp.dev.c" \
-    -Xclang -plugin-arg-carp -Xclang host="$OUT/$NAME.carp.host.c" \
-    -Xclang -plugin-arg-carp -Xclang callgraph="$OUT/$NAME.callgraph" "$SRC"
+    -D__KOIBL_DEVICE__ "${CLANG_OPTS[@]}" -Wno-unknown-warning-option \
+    -fplugin="$REPO/build/plugin/koibl-plugin.so" -Xclang -plugin -Xclang koibl \
+    -Xclang -plugin-arg-koibl -Xclang dev="$OUT/$NAME.koibl.dev.c" \
+    -Xclang -plugin-arg-koibl -Xclang host="$OUT/$NAME.koibl.host.c" \
+    -Xclang -plugin-arg-koibl -Xclang callgraph="$OUT/$NAME.callgraph" "$SRC"
 stamp plugin
 
 # --hb: a bsg_replicant example directory (milestone4.md 4.1). Host: the
-# program's main becomes carp__user_main, and carp.h's cuda-lite platform
-# (CARP_PLATFORM_HB) supplies main. Tiles: a cuda-lite kernel, carp_kernel
-# (carp.h's tile main with CARP_CUDA). carp.c's parts are wrapper files here,
+# program's main becomes koibl__user_main, and koibl.h's cuda-lite platform
+# (KOIBL_PLATFORM_HB) supplies main. Tiles: a cuda-lite kernel, koibl_kernel
+# (koibl.h's tile main with KOIBL_CUDA). koibl.c's parts are wrapper files here,
 # since replicant's makefiles build each object from a .c of its name.
 if ((HB)); then
     H="$OUT/hb"
     rm -rf "$H"; mkdir -p "$H"
-    cp "$OUT/$NAME.carp.host.c" "$OUT/$NAME.carp.dev.c" "$H/"
-    printf '#include "carp.c"\n' > "$H/carp_host.c"
+    cp "$OUT/$NAME.koibl.host.c" "$OUT/$NAME.koibl.dev.c" "$H/"
+    printf '#include "koibl.c"\n' > "$H/koibl_host.c"
     for p in worker bridge main; do
-        printf '#define CARP_IMPL_%s 1\n#include "carp.c"\n' "${p^^}" > "$H/carp_$p.c"
+        printf '#define KOIBL_IMPL_%s 1\n#include "koibl.c"\n' "${p^^}" > "$H/koibl_$p.c"
     done
     cat > "$H/Makefile" <<MK
-# Generated by carp/driver/carpcc --hb from $SRC.
+# Generated by koibl/driver/koiblcc --hb from $SRC.
 # Modelled on bsg_replicant's examples/cuda/test_empty_parallel/Makefile.
 REPLICANT_PATH:=\$(shell git rev-parse --show-toplevel)
 include \$(REPLICANT_PATH)/environment.mk
-KERNEL_NAME = carp_kernel
-TEST_SOURCES = $NAME.carp.host.c carp_host.c
+KERNEL_NAME = koibl_kernel
+TEST_SOURCES = $NAME.koibl.host.c koibl_host.c
 DEFINES += -D_XOPEN_SOURCE=500 -D_BSD_SOURCE -D_DEFAULT_SOURCE
-DEFINES += -DCARP_PLATFORM_HB
-INCLUDES += -I$REPO/carp ${DEFS[*]:-}
-CDEFINES += -Dmain=carp__user_main
+DEFINES += -DKOIBL_PLATFORM_HB
+INCLUDES += -I$REPO/koibl ${DEFS[*]:-}
+CDEFINES += -Dmain=koibl__user_main
 CFLAGS += -std=gnu11 -O2 -g ${FP[*]} ${FLAGS[*]:-}
 LDFLAGS += -lm
 include \$(EXAMPLES_PATH)/compilation.mk
@@ -118,13 +118,13 @@ include \$(EXAMPLES_PATH)/link.mk
 BSG_MANYCORE_KERNELS = kernel.riscv
 TILE_GROUP_DIM_X = 4
 TILE_GROUP_DIM_Y = 2
-RISCV_TARGET_OBJECTS = carp_worker.rvo $NAME.carp.dev.rvo carp_bridge.rvo carp_main.rvo
+RISCV_TARGET_OBJECTS = koibl_worker.rvo $NAME.koibl.dev.rvo koibl_bridge.rvo koibl_main.rvo
 kernel.riscv: \$(RISCV_TARGET_OBJECTS)
 RISCV_DEFINES += -Dbsg_tiles_X=\$(TILE_GROUP_DIM_X) -Dbsg_tiles_Y=\$(TILE_GROUP_DIM_Y)
-RISCV_DEFINES += -D__CARP_DEVICE__ -DCARP_CUDA -DCARP_NO_MAIN -DCARP_STATS ${DEFS[*]:-}
-RISCV_INCLUDES += -I$REPO/carp
+RISCV_DEFINES += -D__KOIBL_DEVICE__ -DKOIBL_CUDA -DKOIBL_NO_MAIN -DKOIBL_STATS ${DEFS[*]:-}
+RISCV_INCLUDES += -I$REPO/koibl
 include \$(EXAMPLES_PATH)/cuda/riscv.mk
-# after riscv.mk: IEEE floats, as every carp build (carpcc's FP flags)
+# after riscv.mk: IEEE floats, as every koibl build (koiblcc's FP flags)
 RISCV_CCPPFLAGS += ${FP[*]} ${FLAGS[*]:-}
 C_ARGS ?= \$(BSG_MANYCORE_KERNELS) $NAME
 SIM_ARGS ?=
@@ -150,34 +150,34 @@ stamp tile
 "$BIN/riscv32-unknown-elf-dramfs-objdump" -h "$OUT/tile/main.riscv" > "$OUT/tile/sections.txt"
 # It also writes the blocking stages' stack sizes, for the hosts' builds.
 CORO_DMEM=0
-for d in "${DEFS[@]:-}"; do [[ "$d" == -DCARP_CORO_DMEM=* ]] && CORO_DMEM="${d#-DCARP_CORO_DMEM=}"; done
-if ! CARP_CORO_DMEM="$CORO_DMEM" python3 "$REPO/carp/driver/carp-stack.py" "$OUT/$NAME.callgraph" "$OUT/tile" "$OUT/tile/sections.txt" \
-        "$OUT/$NAME.carp.stacks.c" > "$OUT/stack.txt"; then
-    echo "carpcc: warning: the tile's stack may overflow:" >&2; cat "$OUT/stack.txt" >&2
+for d in "${DEFS[@]:-}"; do [[ "$d" == -DKOIBL_CORO_DMEM=* ]] && CORO_DMEM="${d#-DKOIBL_CORO_DMEM=}"; done
+if ! KOIBL_CORO_DMEM="$CORO_DMEM" python3 "$REPO/koibl/driver/koibl-stack.py" "$OUT/$NAME.callgraph" "$OUT/tile" "$OUT/tile/sections.txt" \
+        "$OUT/$NAME.koibl.stacks.c" > "$OUT/stack.txt"; then
+    echo "koiblcc: warning: the tile's stack may overflow:" >&2; cat "$OUT/stack.txt" >&2
 fi
-[[ "${CARPCC_VERBOSE:-0}" == 1 ]] && cat "$OUT/stack.txt" >&2
+[[ "${KOIBLCC_VERBOSE:-0}" == 1 ]] && cat "$OUT/stack.txt" >&2
 
 # 3. The tiles' mailbox address, for BlackParrot.
 "$BIN/riscv64-unknown-elf-nm" "$OUT/tile/main.riscv" |
-    awk '$3 == "carp_mbox" { printf "#define CARP_MBOX 0x%sU\n", $1; f = 1 }
-         END { if (!f) print "#error carp_mbox not in the tile program" }' > "$OUT/mbox.h"
+    awk '$3 == "koibl_mbox" { printf "#define KOIBL_MBOX 0x%sU\n", $1; f = 1 }
+         END { if (!f) print "#error koibl_mbox not in the tile program" }' > "$OUT/mbox.h"
 
 # 4. The BlackParrot program.
 rm -f "$OUT/$NAME.riscv"
 run "$BIN/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} \
     --specs=dramfs.specs --specs=perch.specs -ffunction-sections -Wl,--gc-sections \
-    ${DEFS[@]+"${DEFS[@]}"} -I"$OUT" -I"$REPO/carp" \
-    -o "$OUT/$NAME.riscv" "$OUT/$NAME.carp.host.c" "$OUT/$NAME.carp.stacks.c" "$REPO"/carp/carp.c -lm 2>&1 | grep -v "RWX permissions" >&2 || true
-[[ -f "$OUT/$NAME.riscv" ]] || { echo "carpcc: BlackParrot build failed" >&2; exit 1; }
+    ${DEFS[@]+"${DEFS[@]}"} -I"$OUT" -I"$REPO/koibl" \
+    -o "$OUT/$NAME.riscv" "$OUT/$NAME.koibl.host.c" "$OUT/$NAME.koibl.stacks.c" "$REPO"/koibl/koibl.c -lm 2>&1 | grep -v "RWX permissions" >&2 || true
+[[ -f "$OUT/$NAME.riscv" ]] || { echo "koiblcc: BlackParrot build failed" >&2; exit 1; }
 stamp blackparrot
 
-# 5. With --x86, the same host code for x86: carp_run is the CPU runtime
-# (carp.h, one thread per worker), carp_run_host the
+# 5. With --x86, the same host code for x86: koibl_run is the CPU runtime
+# (koibl.h, one thread per worker), koibl_run_host the
 # one-thread scheduler.
 if ((X86)); then
     rm -f "$OUT/$NAME.x86"
-    run cc -O2 -g "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} ${DEFS[@]+"${DEFS[@]}"} -I"$REPO/carp" \
-        -o "$OUT/$NAME.x86" "$OUT/$NAME.carp.host.c" "$REPO"/carp/carp.c -lm -pthread
+    run cc -O2 -g "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} ${DEFS[@]+"${DEFS[@]}"} -I"$REPO/koibl" \
+        -o "$OUT/$NAME.x86" "$OUT/$NAME.koibl.host.c" "$REPO"/koibl/koibl.c -lm -pthread
     stamp x86
 fi
 echo "$OUT"

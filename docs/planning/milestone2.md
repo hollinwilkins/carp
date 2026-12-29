@@ -1,6 +1,6 @@
-# Milestone 2: carp, the graph API and its compiler plugin
+# Milestone 2: koibl, the graph API and its compiler plugin
 
-Status: **complete** (2026-12-27): every phase runs on the board; results in [bringup.md B13–B14](../bringup.md#b13b14-carp-api-plugin-and-single-source-g1-m2-2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **complete** (2026-12-27): every phase runs on the board; results in [bringup.md B13–B14](../bringup.md#b13b14-koibl-api-plugin-and-single-source-g1-m2-2026-12-27). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -23,10 +23,10 @@ Status: **complete** (2026-12-27): every phase runs on the board; results in [br
 
 ## 1. Goal
 
-*From user:* carp is a plain C library, and a program is **one C source file**. That file holds the host code, which builds and runs the graph on BlackParrot, and the stage code, which runs on the tiles. A **new Clang plugin built on koicc's architecture** compiles it.
+*From user:* koibl is a plain C library, and a program is **one C source file**. That file holds the host code, which builds and runs the graph on BlackParrot, and the stage code, which runs on the tiles. A **new Clang plugin built on koicc's architecture** compiles it.
 
 Done when:
-1. G1 ([milestone1.md 4.5](milestone1.md#45-the-test-graph-g1)) is one C file, `tests/g1_carp/g1.c`, built by `carpcc`. On the board it gives the same results as M1's hand-written G1 (0 errors in all 8 phases) at the same speed (within 5%).
+1. G1 ([milestone1.md 4.5](milestone1.md#45-the-test-graph-g1)) is one C file, `tests/g1_koibl/g1.c`, built by `koiblcc`. On the board it gives the same results as M1's hand-written G1 (0 errors in all 8 phases) at the same speed (within 5%).
 2. The same file also runs on BlackParrot alone and gives the same accumulator sums.
 3. The plugin rejects each rule violation in [R10](../research/r10-single-source.md#which-functions-are-device-code) with a message naming the line, and has a test for each.
 
@@ -49,26 +49,26 @@ In order. Each phase ends with something that runs on the board.
 
 | Phase | Status | Where |
 |---|---|---|
-| P1 the API and both runtimes, split by hand | Done | `carp/include/carp.h`, `carp/include/carp_desc.h`, `carp/host/bp/carp_host.c`, `carp/device/carp_main.c`, `tests/g1_api/` |
-| P2 the plugin and the driver | Done | `carp/plugin/`, `carp/driver/carpcc` |
-| P3 the plugin's checks | Done | `carp/plugin/`, `tests/plugin/` (8 tests), `carp/driver/carp-stack.py` |
-| P4 running a graph on BlackParrot | Done | `carp/host/bp/carp_emu.c` |
-| P5 G1 as one source file | Done | `tests/g1_carp/g1_carp.c` |
+| P1 the API and both runtimes, split by hand | Done | `koibl/include/koibl.h`, `koibl/include/koibl_desc.h`, `koibl/host/bp/koibl_host.c`, `koibl/device/koibl_main.c`, `tests/g1_api/` |
+| P2 the plugin and the driver | Done | `koibl/plugin/`, `koibl/driver/koiblcc` |
+| P3 the plugin's checks | Done | `koibl/plugin/`, `tests/plugin/` (8 tests), `koibl/driver/koibl-stack.py` |
+| P4 running a graph on BlackParrot | Done | `koibl/host/bp/koibl_emu.c` |
+| P5 G1 as one source file | Done | `tests/g1_koibl/g1_koibl.c` |
 
 ### 3.1 P1: the API and both runtimes, split by hand
 
 Build the API in [4.2](#42-the-api) with no compiler work, to separate API problems from plugin problems:
-- `carp/include/carp.h`: one header for both sides;
+- `koibl/include/koibl.h`: one header for both sides;
 - BlackParrot's runtime, which builds the graph descriptor in DRAM and runs it ([4.3](#43-what-a-run-does));
-- the tiles' `carp_device_main`, which reads the descriptor and runs M1's worker loop on it.
+- the tiles' `koibl_device_main`, which reads the descriptor and runs M1's worker loop on it.
 
 Test: G1 written against the API as two files, a tile file and a BlackParrot file, in `tests/g1_api/`. It must match M1's numbers.
 
 ### 3.2 P2: the plugin and the driver
 
-- `carp/plugin/`: a Clang plugin (a Makefile, against koicc's LLVM 21.1.8; *changed in P2:* not CMake, because it is one file and needs no configuration). It finds `__stage__` functions, computes the device functions, and writes `foo.carp.dev.c` and `foo.carp.host.c` ([4.1](#41-from-one-file-to-two-programs)).
-- `carp/driver/carpcc`: runs the plugin, the tile build and the BlackParrot build, in that order.
-- `scripts/hb-board.sh` runs a `carpcc` program the way it runs `tests/` programs.
+- `koibl/plugin/`: a Clang plugin (a Makefile, against koicc's LLVM 21.1.8; *changed in P2:* not CMake, because it is one file and needs no configuration). It finds `__stage__` functions, computes the device functions, and writes `foo.koibl.dev.c` and `foo.koibl.host.c` ([4.1](#41-from-one-file-to-two-programs)).
+- `koibl/driver/koiblcc`: runs the plugin, the tile build and the BlackParrot build, in that order.
+- `scripts/hb-board.sh` runs a `koiblcc` program the way it runs `tests/` programs.
 
 ### 3.3 P3: the plugin's checks
 
@@ -76,7 +76,7 @@ The rules in [R10](../research/r10-single-source.md#which-functions-are-device-c
 
 ### 3.4 P4: running a graph on BlackParrot
 
-`carp_run_host(g)` runs the same graph on BlackParrot, using the stage bodies compiled for it:
+`koibl_run_host(g)` runs the same graph on BlackParrot, using the stage bodies compiled for it:
 - queues in BlackParrot's memory;
 - a sequential scheduler that picks downstream-first, as the tiles do.
 
@@ -84,61 +84,61 @@ It's the reference the tests compare against ([R10](../research/r10-single-sourc
 
 ### 3.5 P5: G1 as one source file
 
-`tests/g1_carp/g1.c`: M1's G1 as one file. It runs the 8 phases (streaming and bulk, 1–4 workers) on the tiles and once on BlackParrot, checks all results, and prints times. This meets the [goal](#1-goal).
+`tests/g1_koibl/g1.c`: M1's G1 as one file. It runs the 8 phases (streaming and bulk, 1–4 workers) on the tiles and once on BlackParrot, checks all results, and prints times. This meets the [goal](#1-goal).
 
 ## 4. Design
 
 ### 4.1 From one file to two programs
 
-![carpcc runs the plugin on g1.c, which writes the tile source and BlackParrot's stage table; the tile build and the BlackParrot build follow, and the tile mailbox address passes from one to the other; at run time BlackParrot writes the graph descriptor into DRAM and the tiles run it](img/m2-flow.svg)
+![koiblcc runs the plugin on g1.c, which writes the tile source and BlackParrot's stage table; the tile build and the BlackParrot build follow, and the tile mailbox address passes from one to the other; at run time BlackParrot writes the graph descriptor into DRAM and the tiles run it](img/m2-flow.svg)
 
-`carpcc foo.c -o build/foo` runs:
-1. **The plugin pass:** `clang --target=riscv32-unknown-elf -D__CARP_DEVICE__ -fsyntax-only -fplugin=carp-plugin.so foo.c`. It writes:
-   - `foo.carp.dev.c`: the source with host-only definitions blanked out (line numbers unchanged), then the stage table `carp__kinds[]` and a tile `main()`;
-   - `foo.carp.host.c`: BlackParrot's stage table (host function, name, `sizeof(State)`, per stage number).
-2. **The tile build:** `foo.carp.dev.c` and `carp/device/*.c` with the manycore GCC, through `bench.mk`. The result is `build/foo/main.riscv`.
-3. **The tile addresses:** `nm` on the tile ELF gives `carp_mbox`, written to `build/foo/mbox.h`, as in M1 P6.
-4. **The BlackParrot build:** `foo.c`, `foo.carp.host.c` and `carp/host/bp/*.c` with `riscv64-unknown-elf-gcc`. The result is `build/foo.riscv`.
+`koiblcc foo.c -o build/foo` runs:
+1. **The plugin pass:** `clang --target=riscv32-unknown-elf -D__KOIBL_DEVICE__ -fsyntax-only -fplugin=koibl-plugin.so foo.c`. It writes:
+   - `foo.koibl.dev.c`: the source with host-only definitions blanked out (line numbers unchanged), then the stage table `koibl__kinds[]` and a tile `main()`;
+   - `foo.koibl.host.c`: BlackParrot's stage table (host function, name, `sizeof(State)`, per stage number).
+2. **The tile build:** `foo.koibl.dev.c` and `koibl/device/*.c` with the manycore GCC, through `bench.mk`. The result is `build/foo/main.riscv`.
+3. **The tile addresses:** `nm` on the tile ELF gives `koibl_mbox`, written to `build/foo/mbox.h`, as in M1 P6.
+4. **The BlackParrot build:** `foo.c`, `foo.koibl.host.c` and `koibl/host/bp/*.c` with `riscv64-unknown-elf-gcc`. The result is `build/foo.riscv`.
 
-The plugin's actions are recorded as `AnnotateAttr`s from `carp.h`'s keywords, as in koicc (`attrs.cpp`):
+The plugin's actions are recorded as `AnnotateAttr`s from `koibl.h`'s keywords, as in koicc (`attrs.cpp`):
 - `__stage__` marks a stage function;
 - `__host__` marks host-only code that the call graph can't classify (for example, a function only BlackParrot calls through a pointer);
 - `__device__` marks a tile global.
 
 ### 4.2 The API
 
-One header, `carp.h`, used by both sides. Device-side functions are M1's ([milestone1.md 4.2](milestone1.md#42-stages-state-and-the-stage-table)); host-side functions are new:
+One header, `koibl.h`, used by both sides. Device-side functions are M1's ([milestone1.md 4.2](milestone1.md#42-stages-state-and-the-stage-table)); host-side functions are new:
 
 ```c
-#include "carp.h"
+#include "koibl.h"
 
 typedef struct { int32_t next, end; } src_t;             // a State: portable layout only
-__stage__ carp_status src_step(src_t *s, carp_io *io) {  // runs on tiles (and on BlackParrot in P4)
-    while (s->next < s->end && carp_room(io, 0)) carp_emit(io, 0, s->next++);
-    return s->next < s->end ? CARP_CONTINUE : CARP_DONE;
+__stage__ koibl_status src_step(src_t *s, koibl_io *io) {  // runs on tiles (and on BlackParrot in P4)
+    while (s->next < s->end && koibl_room(io, 0)) koibl_emit(io, 0, s->next++);
+    return s->next < s->end ? KOIBL_CONTINUE : KOIBL_DONE;
 }
 
 int main(void) {                                         // BlackParrot
-    carp_graph *g = carp_graph_new();
-    carp_queue *q = carp_queue_new(g, 64);               // capacity in items
-    carp_stage *src = carp_stage_new(g, src_step, &(src_t){0, 4096}, sizeof(src_t));
-    carp_output(src, q, 16);                             // at most 16 items per step
-    ...                                                  // more stages, carp_input(...)
-    carp_run_stats st = carp_run(g, (carp_run_opts){ .workers = 4 });
-    carp_state_read(acc, &result, sizeof result);        // final State back from DRAM
+    koibl_graph *g = koibl_graph_new();
+    koibl_queue *q = koibl_queue_new(g, 64);               // capacity in items
+    koibl_stage *src = koibl_stage_new(g, src_step, &(src_t){0, 4096}, sizeof(src_t));
+    koibl_output(src, q, 16);                             // at most 16 items per step
+    ...                                                  // more stages, koibl_input(...)
+    koibl_run_stats st = koibl_run(g, (koibl_run_opts){ .workers = 4 });
+    koibl_state_read(acc, &result, sizeof result);        // final State back from DRAM
 }
 ```
 
 | Host call | Meaning |
 |---|---|
-| `carp_graph_new()` | An empty graph in BlackParrot's memory |
-| `carp_queue_new(g, cap)` | A bounded queue of `cap` 32-bit items. Producer count is filled in from the connections. |
-| `carp_stage_new(g, fn, state, bytes)` | A stage running `fn` with a copy of `state` as its State |
-| `carp_input(s, q)`, `carp_output(s, q, bound)` | Connect; `bound` is the most items one step may emit (R4's reserve rule) |
-| `carp_batch(s, n)` | Prefer running `s` when `n` input items are ready ([milestone1.md 4.4](milestone1.md#44-which-stage-a-worker-picks)) |
-| `carp_run(g, opts)` | Run to completion on `opts.workers` tiles (1–4), streaming or `opts.bulk`; returns cycles and queue high-water marks |
-| `carp_run_host(g)` | The same graph on BlackParrot alone (P4) |
-| `carp_state_read(s, dst, bytes)` | Read a stage's final State |
+| `koibl_graph_new()` | An empty graph in BlackParrot's memory |
+| `koibl_queue_new(g, cap)` | A bounded queue of `cap` 32-bit items. Producer count is filled in from the connections. |
+| `koibl_stage_new(g, fn, state, bytes)` | A stage running `fn` with a copy of `state` as its State |
+| `koibl_input(s, q)`, `koibl_output(s, q, bound)` | Connect; `bound` is the most items one step may emit (R4's reserve rule) |
+| `koibl_batch(s, n)` | Prefer running `s` when `n` input items are ready ([milestone1.md 4.4](milestone1.md#44-which-stage-a-worker-picks)) |
+| `koibl_run(g, opts)` | Run to completion on `opts.workers` tiles (1–4), streaming or `opts.bulk`; returns cycles and queue high-water marks |
+| `koibl_run_host(g)` | The same graph on BlackParrot alone (P4) |
+| `koibl_state_read(s, dst, bytes)` | Read a stage's final State |
 
 The host runtime checks the graph before running it:
 - it rejects a cycle ([R4](../research/r4-forward-progress.md#where-it-breaks));
@@ -147,12 +147,12 @@ The host runtime checks the graph before running it:
 
 ### 4.3 What a run does
 
-1. BlackParrot lays out the graph in the carp heap (DRAM, `0x81800000`) through the vcache window ([R10](../research/r10-single-source.md#data-the-two-sides-share)):
+1. BlackParrot lays out the graph in the koibl heap (DRAM, `0x81800000`) through the vcache window ([R10](../research/r10-single-source.md#data-the-two-sides-share)):
    - a descriptor: per stage, its number `k`, the State address, inputs, outputs, bounds and batch size;
    - the States;
    - the queues' headers.
 2. BlackParrot writes `(descriptor address, workers, bulk, sequence)` into every tile's mailbox (M1 P6's protocol).
-3. Each tile wakes. Tile 0 turns the descriptor into M1's stage table (`k` → `carp__kinds[k]`) and initializes the queues. After a barrier, tiles `id < workers` run M1's `carp_worker`.
+3. Each tile wakes. Tile 0 turns the descriptor into M1's stage table (`k` → `koibl__kinds[k]`) and initializes the queues. After a barrier, tiles `id < workers` run M1's `koibl_worker`.
 4. After a second barrier, tile 0 writes the high-water marks and then the sequence number into its mailbox. BlackParrot polls it, as in `g1_bp`.
 
 Costs, from M1 ([bringup.md B11–B12](../bringup.md#b11b12-blackparrot-as-host-m1-p6-2026-12-27)): writing a G1-sized descriptor takes about 100 window stores (about 2,400 cycles), and the launch takes 64. Both are small next to G1's 1.6 M cycles.
@@ -163,9 +163,9 @@ The overview lists queues, reserve/commit, yield, spill and resident tiles as pa
 
 | Item | In M2 | Why |
 |---|---|---|
-| Queues, reserve/commit | Yes: `carp_output`'s bound is the reserve, and commit is M1's | — |
+| Queues, reserve/commit | Yes: `koibl_output`'s bound is the reserve, and commit is M1's | — |
 | Resident tiles | Yes: `opts.workers`; with 1 worker G1 has 9 stages on 1 tile | Required (*from user*) |
-| Yield | As M1: a step returns `CARP_CONTINUE` and keeps its place in its State. No `carp_yield()` inside a step. | `carp_yield()` lowering is M4 (*from user*) |
+| Yield | As M1: a step returns `KOIBL_CONTINUE` and keeps its place in its State. No `koibl_yield()` inside a step. | `koibl_yield()` lowering is M4 (*from user*) |
 | Spill | Not in M2. All queues are in DRAM, so a queue never needs to spill. Queues small enough to stay in the vcaches (G1 streaming: under 1 KB each) never reach DRAM, which is "on chip when possible" at vcache level. | Tile-memory queues with DRAM spill come with M3's sort/join stages, which need them (M1-Q2) |
 | Item types other than 32-bit words | No; a stage packs larger items into several words | G1 and M1's queues use words. M3 decides on item types with koivg's data. |
 
@@ -173,15 +173,15 @@ The overview lists queues, reserve/commit, yield, spill and resident tiles as pa
 
 | Path | Contents |
 |---|---|
-| `carp/include/carp.h` | The API, both sides; keywords map to annotations under `__CARP_DEVICE__` |
-| `carp/host/bp/carp_host.c` | Graph building, checks, layout in DRAM, `carp_run` |
-| `carp/host/bp/carp_emu.c` | `carp_run_host` (P4) |
-| `carp/host/bp/carp_bp.h` | MMIO and the vcache window (M1 P6) |
-| `carp/device/carp_main.c` | `carp_device_main`: mailbox, descriptor to stage table, workers |
-| `carp/device/worker.c`, `carp_runtime.h`, `carp_queue.h`, `prim.h` | M1's runtime |
-| `carp/plugin/` | The Clang plugin (CMake) |
-| `carp/driver/carpcc` | The driver (a shell script) |
-| `tests/g1_api/`, `tests/g1_carp/`, `tests/plugin/` | P1, P5 and P3 tests |
+| `koibl/include/koibl.h` | The API, both sides; keywords map to annotations under `__KOIBL_DEVICE__` |
+| `koibl/host/bp/koibl_host.c` | Graph building, checks, layout in DRAM, `koibl_run` |
+| `koibl/host/bp/koibl_emu.c` | `koibl_run_host` (P4) |
+| `koibl/host/bp/koibl_bp.h` | MMIO and the vcache window (M1 P6) |
+| `koibl/device/koibl_main.c` | `koibl_device_main`: mailbox, descriptor to stage table, workers |
+| `koibl/device/worker.c`, `koibl_runtime.h`, `koibl_queue.h`, `prim.h` | M1's runtime |
+| `koibl/plugin/` | The Clang plugin (CMake) |
+| `koibl/driver/koiblcc` | The driver (a shell script) |
+| `tests/g1_api/`, `tests/g1_koibl/`, `tests/plugin/` | P1, P5 and P3 tests |
 
 ## 5. Investigations
 
@@ -189,18 +189,18 @@ The overview lists queues, reserve/commit, yield, spill and resident tiles as pa
 |---|---|---|---|---|
 | M2-I1 | Launch and descriptor costs through the API vs M1's `g1_bp` | P1 | R10 | Same end-to-end time as `g1_bp` within 1%, once code layout was fixed (below) |
 | M2-I2 | Plugin pass time and tile/BlackParrot build time for G1 | P2 | R10 | Plugin 0.07 s, tile build 0.55 s, BlackParrot build 0.4 s |
-| M2-I3 | Stage-switch cost added by `carp_device_main`'s descriptor | P1, P5 | M1 B10 | None: the same worker loop. `g1_carp` streaming w=4 runs at 107 cycles per sub-item, against M1's 110 |
+| M2-I3 | Stage-switch cost added by `koibl_device_main`'s descriptor | P1, P5 | M1 B10 | None: the same worker loop. `g1_koibl` streaming w=4 runs at 107 cycles per sub-item, against M1's 110 |
 | M2-I4 | BlackParrot-only run time for G1, as a reference point | P4 | — | 549 cycles per sub-item: 1 tile is 1.25× faster than BlackParrot, and 4 tiles are 5.1× faster |
 
 **Found during M2** (*from Claude*):
-- **Code layout in the 4 KB I-cache matters by about 9%.** In `g1_api`, `carp_main.o` linked between the worker and the stages pushed `g1_step_acc` to wrap around onto `carp_worker`. The fix is link order: worker, stage code, then cold code. `carpcc` always links that way. G1's hot code is about 4.1 KB, so it barely fits; koivg's stages (M3) won't. I-cache pressure is the first thing to measure in M3.
+- **Code layout in the 4 KB I-cache matters by about 9%.** In `g1_api`, `koibl_main.o` linked between the worker and the stages pushed `g1_step_acc` to wrap around onto `koibl_worker`. The fix is link order: worker, stage code, then cold code. `koiblcc` always links that way. G1's hot code is about 4.1 KB, so it barely fits; koivg's stages (M3) won't. I-cache pressure is the first thing to measure in M3.
 - **`size_t` hides from a canonical-type check.** On RV32 it is `unsigned int`. The layout check looks at typedef names (`size_t`, `intptr_t`, …) before canonicalizing.
-- **`carp_stage_new` is variadic,** so a compound-literal State such as `&(src_t){ 0, N }` passes through the macro.
+- **`koibl_stage_new` is variadic,** so a compound-literal State such as `&(src_t){ 0, N }` passes through the macro.
 
 ## 6. Open questions
 
 None open. Claude's answers to the questions found while designing:
 
 - **M2-Q1** Does the plugin also need the standalone-tool form? *From Claude:* no, the plugin is enough for this project (R10-Q3).
-- **M2-Q2** Should M2 check per-stage stack depth against 4 KB? *From Claude:* only if cheap in P3 (R10-Q2). *Done in P3:* `carpcc` prints each stage's stack depth (plugin call graph plus GCC's `-fstack-usage`) against the DMEM left after data. G1 leaves at least 1.47 KB free.
+- **M2-Q2** Should M2 check per-stage stack depth against 4 KB? *From Claude:* only if cheap in P3 (R10-Q2). *Done in P3:* `koiblcc` prints each stage's stack depth (plugin call graph plus GCC's `-fstack-usage`) against the DMEM left after data. G1 leaves at least 1.47 KB free.
 - **M2-Q3** Should the driver be C++ like `koicc`? *From Claude:* a shell script. It only runs four commands, and it can become C++ if it grows.

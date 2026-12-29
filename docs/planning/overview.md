@@ -1,6 +1,6 @@
-# carp plan: overview
+# koibl plan: overview
 
-Status: M1–M7 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on carp, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one carp graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `carp_yield`, byte-identical on x86, on the board and across four cells. After M5, ordered queues ([R15](../research/r15-ordered-queues.md), *from user*): tickets, a chunk pool and monoid/concatenation joins in carp.h; kvg2 on them is byte-identical and up to 25% faster when paths are uneven, and splitting long paths into blocks of curves (step 4) takes another 10% off. A CPU runtime for testing ([bringup.md](../bringup.md) B27, *from user*): x86 `carp_run` runs the worker loop and the tiles' queues on threads, with a deadlock watchdog and random interleavings (`scripts/carp-cpu-test.sh`). M6 ([milestone6.md](milestone6.md), *from user*): every stage is written in blocking style, a loop whose `carp_pop` and `carp_emit` wait, run as a coroutine over the same scheduler; step functions and `carp_deep_call` are gone from the API. M7 ([milestone7.md](milestone7.md), *from user*): the host is a stage; `carp_start` returns the host's `carp_io`, and the host feeds and reads queues with `carp_emit`/`carp_pop`/`carp_close` while the graph runs, until it closes them (`carp_wait`). On x86, the board and across cells in simulation (replicant patch 0004). Next: larger scenes across cells on a cloud instance (*from user*, R12).
+Status: M1–M7 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on koibl, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one koibl graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `koibl_yield`, byte-identical on x86, on the board and across four cells. After M5, ordered queues ([R15](../research/r15-ordered-queues.md), *from user*): tickets, a chunk pool and monoid/concatenation joins in koibl.h; kvg2 on them is byte-identical and up to 25% faster when paths are uneven, and splitting long paths into blocks of curves (step 4) takes another 10% off. A CPU runtime for testing ([bringup.md](../bringup.md) B27, *from user*): x86 `koibl_run` runs the worker loop and the tiles' queues on threads, with a deadlock watchdog and random interleavings (`scripts/koibl-cpu-test.sh`). M6 ([milestone6.md](milestone6.md), *from user*): every stage is written in blocking style, a loop whose `koibl_pop` and `koibl_emit` wait, run as a coroutine over the same scheduler; step functions and `koibl_deep_call` are gone from the API. M7 ([milestone7.md](milestone7.md), *from user*): the host is a stage; `koibl_start` returns the host's `koibl_io`, and the host feeds and reads queues with `koibl_emit`/`koibl_pop`/`koibl_close` while the graph runs, until it closes them (`koibl_wait`). On x86, the board and across cells in simulation (replicant patch 0004). Next: larger scenes across cells on a cloud instance (*from user*, R12).
 
 **Provenance and status labels used in this plan**
 
@@ -12,14 +12,14 @@ Status: M1–M7 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koiv
 
 ## Contents
 
-- [1. What carp is](#1-what-carp-is)
+- [1. What koibl is](#1-what-koibl-is)
 - [2. How the work proceeds](#2-how-the-work-proceeds)
 - [3. Milestones](#3-milestones)
   - [3.1 M1: the runtime in C, and microbenchmarks](#31-m1-the-runtime-in-c-and-microbenchmarks)
-  - [3.2 M2: carp, the graph API and its compiler plugin](#32-m2-carp-the-graph-api-and-its-compiler-plugin)
-  - [3.3 M3: koivg's stages on carp](#33-m3-koivgs-stages-on-carp)
-  - [3.4 M4: one carp graph across several cells](#34-m4-one-carp-graph-across-several-cells)
-  - [3.5 M5: koivg's draw step as a carp pipeline](#35-m5-koivgs-draw-step-as-a-carp-pipeline)
+  - [3.2 M2: koibl, the graph API and its compiler plugin](#32-m2-koibl-the-graph-api-and-its-compiler-plugin)
+  - [3.3 M3: koivg's stages on koibl](#33-m3-koivgs-stages-on-koibl)
+  - [3.4 M4: one koibl graph across several cells](#34-m4-one-koibl-graph-across-several-cells)
+  - [3.5 M5: koivg's draw step as a koibl pipeline](#35-m5-koivgs-draw-step-as-a-koibl-pipeline)
 - [4. Decisions this plan starts from](#4-decisions-this-plan-starts-from)
 - [5. Design shared by all milestones](#5-design-shared-by-all-milestones)
   - [5.1 The machine](#51-the-machine)
@@ -30,18 +30,18 @@ Status: M1–M7 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koiv
 - [Appendix A. Research documents](#appendix-a-research-documents)
 - [Appendix B. Measurements so far](#appendix-b-measurements-so-far)
 
-## 1. What carp is
+## 1. What koibl is
 
-*From user:* **carp** is a programming system for HammerBlade in which a program is a **graph of stages connected by bounded queues**, scheduled on the device. It's inspired by GRAMPS ([R7](../research/r7-related-work.md#pipelines-with-bounded-queues)). The goals:
+*From user:* **koibl** is a programming system for HammerBlade in which a program is a **graph of stages connected by bounded queues**, scheduled on the device. It's inspired by GRAMPS ([R7](../research/r7-related-work.md#pipelines-with-bounded-queues)). The goals:
 
 - **Bounded memory:** large vector-graphics scenes render without allocating every intermediate buffer for the worst case, as GPU renderers such as koivg do today ([R6](../research/r6-koivg-anatomy.md#overflow-how-memory-is-sized-today)). Data stays in on-chip memory when it can and spills to DRAM when it must.
 - **Easier programs:** stages, queues and sort/join stages replace hand-managed buffers and launch sequences.
 - **Scheduling on the device,** with quick per-frame readback.
-- **A stated forward-progress guarantee.** *From user:* it's required for the thesis and the algorithms built on carp ([R4](../research/r4-forward-progress.md)).
+- **A stated forward-progress guarantee.** *From user:* it's required for the thesis and the algorithms built on koibl ([R4](../research/r4-forward-progress.md)).
 
-*From user:* the work is part of a PhD on GPU and manycore scheduling, positioned as "SPMD extended with structure and communication between workers". The end goal is **koivg's 2D rendering pipeline running as a carp graph on HammerBlade**, written out as a PNG.
+*From user:* the work is part of a PhD on GPU and manycore scheduling, positioned as "SPMD extended with structure and communication between workers". The end goal is **koivg's 2D rendering pipeline running as a koibl graph on HammerBlade**, written out as a PNG.
 
-*From user:* carp is graph-only. There is no GPU-style kernel model (workgroups, barriers, shared memory, subgroups), because it doesn't fit tiles with 4 KB of memory and would be extra work for no research value.
+*From user:* koibl is graph-only. There is no GPU-style kernel model (workgroups, barriers, shared memory, subgroups), because it doesn't fit tiles with 4 KB of memory and would be extra work for no research value.
 
 ## 2. How the work proceeds
 
@@ -70,19 +70,19 @@ Measure the costs the API design depends on, reproduce the bounded-queue deadloc
 
 Done when: the microbenchmarks have numbers on the board, and a three-stage hand-written graph runs correctly on the board with 1–4 worker tiles and with BlackParrot as host. Design: [milestone1.md](milestone1.md).
 
-### 3.2 M2: carp, the graph API and its compiler plugin
+### 3.2 M2: koibl, the graph API and its compiler plugin
 
 *From user:* a plain C library with **single-source programs**: one C file holds the host code (the graph) and the stage code (the tiles). The source is compiled by a **new Clang plugin built on koicc's architecture**, not by koicc itself, and the plugin comes in M2.
 
 Stages are `State` + `step` functions ([R4](../research/r4-forward-progress.md#stages-as-state-and-step)). The host builds the graph and runs it. Queues, reserve/commit, yield, spill, and the number of resident tiles are part of the API.
 
-Done when: M1's hand-written graph is rewritten as a single carp source file and gives the same results. Design: [milestone2.md](milestone2.md).
+Done when: M1's hand-written graph is rewritten as a single koibl source file and gives the same results. Design: [milestone2.md](milestone2.md).
 
-### 3.3 M3: koivg's stages on carp
+### 3.3 M3: koivg's stages on koibl
 
 *From user:*
 - copy koivg into this project;
-- port its stages to carp, starting from **koivg's CPU backend** (serial C per stage, closer to what a tile runs than the GPU kernels);
+- port its stages to koibl, starting from **koivg's CPU backend** (serial C per stage, closer to what a tile runs than the GPU kernels);
 - render a scene to a PNG.
 
 The baseline, also *from user*:
@@ -91,32 +91,32 @@ The baseline, also *from user*:
 
 The CPU backend's output is the image reference. The sort/join strategy ([R4-Q2](../research/r4-forward-progress.md#open-questions)) is chosen here.
 
-Done when: a koivg scene renders on the board through carp and matches the CPU backend's image, and memory use is reported against both baselines. Design: [milestone3.md](milestone3.md), from research [R11](../research/r11-koivg-cpu-backend.md). *From Claude:* the sort/join is an ordered merge in the fine stage, with strips binned by tile row in the draw stage ([R11](../research/r11-koivg-cpu-backend.md#draw-order-the-ordered-merge)).
+Done when: a koivg scene renders on the board through koibl and matches the CPU backend's image, and memory use is reported against both baselines. Design: [milestone3.md](milestone3.md), from research [R11](../research/r11-koivg-cpu-backend.md). *From Claude:* the sort/join is an ordered merge in the fine stage, with strips binned by tile row in the draw stage ([R11](../research/r11-koivg-cpu-backend.md#draw-order-the-ordered-merge)).
 
-### 3.4 M4: one carp graph across several cells
+### 3.4 M4: one koibl graph across several cells
 
-*From user* (2026-12-27): scale out by simulating several HammerBlade cells on a large CPU, not by FPGAs; "we really want to show multiple cells working together" ([R12](../research/r12-scale-out.md)). M4 runs one carp graph over the cells of bsg_replicant's 4-cell Verilator machine, with an x86 host, and queues between cells in tile memory ([R13](../research/r13-multi-cell.md)). koivg's draws and fine stages go in different cells. Design: [milestone4.md](milestone4.md).
+*From user* (2026-12-27): scale out by simulating several HammerBlade cells on a large CPU, not by FPGAs; "we really want to show multiple cells working together" ([R12](../research/r12-scale-out.md)). M4 runs one koibl graph over the cells of bsg_replicant's 4-cell Verilator machine, with an x86 host, and queues between cells in tile memory ([R13](../research/r13-multi-cell.md)). koivg's draws and fine stages go in different cells. Design: [milestone4.md](milestone4.md).
 
-Left for later, from the earlier outline (*from user:* hardware changes are optional, with a software baseline always required): a 16 × 8 cell, a bigger board configuration, hardware queue features ([R5-Q3](../research/r5-queues.md#open-questions)), frame-level graph control by the host, and koicc-style lowering of `carp_yield()`.
+Left for later, from the earlier outline (*from user:* hardware changes are optional, with a software baseline always required): a 16 × 8 cell, a bigger board configuration, hardware queue features ([R5-Q3](../research/r5-queues.md#open-questions)), frame-level graph control by the host, and koicc-style lowering of `koibl_yield()`.
 
-### 3.5 M5: koivg's draw step as a carp pipeline
+### 3.5 M5: koivg's draw step as a koibl pipeline
 
-*From user* (2026-12-27), on M3: "So this is just to get something rendering?" M3's draw stage does flatten, tile, sort and strips for a whole draw in one step. M5 splits it at koivg's largest buffer, the tiles: `geom` (flatten and tile walk) sends tile records by row band to `band` stages (sort, strips, blend, encode). Flattening runs koivg's code unchanged and stops when its line window fills through `carp_yield`, context save/restore on the instance's DRAM stack ([R14](../research/r14-draw-stage-split.md)). Design: [milestone5.md](milestone5.md).
+*From user* (2026-12-27), on M3: "So this is just to get something rendering?" M3's draw stage does flatten, tile, sort and strips for a whole draw in one step. M5 splits it at koivg's largest buffer, the tiles: `geom` (flatten and tile walk) sends tile records by row band to `band` stages (sort, strips, blend, encode). Flattening runs koivg's code unchanged and stops when its line window fills through `koibl_yield`, context save/restore on the instance's DRAM stack ([R14](../research/r14-draw-stage-split.md)). Design: [milestone5.md](milestone5.md).
 
 ### 3.6 M6: stages in blocking style
 
-*From user* (2026-12-28): "Definitely switch to blocking style away from the state monads. This is much easier code to read and maintain." Each stage is a plain loop; `carp_pop` waits for input and returns 0 at end of stream, `carp_emit` waits for room. Underneath, a stage is a coroutine that a step resumes until it waits, on a DRAM stack by default, so the worker loop, the queues and R4's guarantee are unchanged. Design and measurements: [milestone6.md](milestone6.md).
+*From user* (2026-12-28): "Definitely switch to blocking style away from the state monads. This is much easier code to read and maintain." Each stage is a plain loop; `koibl_pop` waits for input and returns 0 at end of stream, `koibl_emit` waits for room. Underneath, a stage is a coroutine that a step resumes until it waits, on a DRAM stack by default, so the worker loop, the queues and R4's guarantee are unchanged. Design and measurements: [milestone6.md](milestone6.md).
 
 ### 3.7 M7: the host as a stage
 
-*From user* (2026-12-28): "There should be input and output queues that are driven by the host. A graph can have multiple host-managed input and output queues," and "Can we reuse carp_io, carp_emit, carp_pop, carp_close for the queue operations, and just define them differently on host/device?" `carp_host_stage(g)` gives the host a stage outside the scheduler; its queues reach the graph through rings and the tiles' send and recv steps (or directly, under `carp_run_host`). `carp_close` also ends one output of a device stage early. Design: [R17](../research/r17-host-queues.md); plan and measurements: [milestone7.md](milestone7.md).
+*From user* (2026-12-28): "There should be input and output queues that are driven by the host. A graph can have multiple host-managed input and output queues," and "Can we reuse koibl_io, koibl_emit, koibl_pop, koibl_close for the queue operations, and just define them differently on host/device?" `koibl_host_stage(g)` gives the host a stage outside the scheduler; its queues reach the graph through rings and the tiles' send and recv steps (or directly, under `koibl_run_host`). `koibl_close` also ends one output of a device stage early. Design: [R17](../research/r17-host-queues.md); plan and measurements: [milestone7.md](milestone7.md).
 
 ## 4. Decisions this plan starts from
 
 | Topic | Decision | Source |
 |---|---|---|
 | Programming model | Graph of stages with bounded queues, GRAMPS as inspiration; graph-only, no GPU kernel model | *From user* |
-| Name | carp (library prefix `carp_`) | *From user* |
+| Name | koibl (library prefix `koibl_`) | *From user* |
 | Source files | Single C source for host and stages; a new Clang plugin on koicc's architecture (in M2); a plain C library | *From user* |
 | Host | BlackParrot (RV64) is the host; the ARM only runs whole programs (loads, starts, collects output). During M1 the ARM drives the tiles until BlackParrot takes over. | *From user*; M1 order *from Claude* |
 | Topology | The host can change the graph's topology. Frame-level control by BlackParrot is deferred. Cell-level topology is managed by a tile on the Cell. | *From user* |
@@ -128,7 +128,7 @@ Left for later, from the earlier outline (*from user:* hardware changes are opti
 | Output | PNG | *From user* |
 | Baseline | Bulk mode on the board, plus RTX 2080 high-water marks | *From user* |
 | Hardware | KV260 and Verilator simulation only | *From user* |
-| Hardware changes | Optional carp features; software baseline required first | *From user* |
+| Hardware changes | Optional koibl features; software baseline required first | *From user* |
 | Benchmarks | Microbenchmarks first, to develop the APIs; benchmark suites later | *From user* |
 | Upstream code | Changes go in `patches/`, never as edits in submodules | *From user* |
 
@@ -140,7 +140,7 @@ Left for later, from the earlier outline (*from user:* hardware changes are opti
 
 *From research* ([R3](../research/r3-tile-execution-model.md), [R1](../research/r1-blackparrot-host.md), [bringup.md](../bringup.md)):
 
-| Part | What it gives carp |
+| Part | What it gives koibl |
 |---|---|
 | 4 tiles (2 × 2), 20 MHz | RV32IMAF cores. **4 KB data memory each,** shared by the stack, globals and on-chip queues. 4 KB instruction cache each, filled from DRAM. |
 | Mesh network | Remote loads and stores to any tile's memory or any vcache. A tile can sleep in `lr.w.aq` until another tile stores to its word: 10 cycles one way. |
@@ -163,11 +163,11 @@ Left for later, from the earlier outline (*from user:* hardware changes are opti
 
 | Folder | Contents | First used |
 |---|---|---|
-| `carp/carp.h` | The whole runtime in one header, as koicc's `koi.h`: the API, then after `CARP_IMPLEMENTATION` the tiles' worker loop, queues and main, and every host platform (BlackParrot, x86, cuda-lite) (C; bringup.md B29) | M1 |
-| `carp/carp.c` | `CARP_IMPLEMENTATION` plus `#include "carp.h"`: what carpcc compiles for each target | M1 |
+| `koibl/koibl.h` | The whole runtime in one header, as koicc's `koi.h`: the API, then after `KOIBL_IMPLEMENTATION` the tiles' worker loop, queues and main, and every host platform (BlackParrot, x86, cuda-lite) (C; bringup.md B29) | M1 |
+| `koibl/koibl.c` | `KOIBL_IMPLEMENTATION` plus `#include "koibl.h"`: what koiblcc compiles for each target | M1 |
 | `bench/manycore/` | Microbenchmark programs, one folder each (as `wake_latency`) | M1 (exists) |
 | `tests/` | Programs that check results on the board and in simulation | M1 |
-| `carp/plugin/`, `carp/driver/` | The Clang plugin and compiler driver | M2 |
+| `koibl/plugin/`, `koibl/driver/` | The Clang plugin and compiler driver | M2 |
 | `third_party/koivg/` | Our copy of koivg | M3 |
 | `scripts/` | Build, simulation and board scripts (`hb-sim.sh`, `hb-board.sh`, …) | exists |
 | `patches/` | Patches to upstream submodules | exists |
@@ -190,20 +190,20 @@ None at this level. Each milestone document has its own.
 | ID | Document | Topic |
 |---|---|---|
 | R1 | [r1-blackparrot-host.md](../research/r1-blackparrot-host.md) | BlackParrot as the host: address map, shared DRAM, what a host runtime needs |
-| R2 | [r2-koicc-backend.md](../research/r2-koicc-backend.md) | koicc's architecture (the model for carp's plugin in M2) |
+| R2 | [r2-koicc-backend.md](../research/r2-koicc-backend.md) | koicc's architecture (the model for koibl's plugin in M2) |
 | R3 | [r3-tile-execution-model.md](../research/r3-tile-execution-model.md) | One tile, the memory system, atomics, ordering, CUDA-Lite's launch path |
 | R4 | [r4-forward-progress.md](../research/r4-forward-progress.md) | Forward progress for bounded-queue pipelines; stages as state + step |
 | R5 | [r5-queues.md](../research/r5-queues.md) | Queues without compare-and-swap |
 | R6 | [r6-koivg-anatomy.md](../research/r6-koivg-anatomy.md) | koivg's stages, buffers and overflow handling |
 | R7 | [r7-related-work.md](../research/r7-related-work.md) | Related work (first pass, citations unchecked) |
 | R10 | [r10-single-source.md](../research/r10-single-source.md) | One C file for BlackParrot and the tiles: the plugin, stripping, shared layouts (M2) |
-| R11 | [r11-koivg-cpu-backend.md](../research/r11-koivg-cpu-backend.md) | koivg's CPU backend and its mapping onto a carp graph; draw order without a sort (M3) |
+| R11 | [r11-koivg-cpu-backend.md](../research/r11-koivg-cpu-backend.md) | koivg's CPU backend and its mapping onto a koibl graph; draw order without a sort (M3) |
 | R12 | [r12-scale-out.md](../research/r12-scale-out.md) | Hardware for several cells; context save/restore |
-| R13 | [r13-multi-cell.md](../research/r13-multi-cell.md) | carp across cells in simulation: addressing, bridge queues, an x86 host (M4) |
-| R14 | [r14-draw-stage-split.md](../research/r14-draw-stage-split.md) | Splitting koivg's draw step into stages; carp_yield for flattening (M5) |
+| R13 | [r13-multi-cell.md](../research/r13-multi-cell.md) | koibl across cells in simulation: addressing, bridge queues, an x86 host (M4) |
+| R14 | [r14-draw-stage-split.md](../research/r14-draw-stage-split.md) | Splitting koivg's draw step into stages; koibl_yield for flattening (M5) |
 | R15 | [r15-ordered-queues.md](../research/r15-ordered-queues.md) | Out-of-order work and in-order joins: ticketed fan-out, the monoid join, concatenation as ordered join |
-| R16 | [r16-actor-model.md](../research/r16-actor-model.md) | carp as an actor system: what to take from Akka (dispatcher throughput, routers, priority, resizing, fusion, sharding) |
-| R17 | [r17-host-queues.md](../research/r17-host-queues.md) | The host as a stage: host-fed and host-read queues through the stage API, `carp_close`, graphs that run until the host closes (built in M7) |
+| R16 | [r16-actor-model.md](../research/r16-actor-model.md) | koibl as an actor system: what to take from Akka (dispatcher throughput, routers, priority, resizing, fusion, sharding) |
+| R17 | [r17-host-queues.md](../research/r17-host-queues.md) | The host as a stage: host-fed and host-read queues through the stage API, `koibl_close`, graphs that run until the host closes (built in M7) |
 
 ## Appendix B. Measurements so far
 

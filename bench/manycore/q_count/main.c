@@ -4,7 +4,7 @@
 // split; phases 6-11: the same with W = 16. Result p: the total (all phases
 // with the same W must agree).
 #include "bench.h"
-#include "carp.h"
+#include "koibl.h"
 
 #ifndef N_ITEMS
 #define N_ITEMS 65536
@@ -26,19 +26,19 @@ int main() {
     int id = __bsg_y * 2 + __bsg_x, round = 0;
     for (int ph = 0; ph < 12; ph++) {
         int w = ph < 6 ? 1 : 16, kk = ph % 6;
-        if (id == 0) { next = 0; total = 0; carp_fence(); }
-        carp_barrier(&bar, 4, &round);
+        if (id == 0) { next = 0; total = 0; koibl_fence(); }
+        koibl_barrier(&bar, 4, &round);
         if (id == 0) bench_start(ph, N_ITEMS);
         int sum = 0;
         if (kk < 5) {
             int b, e;
-            while (carp_count_claim(&next, ks[kk], N_ITEMS, &b, &e))
+            while (koibl_count_claim(&next, ks[kk], N_ITEMS, &b, &e))
                 for (int i = b; i < e; i++) sum += work(i, w);
         } else {
             for (int i = id * (N_ITEMS / 4); i < (id + 1) * (N_ITEMS / 4); i++) sum += work(i, w);
         }
-        carp_amoadd(&total, sum);
-        carp_barrier(&bar, 4, &round);
+        koibl_amoadd(&total, sum);
+        koibl_barrier(&bar, 4, &round);
         if (id == 0) { bench_end(ph, N_ITEMS); bench_result(ph, total); }
     }
     if (id == 0) bsg_finish();

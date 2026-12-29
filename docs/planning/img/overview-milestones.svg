@@ -7,15 +7,15 @@
 <text x="106.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">+ microbenchmarks</text>
 <rect x="216" y="40" width="172" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
 <text x="302.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M2</text>
-<text x="302.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">carp: graph API</text>
+<text x="302.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">koibl: graph API</text>
 <text x="302.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">+ Clang plugin</text>
 <rect x="412" y="40" width="172" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
 <text x="498.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M3</text>
 <text x="498.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">koivg stages</text>
-<text x="498.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">on carp</text>
+<text x="498.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">on koibl</text>
 <rect x="608" y="40" width="172" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
 <text x="694.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M4</text>
-<text x="694.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">one carp graph</text>
+<text x="694.0" y="90.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">one koibl graph</text>
 <text x="694.0" y="107.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#444" text-anchor="middle">across cells (sim)</text>
 <rect x="804" y="40" width="172" height="90" rx="8" fill="#eef0ff" stroke="#5560c8" stroke-width="1.6"/>
 <text x="890.0" y="73.0" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d1d1d" text-anchor="middle">M5</text>

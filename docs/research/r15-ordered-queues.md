@@ -1,6 +1,6 @@
 # R15: out-of-order work, in-order joins, and monoid joins
 
-**Status:** plan steps 1-4 built and measured (2026-12-28; step 4, per-curve flattening by tag blocks with a line-count scan in the join, in [bringup.md B28](../bringup.md)): `carp/include/carp_order.h`, `tests/order`, and kvg2's `KVG2_ORDER=1`. Results in [bringup.md B24-B26](../bringup.md#r15-out-of-order-work-and-in-order-joins): the joins pass on x86 and the board at 1-4 workers; kvg2 on tickets and joins is byte-identical everywhere, 1-14% faster than `path % G` on the shapes scenes, 21-25% faster on a skewed scene with 2-4 geoms, and 7% faster across four cells in simulation. Line numbers are in our `third_party/koivg/koivg.h` and the carp tree.
+**Status:** plan steps 1-4 built and measured (2026-12-28; step 4, per-curve flattening by tag blocks with a line-count scan in the join, in [bringup.md B28](../bringup.md)): `koibl/include/koibl_order.h`, `tests/order`, and kvg2's `KVG2_ORDER=1`. Results in [bringup.md B24-B26](../bringup.md#r15-out-of-order-work-and-in-order-joins): the joins pass on x86 and the board at 1-4 workers; kvg2 on tickets and joins is byte-identical everywhere, 1-14% faster than `path % G` on the shapes scenes, 21-25% faster on a skewed scene with 2-4 geoms, and 7% faster across four cells in simulation. Line numbers are in our `third_party/koivg/koivg.h` and the koibl tree.
 
 **Question** (*from the user*, after M5):
 - "We need to have queues that can run out of order operations, and then a way to join back together in order."
@@ -12,9 +12,9 @@
 - **The join is a monoid join.** Each ticket brings a value. The join keeps the disjoint *runs* of consecutive tickets it has seen, each with the in-order combination of its values. A new ticket merges with the run ending just before it and the run starting just after it: at most two combines, O(1) work, and *n* − 1 combines for *n* tickets. The operation must be associative, not commutative.
 - **The ordered join of variable-length output is the same join with concatenation as the monoid.** A run's value is a list of chunks (head and tail pointers). Combining two runs links two lists in O(1). Small monoids (counts, sums, transforms) collapse each run to a few words. Sequences become chunk lists. One structure, one progress argument.
 - **No reorder step is needed.** The join releases the *head run* (the run that starts at the oldest unreleased ticket) as it grows. Nothing waits for production to stop. That is the difference from "wait, then reorder" and from cuRE's sort of its input queue (below).
-- **Memory is bounded and nothing deadlocks if the oldest open ticket never waits on anything but the consumer.** A window *W* caps tickets in flight. Younger tickets take chunks from a pool and block (`CARP_BLOCKED`) when it runs low. A small reserve in the pool is kept for the head ticket. Every wait then points at an older ticket, which is [R4's look-back argument](r4-forward-progress.md#decoupled-look-back).
+- **Memory is bounded and nothing deadlocks if the oldest open ticket never waits on anything but the consumer.** A window *W* caps tickets in flight. Younger tickets take chunks from a pool and block (`KOIBL_BLOCKED`) when it runs low. A small reserve in the pool is kept for the head ticket. Every wait then points at an older ticket, which is [R4's look-back argument](r4-forward-progress.md#decoupled-look-back).
 - **For kvg2:** the G×F queues and the `owner[d]` merge become F joins, one per band, and geoms take draws from a counter instead of `path % G`. That is the load balance M5 lacks. Later, the same join gives per-curve flattening its offsets and line numbers by scan (koivg's path monoid, `koivg.h:10392`).
-- **The open problem is across cells.** A ticket counter can't be shared across cells: no cell can do atomics on another's memory ([R13](r13-multi-cell.md), `carp_bridge.c:6`). Dynamic tickets work within a cell. Across cells, tickets must be split statically or handed out by one cell over a bridge ([below](#across-cells)).
+- **The open problem is across cells.** A ticket counter can't be shared across cells: no cell can do atomics on another's memory ([R13](r13-multi-cell.md), `koibl_bridge.c:6`). Dynamic tickets work within a cell. Across cells, tickets must be split statically or handed out by one cell over a bridge ([below](#across-cells)).
 
 ## Contents
 
@@ -41,7 +41,7 @@ kvg2 keeps draw order with R11's ordered merge ([R11](r11-koivg-cpu-backend.md#d
 
 What that costs:
 - **Static load balance.** One large path stalls its geom however many workers are idle. A band waiting on that geom can't touch other geoms' ready records.
-- **G×F queues**, against carp's limits of 32 queues and 12 stages per cell (`carp/include/carp_desc.h:9-10`). Across cells every cross-cell queue adds a `q_p`, a send, a recv and a ring, so the four-cell run (G2F3) needed 12 queues and put 8 stages in cell 0.
+- **G×F queues**, against koibl's limits of 32 queues and 12 stages per cell (`koibl/include/koibl_desc.h:9-10`). Across cells every cross-cell queue adds a `q_p`, a send, a recv and a ring, so the four-cell run (G2F3) needed 12 queues and put 8 stages in cell 0.
 - **Paths, not curves, are the unit of work**, because a path's lines must be numbered in order, and flatten numbers them as it walks the path (R14).
 
 ## Terms
@@ -55,11 +55,11 @@ What that costs:
 
 ## Fan-out: tickets
 
-A **ticketed source** hands out tickets with `carp_count_claim` (`carp/device/carp_queue.h:194`), an `amoadd` on a DRAM word. For kvg2 the ticket is the draw group's first draw index, so no table is needed. Instances of the worker stage claim the next ticket when they finish the last one, so:
+A **ticketed source** hands out tickets with `koibl_count_claim` (`koibl/device/koibl_queue.h:194`), an `amoadd` on a DRAM word. For kvg2 the ticket is the draw group's first draw index, so no table is needed. Instances of the worker stage claim the next ticket when they finish the last one, so:
 - the oldest open ticket is always held by an instance that is working on it (an instance holds one ticket at a time and claims in order);
 - any number of instances share the work, with no `path % G`.
 
-The admission check is one load: claim only if the counter is below *h* + *W*, where the join publishes *h* to a DRAM word. Otherwise the step returns `CARP_BLOCKED`.
+The admission check is one load: claim only if the counter is below *h* + *W*, where the join publishes *h* to a DRAM word. Otherwise the step returns `KOIBL_BLOCKED`.
 
 ## The monoid join
 
@@ -112,7 +112,7 @@ Chunk size is a tradeoff to measure (R15-Q1): small chunks waste less pool on mo
 None of that grows with the scene.
 
 **What may wait, and on what:**
-1. **A producer of a younger ticket** (*s* > *h*) takes a chunk only if more than *R* chunks are free, *R* the head's reserve. Otherwise its step returns `CARP_BLOCKED` (with `carp_yield` if it is mid-flatten) and frees its worker.
+1. **A producer of a younger ticket** (*s* > *h*) takes a chunk only if more than *R* chunks are free, *R* the head's reserve. Otherwise its step returns `KOIBL_BLOCKED` (with `koibl_yield` if it is mid-flatten) and frees its worker.
 2. **The producer of the head ticket** may take any free chunk, the reserve included. It waits only for the consumer to return chunks, which it does as it reads the head's chunks. With *R* ≥ 2 (one chunk being filled, one being read) the head always moves.
 3. **The consumer** waits only for the head ticket's next chunk or its close.
 4. **A new ticket** waits only for the window, which moves when the head is released.
@@ -185,20 +185,20 @@ counter ──tickets──> geom[G] ──chunks of tile records, by band──
 
 ## Across cells
 
-Atomics never cross a cell: a tile's DRAM addresses reach only its own cell, and tile memory takes remote loads and stores but no `amoadd` (`carp/device/carp_bridge.c:6-14`). What crosses is a bridge, a single-producer single-consumer ring in one tile's memory in the receiving cell, where `send` writes the frames and `tail` and `recv` writes `head`, each word with one writer (`carp_bridge.c:369-414`). So:
+Atomics never cross a cell: a tile's DRAM addresses reach only its own cell, and tile memory takes remote loads and stores but no `amoadd` (`koibl/device/koibl_bridge.c:6-14`). What crosses is a bridge, a single-producer single-consumer ring in one tile's memory in the receiving cell, where `send` writes the frames and `tail` and `recv` writes `head`, each word with one writer (`koibl_bridge.c:369-414`). So:
 
 - **Tickets are dynamic within a cell and split statically between cells.** Each cell that runs producers has its own counter. Its local numbers 0, 1, 2, … map to global tickets by a fixed split the host computes before the run: blocks of *K* draw groups dealt round robin to the producer cells (with two producer cells and *K* = 4: groups 0-3 to cell 0, 4-7 to cell 1, 8-11 to cell 0, …). Interleaving, not contiguous ranges, keeps every cell near the ticket the consumers need next; *K* trades how far the cells drift apart against per-block overhead. Blocks could also be cut by estimated cost (path tags) rather than count.
 - **Each producer cell joins its own tickets before they cross.** A cell runs one join per consumer; its output, that cell's tickets in order, is an ordinary queue that crosses through a bridge. The join's owner can be the bridge's `send`, fused, to save a stage.
 - **The consumer merges ordered streams by the fixed split.** Ticket *t* comes from cell (*t* / *K*) mod *cells*, so the consumer reads that cell's stream until *t*'s end marker. This is R11's ordered merge, with its proof ([R11](r11-koivg-cpu-backend.md#why-the-merge-cant-deadlock)), at cell granularity.
 - **Rings stay plain FIFOs.** Only already-ordered streams cross, so the front of a ring is never a younger ticket waiting on pool space while the head is stuck behind it (the problem a pool in the consumer's cell would have).
-- **Wiring is all-to-all.** Every producer cell has a ring to every consumer (any path can touch any row): *P* × *C* rings and, in each consumer's cell, *P* recvs. With carp's 12 stages per cell that fits one band per band cell up to 10 or so producer cells; more bands per cell need one ring per (producer cell, consumer cell) pair with frames tagged by band, demultiplexed by one recv. Much larger machines would want a two-level exchange.
+- **Wiring is all-to-all.** Every producer cell has a ring to every consumer (any path can touch any row): *P* × *C* rings and, in each consumer's cell, *P* recvs. With koibl's 12 stages per cell that fits one band per band cell up to 10 or so producer cells; more bands per cell need one ring per (producer cell, consumer cell) pair with frames tagged by band, demultiplexed by one recv. Much larger machines would want a two-level exchange.
 - **Balance between cells is static.** A slow block in one cell stalls every consumer at that block once the other cells' windows and rings fill.
 
 With one producer cell (kvg2's `KVG_SPREAD`: geoms in cell 0, bands in cells 1-3) no split is needed: every ticket is dynamic in cell 0, the order stages live in cell 0, and their output queues are bridged to the bands like any other cross-cell queue. That is what plan step 3 builds.
 
 ## Plan
 
-1. **Join library** (`carp/device/carp_join.h`): window, insert, release for a value monoid and for chunk concatenation, running in a consumer's step (option A). Tests in the style of `bench/manycore/q_mpmc`:
+1. **Join library** (`koibl/device/koibl_join.h`): window, insert, release for a value monoid and for chunk concatenation, running in a consumer's step (option A). Tests in the style of `bench/manycore/q_mpmc`:
    - an exclusive scan of integers, tickets completed in a random order by several producers, against a sequential scan;
    - concatenation of variable-length segments (some empty, some longer than the pool's free space), against sequential output;
    - a test that the head always moves with the pool at its reserve.

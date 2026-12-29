@@ -1,7 +1,7 @@
 // interpod: every cell (pod) sends a message to the next cell's tile, in a
 // ring, by remote stores into that tile's DMEM (bsg_global_pod_ptr), and
 // checks the message it receives from the previous cell. One tile per pod.
-// This is the transport a cross-cell carp queue would use: a ring in the
+// This is the transport a cross-cell koibl queue would use: a ring in the
 // consumer tile's DMEM, written by the producer cell over the global network.
 
 #include "bsg_manycore.h"

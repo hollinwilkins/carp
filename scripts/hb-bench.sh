@@ -9,13 +9,13 @@
 #   N_ITERS=200) come from $HB_BENCH_ARGS.
 hb_prebuild_mc() {
     local prog="$1" tx="$2" ty="$3" dest="$4"
-    # A carp program: tests/PROG/PROG.c with no Makefile, built by carpcc
+    # A koibl program: tests/PROG/PROG.c with no Makefile, built by koiblcc
     # (both sides; hb_prebuild_bp then picks up the BlackParrot ELF).
     if [[ -f "$HB_REPO/tests/$prog/$prog.c" && ! -f "$HB_REPO/tests/$prog/Makefile" ]]; then
-        bsg_tiles_X="$tx" bsg_tiles_Y="$ty" "$HB_REPO/carp/driver/carpcc" \
-            "$HB_REPO/tests/$prog/$prog.c" ${HB_BENCH_ARGS:-} >/dev/null || { echo "carpcc failed: $prog" >&2; return 1; }
-        cp "$HB_REPO/build/carp/$prog/tile/main.riscv" "$dest/$prog.riscv32"
-        echo "== built tests/$prog with carpcc (${tx}x${ty})"
+        bsg_tiles_X="$tx" bsg_tiles_Y="$ty" "$HB_REPO/koibl/driver/koiblcc" \
+            "$HB_REPO/tests/$prog/$prog.c" ${HB_BENCH_ARGS:-} >/dev/null || { echo "koiblcc failed: $prog" >&2; return 1; }
+        cp "$HB_REPO/build/koibl/$prog/tile/main.riscv" "$dest/$prog.riscv32"
+        echo "== built tests/$prog with koiblcc (${tx}x${ty})"
         return 0
     fi
     local dir="$HB_REPO/bench/manycore/$prog"
@@ -41,12 +41,12 @@ hb_prebuild_mc() {
 #   If tests/BP_PROG/bp/main.c exists, build it for BlackParrot as
 #   OUTDIR/BP_PROG.riscv and print OUTDIR (pass it to Makefile.collateral as
 #   ZP_RISCV_DIR, where %.riscv64 finds BP programs). The tile program's
-#   carp_mbox address (from MC_PROG's ELF) goes into OUTDIR/BP_PROG/mbox.h.
+#   koibl_mbox address (from MC_PROG's ELF) goes into OUTDIR/BP_PROG/mbox.h.
 #   Prints nothing for an upstream BP program (e.g. hello_world).
 hb_prebuild_bp() {
     local bp="$1" mc="$2" out="$3"
-    if [[ -f "$HB_REPO/build/carp/$bp/$bp.riscv" && "$bp" == "$mc" ]]; then
-        mkdir -p "$out" && cp "$HB_REPO/build/carp/$bp/$bp.riscv" "$out/" && echo "$out"
+    if [[ -f "$HB_REPO/build/koibl/$bp/$bp.riscv" && "$bp" == "$mc" ]]; then
+        mkdir -p "$out" && cp "$HB_REPO/build/koibl/$bp/$bp.riscv" "$out/" && echo "$out"
         return 0
     fi
     local src="$HB_REPO/tests/$bp/bp"
@@ -56,8 +56,8 @@ hb_prebuild_bp() {
     local bin="$ZP_DIR/install/bin"
     mkdir -p "$out/$bp"
     "$bin/riscv64-unknown-elf-nm" "$elf" |
-        awk '$3 == "carp_mbox" { printf "#define CARP_MBOX 0x%sU\n", $1; f = 1 }
-             END { if (!f) print "#error carp_mbox not in the tile program" }' > "$out/$bp/mbox.h"
+        awk '$3 == "koibl_mbox" { printf "#define KOIBL_MBOX 0x%sU\n", $1; f = 1 }
+             END { if (!f) print "#error koibl_mbox not in the tile program" }' > "$out/$bp/mbox.h"
     # bp/flags: extra compiler flags for this program ($HB_REPO is expanded)
     local flags=""
     [[ -f "$src/flags" ]] && flags="$(eval echo "$(cat "$src/flags")")"
@@ -65,8 +65,8 @@ hb_prebuild_bp() {
     # shellcheck disable=SC2086
     "$bin/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d \
         --specs=dramfs.specs --specs=perch.specs -ffunction-sections -Wl,--gc-sections \
-        -I"$out/$bp" -I"$HB_REPO/carp" -I"$src" $flags \
-        -o "$out/$bp.riscv" "$src"/*.c "$HB_REPO"/carp/carp.c 2>&1 | grep -v "RWX permissions" >&2 || true
+        -I"$out/$bp" -I"$HB_REPO/koibl" -I"$src" $flags \
+        -o "$out/$bp.riscv" "$src"/*.c "$HB_REPO"/koibl/koibl.c 2>&1 | grep -v "RWX permissions" >&2 || true
     [[ -f "$out/$bp.riscv" ]] || { echo "bp build failed: $src" >&2; return 1; }
     echo "$out"
 }

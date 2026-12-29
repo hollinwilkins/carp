@@ -1,4 +1,4 @@
-// The encoded scene as kvg-tool exports it and the carp program reads it
+// The encoded scene as kvg-tool exports it and the koibl program reads it
 // (docs/planning/milestone3.md 4.3). One blob of 32-bit words; every offset
 // is in words from the blob's start. Only u32s and floats, so x86, BlackParrot
 // and the tiles see the same layout.

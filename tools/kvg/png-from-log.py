@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pulls the PNG a carp kvg run printed in hex (between PNG-BEGIN and
+"""Pulls the PNG a koibl kvg run printed in hex (between PNG-BEGIN and
 PNG-END) out of its console log. Usage: png-from-log.py LOG OUT.png [N]
 (N: the Nth image in the log, from 0)."""
 import sys

@@ -52,11 +52,11 @@ do_run() {
     local ex="$1" machine="${2:-pod_X2Y2_ruche_X4Y2_hbm}"
     eval "$(env_lines)"
     # EXAMPLE: a bsg_replicant example name, one of ours in tests/multicell/,
-    # or a directory (carpcc --hb's OUT/hb). The example Makefiles find
+    # or a directory (koiblcc --hb's OUT/hb). The example Makefiles find
     # bsg_replicant with `git rev-parse`, so ours are copied into the clone.
     local src=""
     if [[ "$ex" == */* && -d "$ex" ]]; then
-        src="$(cd "$ex" && pwd)"; ex="carp-$(basename "$(dirname "$src")")"
+        src="$(cd "$ex" && pwd)"; ex="koibl-$(basename "$(dirname "$src")")"
     elif [[ -d "$REPO/tests/multicell/$ex" ]]; then
         src="$REPO/tests/multicell/$ex"
     fi

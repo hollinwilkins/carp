@@ -94,9 +94,9 @@ def link(s, pts):
 # ---------------------------------------------------------------- overview: milestones
 s = Svg(1000, 190)
 steps = [("m1", ["M1", "Runtime in C", "+ microbenchmarks"], "ms", False),
-         ("m2", ["M2", "carp: graph API", "+ Clang plugin"], "ms", False),
-         ("m3", ["M3", "koivg stages", "on carp"], "ms", False),
-         ("m4", ["M4", "one carp graph", "across cells (sim)"], "ms", False),
+         ("m2", ["M2", "koibl: graph API", "+ Clang plugin"], "ms", False),
+         ("m3", ["M3", "koivg stages", "on koibl"], "ms", False),
+         ("m4", ["M4", "one koibl graph", "across cells (sim)"], "ms", False),
          ("m5", ["M5", "koivg's draw step", "as a pipeline"], "ms", False)]
 for i, (k, lines, kind, dashed) in enumerate(steps):
     s.box(k, 20 + i * 196, 40, 172, 90, lines, kind=kind, dashed=dashed)
@@ -117,7 +117,7 @@ s.box("t01", 250, 285, 200, 95, ["Tile (0,1)", "4 KB memory", "4 KB I-cache"], k
 s.box("t11", 510, 285, 200, 95, ["Tile (1,1)", "4 KB memory", "4 KB I-cache"], kind="rt")
 s.box("v2", 250, 415, 200, 50, ["vcache", "8 KB"], kind="file")
 s.box("v3", 510, 415, 200, 50, ["vcache", "8 KB"], kind="file")
-s.box("bp", 250, 485, 460, 55, ["BlackParrot (RV64)", "host for carp programs"], kind="tool")
+s.box("bp", 250, 485, 460, 55, ["BlackParrot (RV64)", "host for koibl programs"], kind="tool")
 s.box("dram", 800, 220, 180, 80, ["DRAM", "512 MB of board DDR"], kind="file")
 for a, b in [("v0", "t00"), ("v1", "t10"), ("t00", "t01"), ("t10", "t11"), ("t01", "v2"), ("t11", "v3")]:
     link(s, [s.anchor(a, "b"), s.anchor(b, "t")])
@@ -158,11 +158,11 @@ s.save("m1-worker-loop.svg")
 
 # ---------------------------------------------------------------- M2: one file to two programs, and a run
 s = Svg(1000, 580)
-s.group(20, 15, 960, 300, "Build: carpcc g1.c")
+s.group(20, 15, 960, 300, "Build: koiblcc g1.c")
 s.box("src", 40, 70, 150, 60, ["g1.c", "one source"], kind="file")
-s.box("plug", 240, 70, 190, 60, ["Clang plugin", "carp-plugin.so"], kind="tool")
-s.box("dev", 480, 45, 210, 50, ["g1.carp.dev.c", "tile source"], kind="file")
-s.box("host", 480, 125, 210, 50, ["g1.carp.host.c", "stage table"], kind="file")
+s.box("plug", 240, 70, 190, 60, ["Clang plugin", "koibl-plugin.so"], kind="tool")
+s.box("dev", 480, 45, 210, 50, ["g1.koibl.dev.c", "tile source"], kind="file")
+s.box("host", 480, 125, 210, 50, ["g1.koibl.host.c", "stage table"], kind="file")
 s.box("tcc", 740, 45, 220, 50, ["manycore GCC", "tile ELF"], kind="tool")
 s.box("bcc", 740, 215, 220, 60, ["riscv64 GCC", "BlackParrot ELF"], kind="tool")
 s.arrow("src", "r", "plug", "l")
@@ -186,7 +186,7 @@ s.line([s.anchor("tiles", "b"), (850, 530), (150, 530), s.anchor("bp", "b")])
 s.text(500, 548, "tile 0 mailbox: done (polled)", size=11.5, anchor="middle", color="#333")
 s.save("m2-flow.svg")
 
-# ---------------------------------------------------------------- M3: koivg on carp
+# ---------------------------------------------------------------- M3: koivg on koibl
 s = Svg(1000, 510)
 s.group(20, 15, 290, 300, "x86, build time: kvg-scene")
 s.box("gen", 40, 55, 250, 55, ["Scene generator", "koivg API calls"], kind="tool")
@@ -194,7 +194,7 @@ s.box("cpu", 40, 140, 250, 55, ["koivg CPU backend", "reference PNG"], kind="ext
 s.box("exp", 40, 225, 250, 70, ["Export", "batches + tag scans,", "draw table, row CRCs"], kind="file")
 s.arrow("gen", "b", "cpu", "t")
 s.line([(70, 110), (70, 225)])
-s.group(330, 15, 650, 300, "Tiles: the carp graph")
+s.group(330, 15, 650, 300, "Tiles: the koibl graph")
 s.box("d0", 350, 60, 150, 55, ["draw 0", "flatten, tile, sort, strips"], kind="rt")
 s.box("d1", 350, 200, 150, 55, ["draw D-1", "every D-th path"], kind="rt")
 s.text(425, 165, "…", size=18, anchor="middle")
@@ -207,8 +207,8 @@ s.line([(500, 220), (800, 95)])
 s.arrow("d1", "r", "f1", "l", label="q[D-1][F-1]", ly=18)
 s.text(560, 290, "D × F queues; a marker ends each draw", size=11.5, anchor="middle", color="#333")
 s.group(20, 340, 960, 155, "BlackParrot (host)")
-s.box("load", 40, 400, 210, 70, ["Load scene", "carp_buffer_new, carp_write"], kind="tool")
-s.box("run", 300, 400, 200, 70, ["carp_run", "streaming or bulk"], kind="tool")
+s.box("load", 40, 400, 210, 70, ["Load scene", "koibl_buffer_new, koibl_write"], kind="tool")
+s.box("run", 300, 400, 200, 70, ["koibl_run", "streaming or bulk"], kind="tool")
 s.box("check", 550, 400, 190, 70, ["Read RGBA8", "row CRCs vs reference"], kind="tool")
 s.box("png", 790, 400, 170, 70, ["PNG", "hex on the console"], kind="file")
 s.arrow("load", "r", "run", "l")
@@ -220,19 +220,19 @@ s.line([(880, 255), (645, 400)], dashed=True)
 s.text(785, 330, "fine encodes its rows", size=11.5, anchor="start", color="#333")
 s.save("m3-graph.svg")
 
-# ---------------------------------------------------------------- M4: one carp graph over several cells
+# ---------------------------------------------------------------- M4: one koibl graph over several cells
 s = Svg(1000, 470)
 s.group(20, 15, 960, 75, "x86 host (bsg_replicant, cuda-lite over DPI)")
-s.box("hb", 40, 35, 420, 45, ["carp/host/hb: carp_graph, carp_place(stage, cell)"], kind="tool")
+s.box("hb", 40, 35, 420, 45, ["koibl/host/hb: koibl_graph, koibl_place(stage, cell)"], kind="tool")
 s.box("launch", 500, 35, 460, 45, ["one descriptor per cell; all cells launched together"], kind="tool")
 s.arrow("hb", "r", "launch", "l")
 for i, (x, name, lines) in enumerate([(20, "cell 0", ["draw 0 … draw D-1", "scene in cell 0 DRAM"]),
                                      (510, "cell 1", ["fine 0 … fine F-1", "target rows in cell 1 DRAM"])]):
     s.group(x, 120, 470, 230, f"{name}: 4×2 tiles, its own vcaches and DRAM")
-    s.box(f"st{i}", x + 30, 160, 410, 60, ["carp worker on every tile"] + lines[:1], kind="rt")
+    s.box(f"st{i}", x + 30, 160, 410, 60, ["koibl worker on every tile"] + lines[:1], kind="rt")
     s.box(f"mem{i}", x + 30, 260, 410, 60, ["cell DRAM", lines[1] + "; in-cell queues"], kind="file")
     s.arrow(f"st{i}", "b", f"mem{i}", "t")
-s.box("ring", 560, 380, 360, 70, ["bridge queue", "a carp_mpmc in a cell-1 tile's DMEM,", "at a global address"], kind="ext")
+s.box("ring", 560, 380, 360, 70, ["bridge queue", "a koibl_mpmc in a cell-1 tile's DMEM,", "at a global address"], kind="ext")
 s.line([(255, 220), (255, 415), (560, 415)], label="remote stores (bsg_global_pod_ptr)", lx=-20, ly=-8)
 s.line([(740, 380), (740, 220)], label="local pops", lx=40, ly=0)
 s.line([(735, 80), (735, 120)], dashed=True)
@@ -242,7 +242,7 @@ s.save("m4-cells.svg")
 # ---------------------------------------------------------------- M5: koivg's draw step split
 s = Svg(1000, 330)
 s.group(20, 15, 300, 300, "geom[G]: every G-th path")
-s.box("fl", 40, 60, 260, 70, ["flatten (koivg, unchanged)", "on the DRAM stack; carp_yield", "when the line window fills"], kind="rt")
+s.box("fl", 40, 60, 260, 70, ["flatten (koivg, unchanged)", "on the DRAM stack; koibl_yield", "when the line window fills"], kind="rt")
 s.box("tw", 40, 190, 260, 70, ["tile walk", "a window's lines to tiles,", "binned by row band"], kind="rt")
 s.arrow("fl", "b", "tw", "t", label="≤ L lines")
 s.group(560, 15, 420, 300, "band[F]: tile rows r mod F = b")
