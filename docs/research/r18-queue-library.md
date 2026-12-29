@@ -12,30 +12,78 @@ abstraction must keep, and the choices it leaves open.
 ## Contents
 
 - [What koibl has today](#what-koibl-has-today)
+  - [koibl_io: a stage's view of its queues](#koibl_io-a-stages-view-of-its-queues)
 - [Candidate kinds](#candidate-kinds)
 - [What every kind must provide](#what-every-kind-must-provide)
 - [Who chooses](#who-chooses)
 - [Dispatch on the tiles](#dispatch-on-the-tiles)
 - [Typed handles](#typed-handles)
+  - [Handles are koibl_io's per-output blocks](#handles-are-koibl_ios-per-output-blocks)
+  - [The rules for a handle](#the-rules-for-a-handle)
+  - [Costs to measure](#costs-to-measure)
 - [Measuring](#measuring)
 - [Open questions](#open-questions)
 
 ## What koibl has today
 
 Stages already see one API (`koibl_pop*`, `koibl_emit*`, `koibl_room`,
-`koibl_close`) over three queue implementations, each picked by the host
-from the graph's shape, not by the stage:
+`koibl_close`) over three transports, each picked by the host from the
+graph's shape, not by the stage:
 
-| Kind | Where | Used for | Source |
+| Transport | Where | Used for | Source |
 |---|---|---|---|
-| Q3, many-to-many | DRAM, `{seq, value}` slots, credits + tickets | every queue between stages | `koibl_mpmc` in koibl.h, [R5](r5-queues.md#q3-many-to-many-queue-in-dram), B7 |
-| Bridge ring (Q1-style) | a tile's DMEM | queues between cells; the host inserts bridge stages | koibl.h `KOIBL_RING_WORDS`, [R13](r13-multi-cell.md), milestone4.md 4.3 |
+| Q3, many-to-many | DRAM, `{seq, value}` slots, credits + tickets | every queue between stages in one cell | `koibl_mpmc` in koibl.h, [R5](r5-queues.md#q3-many-to-many-queue-in-dram), B7 |
+| Bridge ring (Q1-style) | one tile's DMEM (`koibl_bridge_arena`), named by global address | queues between cells | koibl.h "bridges", `KOIBL_RING_WORDS`, [R13](r13-multi-cell.md), milestone4.md 4.3 |
 | Host ring | DRAM (board) or device memory (cuda-lite) | queues to and from the host stage | `koibl__ring`, `koibl__ring_ops` (`bp_ops`, `hb_ops`, `hm_ops`), [R17](r17-host-queues.md) |
+
+**Only Q3 is a queue a stage touches.** The other two are built in the
+graph: the host splits a queue whose producer and consumer are in different
+cells into a Q3 queue in the producer's cell, a **send** stage, the ring, a
+**recv** stage, and a Q3 queue in the consumer's cell. Host queues are the
+same, with send and recv around a host ring (koibl.h, "bridges" and "Tiles:
+bridges and host queues"). Send and recv are step functions of reserved
+kinds (`KOIBL_KIND_SEND`, `KOIBL_KIND_RECV`) that any worker of their cell
+runs: the ring's global address ({01, y, x, byte},
+bsg_manycore_arch.h:35-40) reaches the tile that holds it from any tile, so
+they need no pinning; their reads are remote loads when they run elsewhere.
+
+- **What that costs:** an extra stage hop and an extra copy on every
+  cross-cell and host queue, and scheduling slots for send and recv as if
+  they were work.
+- **What it buys:** the worker loop and `koibl_io` handle one queue kind,
+  so its hot path stays small, which matters in a 4 KB I-cache (M7's
+  switch analysis, bringup.md B31).
 
 R5's Q1 (tile-memory ring, B5) and Q2 (lanes, B6) were measured in M1 but
 never used between ordinary stages, and Q4 (work counter, B8) claims
 indices rather than carrying items. R15's monoid join is a structure a
 stage owns, not a queue.
+
+### koibl_io: a stage's view of its queues
+
+Every `koibl_pop`/`koibl_emit` goes through the `koibl_io` the stage is
+given. It is not an abstraction over queue kinds; it holds one stage's
+inputs and outputs, numbered in `koibl_consume`/`koibl_produce` order, and
+the step's bookkeeping:
+
+- **On the tiles** (koibl.h, the tiles' `koibl_io`): `in[i]` and `out[o]`
+  point straight at `koibl_mpmc`; per output, `buf[o]` (the step's buffer
+  in DMEM), `bound[o]` (room reserved) and `count[o]` (emitted so far);
+  and the step's state: `final` (every input ended), `pending`, `coro`,
+  `wait`/`watch`/`seen` (what a blocking stage waits on). It is a static
+  **at the same DMEM address on every tile** ("The step's koibl_io, at the
+  same DMEM address on every tile"), so a blocking stage keeps its `io`
+  pointer when it goes on on another tile, whose worker refills it for the
+  stage before resuming it. The buffers come from `pool`, also at a fixed
+  DMEM address.
+- **On the hosts** (the CPU runtime, `koibl_run_host`, the host stage): a
+  different struct of the same name. Queues are behind `struct koibl_hio
+  *h`, and the host stage reaches its rings through `koibl__ring_ops`,
+  the one indirection over transports koibl has. A blocking stage's `io`
+  is its instance's own (`s->co_io`) and doesn't move.
+
+`koibl_io` is where a queue library's per-output state would live (see
+[Typed handles](#typed-handles)).
 
 So the abstraction exists in a closed form already. The library would
 open it up: more kinds, chosen per queue, with a fixed contract.
@@ -54,9 +102,11 @@ open it up: more kinds, chosen per queue, with a fixed contract.
 - **Single-producer, single-consumer.** No per-slot sequence words: a
   plain ring with head and tail, so the slots are contiguous and a pop could
   read in place too.
-- **Tile-memory rings (Q1, Q2).** Cheapest reads (B5, B6), but the ring
-  lives in one tile, so its consumer stage must always run there. Today any
-  worker runs any stage, so this needs stage pinning first.
+- **Tile-memory rings (Q1, Q2).** Cheapest reads (B5, B6). The ring lives
+  in one tile's DMEM, named by global address as the bridges' rings are, so
+  it is correct with its consumer on any tile. The cheap reads need the
+  consumer on the ring's own tile, which is pinning (R18-Q2); elsewhere its
+  reads are remote loads.
 - **Broadcast.** Every consumer sees every record (what "publish/subscribe"
   would mean; turned down as names for `koibl_produce`/`koibl_consume`
   because koibl's queues split records). Needs a read position per
@@ -100,7 +150,8 @@ Q3 vs bridge vs host ring. A library adds two ways to choose:
 ## Dispatch on the tiles
 
 Stage code is compiled before the graph exists, so the kind is known only
-at run time. Ways to reach the right code:
+at run time. This note adopts [typed handles](#typed-handles); the other
+ways to reach the right code, for the generic path and for comparison:
 
 - **A switch on the kind at commit and pop**: one predictable branch per
   commit, not per emit. Emits stay buffered, so this alone can't give the
@@ -132,7 +183,7 @@ for a typed handle to one of its inputs or outputs, then runs its loop on
 inline functions specialized to that kind:
 
 ```c
-koibl_t2tdirect_io *d = koibl_io_get_out_t2tdirect(io, 0);
+koibl_t2tdirect_out *d = koibl_io_get_out_t2tdirect(io, 0);
 if (d) {
     // the fast loop, on d's own emit
 } else {
@@ -161,7 +212,82 @@ if (d) {
   commit without waiting, records contiguous, end of stream and
   `koibl_close`, statistics. The slow parts (waits, refills, closing) stay
   out of line.
-- **Handle validity is the open question** (R18-Q5).
+
+### Handles are koibl_io's per-output blocks
+
+*From user* (2026-12-29): make the handle types "work as handles
+themselves, that adjust depending on which tile they are running on ...
+just like koibl_io, but with a specific input or output port number, and
+you wouldn't need to switch on type."
+
+`koibl_io` carries one typed state block per output (and per input), laid
+out by its queue's kind, and a handle is a pointer to that block:
+
+```c
+typedef struct { int *buf; int count, bound; koibl_mpmc *q; } koibl_t2t_out;      // today's fields, per output
+typedef struct { int *slot; int pos, end; koibl_ring *r; } koibl_t2tdirect_out;    // writes in place
+typedef struct { /* ring, credits */ } koibl_c2c_out;
+
+typedef struct koibl_io {
+    ...
+    uint8_t out_kind[KOIBL_MAX_IO];
+    union { koibl_t2t_out t2t; koibl_t2tdirect_out direct; koibl_c2c_out c2c; } out[KOIBL_MAX_IO];
+} koibl_io;
+
+static inline koibl_t2tdirect_out *koibl_io_get_out_t2tdirect(koibl_io *io, int o) {
+    return io->out_kind[o] == KOIBL_Q_T2TDIRECT ? &io->out[o].direct : NULL;   // the only type check
+}
+static inline void koibl_t2tdirect_emit(koibl_t2tdirect_out *h, int v) {
+    if (h->pos == h->end) koibl__t2tdirect_more(h);   // out of line: commit, reserve, maybe wait
+    h->slot[h->pos++] = v;                            // the handle's type says which code runs
+}
+```
+
+- **No switch on kind in the loop:** the handle's C type picks the code;
+  the getter is the one check.
+- **It follows the stage between tiles with no refresh:** `io` is at the
+  same DMEM address on every tile, so `&io->out[o].direct` is the same
+  pointer everywhere, and the tile that resumes the stage has filled the
+  block for it. On the CPU runtime and `koibl_run_host`, `io` doesn't move.
+- **The generic `koibl_emit(io, o, v)` stays** for stages that take no
+  handle: a switch on `out_kind[o]`, or the common kind inline and the
+  rest out of line.
+
+### The rules for a handle
+
+1. **Its block holds only addresses that mean the same thing wherever the
+   stage runs:**
+   - local DMEM addresses of per-step state the worker fills on every tile
+     (`io`'s blocks, the output buffers);
+   - global addresses of one tile's memory ({01, y, x, byte},
+     bsg_manycore_arch.h:35-40), as the bridges' rings use;
+   - DRAM addresses.
+
+   Never a *local* address of memory that belongs to one tile (a ring in
+   "my" DMEM): after a move it names the new tile's memory.
+2. **The inline operations read through the handle's pointer.**
+3. **A stage copies a handle's fields** (`slot`, `pos`, `end`, ...) into
+   locals only in a loop that can't wait, and writes them back before
+   anything that can. The slow path (commit, reserve, wait) may move the
+   stage to another tile, whose worker refills the block; copies from
+   before describe the old tile. The handle pointer itself stays valid
+   across any number of waits.
+
+   ```c
+   koibl_t2tdirect_out *h = koibl_io_get_out_t2tdirect(io, 0);   // keep it as long as you like
+   int *slot = h->slot, pos = h->pos, end = h->end;              // copies of its fields
+   while (pos < end) slot[pos++] = next();                       // fine: nothing here waits
+   h->pos = pos;                                                 // write back before...
+   koibl_t2tdirect_emit(h, v);                                   // ...anything that can wait
+   ```
+
+### Costs to measure
+
+- `koibl_io` grows to its largest kind's block times `KOIBL_MAX_IO`, in
+  4 KB of DMEM shared with the tile's stack, the buffers and the stages'
+  local copies.
+- The worker fills a layout per kind on its hot path: new code where about
+  200 bytes cost 16 cycles a switch in M7 (bringup.md B31).
 
 ## Measuring
 
@@ -186,69 +312,14 @@ each way.
   [Typed handles](#typed-handles) answer this for stages that opt in: the
   host chooses, and a stage may look.
 - **R18-Q5. When does a typed handle stop being valid?** A blocking stage
-  that waits may go on on another tile, with another `koibl_io`: its output
-  buffers are in that tile's DMEM, and `koibl_stage_io()` exists because
-  `io` changes across a wait (koibl.h, "The running blocking stage's State
-  and koibl_io"). A handle taken before a wait may point into the old
-  tile's memory after it. Options:
-  - valid until the next wait: typed operations never wait (they report
-    "would wait" instead, as a `try_` form does), and the stage takes the
-    handle again after anything that can wait;
-  - waits go through the handle, which refreshes itself from
-    `koibl_stage_io()` when the stage goes on;
-  - a handle holds only what survives a move (the queue's DRAM address, its
-    kind) and finds the tile-local parts through the current `koibl_io` on
-    each slow path.
-
-  The choice decides the API's shape, so it comes before the first typed
-  kind. A debug build could catch a stale handle by checking a
-  generation counter that every wait bumps.
-
-  **Proposed answer** (*from user*, 2026-12-29: make the handle types "work
-  as handles themselves, that adjust depending on which tile they are
-  running on ... just like koibl_io, but with a specific input or output
-  port number, and you wouldn't need to switch on type"): a handle is a
-  pointer to one output's (or input's) typed state block inside
-  `koibl_io`:
-
-  ```c
-  typedef struct koibl_io {
-      ...
-      uint8_t out_kind[KOIBL_MAX_IO];
-      union { koibl_t2t_out t2t; koibl_t2tdirect_out direct; koibl_c2c_out c2c; } out[KOIBL_MAX_IO];
-  } koibl_io;
-  // the getter is the only type check; koibl_t2tdirect_emit(h, v) runs that kind's code alone
-  koibl_t2tdirect_out *koibl_io_get_out_t2tdirect(koibl_io *io, int o);
-  ```
-
-  - It moves with the stage for free: on the tiles `io` is a static at
-    the same DMEM address on every tile (koibl.h, "The step's koibl_io,
-    at the same DMEM address on every tile"), so `&io->out[o].direct` is
-    the same pointer everywhere, and the tile that resumes the stage has
-    filled the block for it. On the CPU runtime and `koibl_run_host`,
-    `io` is the stage instance's own (`s->co_io`) and doesn't move.
-  - The rules left:
-    - A handle's block holds only addresses that mean the same thing
-      wherever the stage runs: local DMEM addresses of per-step state the
-      worker fills on every tile (`io`'s blocks, the output buffers),
-      global addresses of one tile's memory ({01, y, x, byte},
-      bsg_manycore_arch.h:35-40), and DRAM addresses. Never a *local*
-      address of memory that belongs to one tile (a ring in "my" DMEM):
-      after a move it names the new tile's memory.
-    - The inline operations read through the handle's pointer.
-    - A stage copies a handle's fields (`slot`, `pos`, `end`, ...) into
-      locals only in a loop that can't wait, and writes them back before
-      anything that can, since the slow path (commit, reserve, wait) may
-      move it to another tile, whose worker refills the block. The handle
-      pointer itself stays valid across waits.
-  - The generic `koibl_emit(io, o, v)` stays, with the switch on
-    `out_kind[o]` (or the common kind inline and the rest out of line).
-  - Costs to measure: `koibl_io` grows to its largest kind times
-    `KOIBL_MAX_IO` in 4 KB of DMEM, and the worker fills a layout per kind
-    on its hot path.
-  - Tile-memory kinds (Q1, Q2) are covered for correctness: their ring
-    is named by global address, as the bridges' rings between cells are
-    today (`koibl_bridge_arena`; koibl.h, "bridges": send and recv run on
-    any tile of their cell). Their speed, local reads, needs the consumer
-    on the ring's own tile, which is pinning (R18-Q2); elsewhere its reads
-    are remote loads.
+  that waits may go on on another tile, with another `koibl_io` and its
+  buffers in that tile's DMEM. The options were: valid until the next wait
+  (typed operations never wait, and the stage takes the handle again); waits
+  go through the handle, which refreshes itself; or a handle holds only what
+  survives a move. **Proposed answer** (*from user*, 2026-12-29): the last,
+  with the handle as `koibl_io`'s typed block for one input or output;
+  `io`'s fixed DMEM address makes it follow the stage
+  ([Handles are koibl_io's per-output blocks](#handles-are-koibl_ios-per-output-blocks),
+  [The rules for a handle](#the-rules-for-a-handle)). Left to check when
+  building it: the costs above, and a debug build that catches a field
+  copy kept across a wait (a generation counter every wait bumps).
