@@ -40,10 +40,11 @@ while (($#)); do
         -o) OUT="$2"; shift 2 ;;
         -D*|-I*) DEFS+=("$1"); shift ;;
         -f*|-O*) FLAGS+=("$1"); shift ;;
-        --cpu|--x86) CPU=1; shift ;;     # --x86: its old name
+        --cpu) CPU=1; shift ;;
         --hb) HB=1; shift ;;
         --emit) EMIT=1; shift ;;
         --emit=*) EMIT=1; OUT="${1#--emit=}"; shift ;;
+        -*) echo "koiblcc: unknown option $1" >&2; exit 2 ;;
         *) SRC="$1"; shift ;;
     esac
 done

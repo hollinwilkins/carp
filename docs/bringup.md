@@ -1675,7 +1675,7 @@ platform."
   `NAME.koibl.host.c`; any C compiler then builds the CPU program from
   `NAME.koibl.host.c` and `koibl/koibl.c`.
 - **`--x86` is now `--cpu`** (and its program `NAME.cpu`, was `NAME.x86`),
-  since it builds for whatever host runs koiblcc. `--x86` is still accepted.
+  since it builds for whatever host runs koiblcc.
   Earlier entries keep the old name.
 - **Tests:** `koibl-cpu-test.sh` passes on x86 (SEEDS=2). The same ten
   programs, cross-built with `KOIBLCC_CC="aarch64-linux-gnu-gcc -static"`,
