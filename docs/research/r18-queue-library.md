@@ -203,3 +203,41 @@ each way.
   The choice decides the API's shape, so it comes before the first typed
   kind. A debug build could catch a stale handle by checking a
   generation counter that every wait bumps.
+
+  **Proposed answer** (*from user*, 2026-12-29: make the handle types "work
+  as handles themselves, that adjust depending on which tile they are
+  running on ... just like koibl_io, but with a specific input or output
+  port number, and you wouldn't need to switch on type"): a handle is a
+  pointer to one output's (or input's) typed state block inside
+  `koibl_io`:
+
+  ```c
+  typedef struct koibl_io {
+      ...
+      uint8_t out_kind[KOIBL_MAX_IO];
+      union { koibl_t2t_out t2t; koibl_t2tdirect_out direct; koibl_c2c_out c2c; } out[KOIBL_MAX_IO];
+  } koibl_io;
+  // the getter is the only type check; koibl_t2tdirect_emit(h, v) runs that kind's code alone
+  koibl_t2tdirect_out *koibl_io_get_out_t2tdirect(koibl_io *io, int o);
+  ```
+
+  - It moves with the stage for free: on the tiles `io` is a static at
+    the same DMEM address on every tile (koibl.h, "The step's koibl_io,
+    at the same DMEM address on every tile"), so `&io->out[o].direct` is
+    the same pointer everywhere, and the tile that resumes the stage has
+    filled the block for it. On the CPU runtime and `koibl_run_host`,
+    `io` is the stage instance's own (`s->co_io`) and doesn't move.
+  - The rules left: a handle holds nothing but location-independent
+    things (local DMEM addresses, the queue's DRAM address, its kind,
+    never another tile's global address); the inline operations read
+    through the pointer; a stage keeps a handle's fields in locals only
+    in a loop that can't wait, since the slow path (commit, reserve,
+    wait) may move it to another tile.
+  - The generic `koibl_emit(io, o, v)` stays, with the switch on
+    `out_kind[o]` (or the common kind inline and the rest out of line).
+  - Costs to measure: `koibl_io` grows to its largest kind times
+    `KOIBL_MAX_IO` in 4 KB of DMEM, and the worker fills a layout per kind
+    on its hot path.
+  - Not covered: a tile-memory kind (Q1, Q2) whose ring lives in one
+    tile's DMEM needs that tile's global address, so its consumer must be
+    pinned there (R18-Q2).
