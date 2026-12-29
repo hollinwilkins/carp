@@ -1,0 +1,85 @@
+# Milestone 8: koiblcc builds the tile program on its own
+
+Status: **in progress** (started 2026-12-29). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+
+## Contents
+
+- [1. Goal](#1-goal)
+- [2. Decisions this milestone starts from](#2-decisions-this-milestone-starts-from)
+- [3. Phases and results](#3-phases-and-results)
+- [4. Design](#4-design)
+- [5. Measurements](#5-measurements)
+- [6. Open questions](#6-open-questions)
+
+## 1. Goal
+
+*From user* (2026-12-29):
+- "Not drive the HammerBlade manycore from BlackParrot by default. `koiblcc` should not be specialized for BlackParrot. If we want to run code on BlackParrot, we should use `koiblcc --emit` and the specialized BlackParrot toolchain to finish compilation."
+- "If the library for HammerBlade is small, we should include it in `koiblcc` so it has no external dependencies."
+- "Let's use the HammerBlade toolchain for compiling HammerBlade stages" (after an experiment with LLVM's RISC-V backend, below).
+- On the host/tile interface: "Definitely give mailboxes a fixed address. Give the host the ability to size the stack heap for stages, with a sensible default. Allow stages to allocate their own space in the stack heap based on their known fixed-size requirements." Then: "At setup."
+- On defaults: a plain `koiblcc foo.c` builds the tile program only; `--cpu` stays the opt-in for the CPU runtime's program.
+
+Until M7, `koiblcc foo.c` built two programs, the tiles' and BlackParrot's, and the BlackParrot build depended on the tile build twice: `mbox.h` (the tiles' mailbox address, read from the tile ELF) and `stacks.c` (each blocking stage's stack size, from the tile compile). The tile program came from bsg_manycore's spmd makefiles through `bench/manycore/common/bench.mk`, so koiblcc needed the zynq-parrot checkout as well as its toolchain.
+
+After M8:
+- `koiblcc foo.c` builds the tile program with the HammerBlade toolchain (`riscv32-unknown-elf-dramfs-gcc`) and the bsg_manycore pieces vendored in `dependencies/bsg_manycore`, and writes the plugin's sources. No zynq-parrot checkout is read, only its installed toolchain.
+- No host build depends on a tile build. The mailbox is at a fixed address; the tiles size their coroutine stacks themselves at setup, from a table linked into the tile program, in a region the host sizes.
+- BlackParrot is one host among others: `scripts/hb-bench.sh` compiles `foo.koibl.host.c` with BlackParrot's toolchain.
+
+## 2. Decisions this milestone starts from
+
+- **The HammerBlade GCC, not LLVM, for tile code** (*from user*). An LLVM 21 build of prefix-sum's tile program linked with `ld.lld` (after giving the generated linker script explicit memory regions, which lld needs) and was 30% larger in text (11,968 bytes against 9,160 in functions; `koibl_worker` 1,668 against 1,492). With a 4 KB I-cache whose hot set is placement-sensitive (M7), that would need its own measurement campaign. The toolchain choice stays as it was.
+- **Vendor only what the tile build reads** (*from user*: "this is the pattern"). clang's dependency output on every tile compile (koibl.c's three parts, a dev.c, the library, crt.S) lists nine bsg_manycore files. bsg_printf.c is not referenced by koibl, so it isn't linked.
+- **koiblcc owns its linker script**, `koibl/driver/koibl-tile.ld`: bsg_manycore's generator output for the board's parameters, plus the mailbox's fixed place. The generator itself isn't vendored: its parameters are fixed for this machine.
+- **Stacks are assigned at setup** (*from user*), by tile 0, before any stage runs, so a heap that is too small fails the run at launch with the bytes needed.
+
+## 3. Phases and results
+
+| Phase | What | Status |
+|---|---|---|
+| P1 | Vendor bsg_manycore's tile pieces; koiblcc builds the tile program itself (no bench.mk) | |
+| P2 | The mailbox at a fixed address; the stack table in the tile program; stacks assigned by tile 0's setup from a host-sized stack heap | |
+| P3 | BlackParrot out of koiblcc: hb-bench.sh builds it from `foo.koibl.host.c` | |
+| P4 | Tests: x86, the board (against M7), one multi-cell simulation | |
+| P5 | Docs | |
+
+## 4. Design
+
+### 4.1 The tile build
+
+koiblcc runs the HammerBlade GCC directly, with the flags the spmd makefiles used (`make print-opts` in M7, `bsg_manycore/software/mk/Makefile.builddefs:86-101`) and the board machine's values (`bsg_replicant/machines/pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel/Makefile.machine.include`), in the same order, so the code is the same as M7's. Objects, in link order: `koibl_worker.o`, `foo.koibl.dev.o`, `koibl_main.o`, `koibl_bridge.o`, the stack table, then the library archive (`bsg_tile_config_vars.o`, `bsg_set_tile_x_y.o`), newlib (`-lc -lm -lgcc`) and `crt.o`, as `bench.mk` linked them.
+
+The toolchain is `$ZP_DIR/install/bin` (scripts/env.sh), or `KOIBL_HB_BIN`.
+
+### 4.2 The mailbox
+
+`koibl_mbox` goes in its own section, `.dmem.koibl_mbox`, which the linker script places after crt.S's interrupt table (8 bytes, `_interrupt_arr`, padded to 0x10): address `KOIBL_MBOX_ADDR` (0x10) in every tile's DMEM. The script asserts that the table fits under 0x10 and that `koibl_mbox` is at 0x10. A host writes the descriptor and the go word there without knowing the tile build. Hand-written BlackParrot tests (tests/*/bp) keep their `mbox.h` from the ELF.
+
+### 4.3 Stacks
+
+- `koibl-stack.py` writes `koibl__kind_stack[]` (bytes per stage kind) before the link, and it is linked into the tile program. It runs again after the link for the DMEM report.
+- `koibl_run_opts.stack_heap` (bytes, 0: `KOIBL_STACK_HEAP_DEFAULT`, 1 MB) sizes a region the host allocates when the graph has blocking stages: one per cell, in that cell's DRAM. The descriptor carries its address and size.
+- Tile 0's setup walks the stages as before; for each blocking stage it picks the mode (DMEM when the need fits `KOIBL_CORO_DMEM`, else DRAM, as `koibl__coro_plan` did on the host) and takes the bytes from the heap, 128-aligned. If the heap is short, setup writes the total needed into the descriptor and returns `KOIBL_ERR_STACKS`; the host reports both numbers.
+- The host still allocates each blocking stage's 32-byte `koibl_coro` record and fills in its State; the tile fills in stack, bytes and mode.
+- `KOIBL_DESC_MAGIC` changes, so a host and a tile program from different versions fail at setup instead of misreading the descriptor.
+
+### 4.4 Outputs
+
+| Command | Writes |
+|---|---|
+| `koiblcc foo.c` | `foo.koibl.dev.c`, `foo.koibl.host.c`, `tile/main.riscv`, `stack.txt` |
+| `koiblcc foo.c --cpu` | the same, and `foo.cpu` |
+| `koiblcc foo.c --emit[=DIR]` | `foo.koibl.dev.c`, `foo.koibl.host.c` only |
+| `koiblcc foo.c --hb` | the bsg_replicant example directory (unchanged) |
+
+A host finishes with its own toolchain: `cc foo.koibl.host.c koibl/koibl.c` (the CPU runtime), or BlackParrot's `riscv64-unknown-elf-gcc --specs=dramfs.specs --specs=perch.specs foo.koibl.host.c koibl/koibl.c` (scripts/hb-bench.sh).
+
+## 5. Measurements
+
+To come (P4).
+
+## 6. Open questions
+
+- **M8-Q1.** `koibl-stack.py` reads only the number from each `.su` line, not GCC's `static`/`dynamic` qualifier, and counts library functions (no `.su`) as 0. The plugin should reject VLAs and `alloca` in device code, and the tool should bound library calls.
+- **M8-Q2.** `--hb` still builds its tiles through bsg_replicant's makefiles, without the stack table (stages get the 8 KB default).
