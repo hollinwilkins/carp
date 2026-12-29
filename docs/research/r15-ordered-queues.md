@@ -29,7 +29,7 @@
 - [Prior work](#prior-work)
 - [kvg2 on ordered queues](#kvg2-on-ordered-queues)
 - [Across cells](#across-cells)
-- [Parallel scans: three to benchmark](#parallel-scans-three-to-benchmark)
+- [Parallel scans: four to benchmark](#parallel-scans-four-to-benchmark)
 - [Plan](#plan)
 - [Open questions](#open-questions)
 
@@ -197,7 +197,7 @@ Atomics never cross a cell: a tile's DRAM addresses reach only its own cell, and
 
 With one producer cell (kvg2's `KVG_SPREAD`: geoms in cell 0, bands in cells 1-3) no split is needed: every ticket is dynamic in cell 0, the order stages live in cell 0, and their output queues are bridged to the bands like any other cross-cell queue. That is what plan step 3 builds.
 
-## Parallel scans: three to benchmark
+## Parallel scans: four to benchmark
 
 A monoid join has one owner, so one tile at a time does every insert and
 release. The producers already compute the values in parallel; the owner
@@ -208,7 +208,7 @@ ticket outweighs a producer's work (R15-Q3).
 
 *From user* (2026-12-29): "I think 1 and 2 would be good implementations to
 benchmark against each other, in addition to the existing implementation."
-The three:
+The three for a monoid join, then a fourth for concatenation:
 
 | | Name | How | Serial part | Order of results |
 |---|---|---|---|---|
@@ -241,18 +241,45 @@ it. Per-curve flattening does the first part already (B28). Its release
 still adds the line-count prefix to the records in the owner, which R
 moves into the propagate stage.
 
+**W, scan the lengths, then write in place** (*from user*, 2026-12-29:
+"option 4 would be good to add to the benchmark"). For concatenation, when
+the output is a buffer rather than a stream. The ordered join
+(`koibl_cjoin`) has one owner read every chunk, in order. W instead scans
+only the segments' lengths, a monoid, by J, R or L. Each producer then
+writes its records straight to its offset in the output, in parallel, and
+no record passes through the owner.
+- **The length must be known before writing.** For koivg it isn't (tiles
+  per draw are found by the walk), so W has two forms to measure:
+  - **W2, two passes:** count, then write once the offset is known. The
+    work is done twice.
+  - **W1, one pass and a copy:** write into the producer's own scratch,
+    then copy to the offset. A copy of every record, by many tiles at once.
+- **The head still streams if the consumer watches the scan:** everything
+  below the scan's complete prefix is written, or will be once its
+  producer's copy ends, so a done count per ticket says how far the
+  consumer may read.
+- **The output is bounded by the whole result, not by the pool.** The
+  join's pool bounds records in flight to *P* chunks; W's buffer holds
+  every record, so it fits results the host can size before the run.
+
 **What to measure.** A koibl graph benchmark: an exclusive scan of *N*
 values in DRAM into an output array, checked against a sequential scan, in
-three graphs, one per variant. Swept:
+three graphs, J, R and L. For W, a second benchmark: an ordered
+concatenation of variable-length segments (some empty, some long) into an
+output array, checked against a sequential concatenation, with the ordered
+join against W1 and W2 (each with its best length scan). Swept:
 - block size *K*: 1, 16, 256 (J's *K* = 1 is today's prefix-sum example);
 - producers: 1 up to the workers in the cell;
 - work per item, even and uneven (a few items 100 times slower), because
   L's walks wait when tickets finish out of order and J's don't;
+- segment lengths, for W: their spread, and the fraction that are empty;
 - the monoid: a 32-bit add, and a wider one with a costlier combine (an
   affine map, or kvg2's path monoid).
 
-Report cycles per element, the owner's share of busy cycles (J, R), the
-walk length and its DRAM loads (L), and each variant's code size. Run on
+Report cycles per element (per record for W), the owner's share of busy
+cycles (J, R, the ordered join), the walk length and its DRAM loads (L),
+the memory each needs (W's buffer against the join's pool), and each
+variant's code size. Run on
 the CPU runtime for correctness, then the simulator for cycles, one run at
 a time. The raw `scan_lookback` (B9) is the floor for L without koibl's
 stage costs.
@@ -281,4 +308,4 @@ What was built differs from the plan in small ways:
 | R15-Q3 | Is an insert on the band's time (option A) cheap enough, or does it need its own stage (B)? | Plan steps 1-2 |
 | R15-Q4 | Across cells: per-cell joins plus a merge, or a reserve per sending cell in one join? Static ticket split, or a ticket bridge? | Plan step 3 |
 | R15-Q5 | Per-curve flattening: does the path-monoid scan plus line-count scan beat per-path flattening once geoms balance by cost? | Answered (B28): yes on uneven paths, 9–10% with 3–4 geoms at K = 16; +2% with one geom; no change when paths fit one block |
-| R15-Q6 | Which scan is fastest, and where: the join (J), reduce-scan-propagate (R) or decoupled look-back (L), by block size, producers, unevenness and monoid? | [Parallel scans](#parallel-scans-three-to-benchmark) |
+| R15-Q6 | Which scan is fastest, and where: the join (J), reduce-scan-propagate (R) or decoupled look-back (L), by block size, producers, unevenness and monoid? And for concatenation, the ordered join or writing in place after a length scan (W1, W2)? | [Parallel scans](#parallel-scans-four-to-benchmark) |
