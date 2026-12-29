@@ -227,17 +227,28 @@ each way.
     the same pointer everywhere, and the tile that resumes the stage has
     filled the block for it. On the CPU runtime and `koibl_run_host`,
     `io` is the stage instance's own (`s->co_io`) and doesn't move.
-  - The rules left: a handle holds nothing but location-independent
-    things (local DMEM addresses, the queue's DRAM address, its kind,
-    never another tile's global address); the inline operations read
-    through the pointer; a stage keeps a handle's fields in locals only
-    in a loop that can't wait, since the slow path (commit, reserve,
-    wait) may move it to another tile.
+  - The rules left:
+    - A handle's block holds only addresses that mean the same thing
+      wherever the stage runs: local DMEM addresses of per-step state the
+      worker fills on every tile (`io`'s blocks, the output buffers),
+      global addresses of one tile's memory ({01, y, x, byte},
+      bsg_manycore_arch.h:35-40), and DRAM addresses. Never a *local*
+      address of memory that belongs to one tile (a ring in "my" DMEM):
+      after a move it names the new tile's memory.
+    - The inline operations read through the handle's pointer.
+    - A stage copies a handle's fields (`slot`, `pos`, `end`, ...) into
+      locals only in a loop that can't wait, and writes them back before
+      anything that can, since the slow path (commit, reserve, wait) may
+      move it to another tile, whose worker refills the block. The handle
+      pointer itself stays valid across waits.
   - The generic `koibl_emit(io, o, v)` stays, with the switch on
     `out_kind[o]` (or the common kind inline and the rest out of line).
   - Costs to measure: `koibl_io` grows to its largest kind times
     `KOIBL_MAX_IO` in 4 KB of DMEM, and the worker fills a layout per kind
     on its hot path.
-  - Not covered: a tile-memory kind (Q1, Q2) whose ring lives in one
-    tile's DMEM needs that tile's global address, so its consumer must be
-    pinned there (R18-Q2).
+  - Tile-memory kinds (Q1, Q2) are covered for correctness: their ring
+    is named by global address, as the bridges' rings between cells are
+    today (`koibl_bridge_arena`; koibl.h, "bridges": send and recv run on
+    any tile of their cell). Their speed, local reads, needs the consumer
+    on the ring's own tile, which is pinning (R18-Q2); elsewhere its reads
+    are remote loads.
