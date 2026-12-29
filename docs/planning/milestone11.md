@@ -1,6 +1,6 @@
 # Milestone 11: explicit io types, typed handles over queue kinds
 
-Status: **in progress** (P1, P2 done), after M10, last of M12, M13, M10, M11 (*from user*, 2026-12-29). Runs "across cells" are on M13's two-cell bitstream, not the simulator (*from user*, 2026-12-29: "Don't bother with hardware simulation tests anymore"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **in progress** (P1-P3 done), after M10, last of M12, M13, M10, M11 (*from user*, 2026-12-29). Runs "across cells" are on M13's two-cell bitstream, not the simulator (*from user*, 2026-12-29: "Don't bother with hardware simulation tests anymore"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -57,7 +57,7 @@ Done when:
 |---|---|---|
 | P1 | `koibl_io` restructured into `out_kind[]`, `in_kind[]` and per-kind blocks, `mpmc` only, on the tiles and the hosts; no regression | Done: blocks on the tiles (the host's `koibl_io` is opaque, so its blocks wait for P4); every output block starts with `koibl_out_head`. Board: switch and g1 unchanged, yield +2.0% |
 | P2 | `spsc`: the bridge ring as a kind; send and recv as ordinary stages over it (`mpmc` in, `spsc` out; `spsc` in, `mpmc` out) | Done ([4.7](#47-p2-as-built)): send and recv are one step, `koibl__copy`; bridges as fast as P1's or faster (g1 across cells −6%, kvg and kvg2 within 1%) |
-| P3 | The host leaves out send and recv for single-instance producers and consumers | |
+| P3 | The host leaves out send and recv for single-instance producers and consumers | Done ([4.8](#48-p3-as-built)): send goes for every single-instance producer; recv goes only where the ring holds the queue's capacity. kvg2 across cells −2.4% with 57% fewer steps, the rest within noise |
 | P4 | Host queues: the host rings as `spsc`, or `host_spsc` | |
 | P5 | R18-Q1: a microbenchmark of in-place emits against the buffer and copy, by record length; `spmc` if it pays | |
 | P6 | The debug check (a generation counter every wait bumps) | |
@@ -119,6 +119,13 @@ Where it differs from 4.1 and 4.2 (*from Claude*):
 - **The scan polls the ring itself**: a stage with an `spsc` input is ready when the tail word (a remote load, which also carries the close) is past its position. One with an `spsc` output has room when its last read of the head leaves a frame's worth, and otherwise it reads the head again. The bridges no longer use `KOIBL__WAIT_WORD`.
 - **The I-cache decided the code's shape.** Every `spsc` path is out of line, but the tests stay in the shared step: a cold copy of the step for stages with an `spsc` port made g1 across cells 20% slower. Moving the worker's stage-cache setup out of line moved the stage code onto other sets and made g1 14% slower. The shape kept, with tests inline in `has_work`, `has_room` and `try_step`, has `koibl_worker` at 0x688 bytes against P1's 0x5e4.
 
+### 4.8 P3 as built
+
+- **A producer that is the only instance in its cell** gets the ring as its output: its frames are its commits (at most its bound), and `q_p` and send go. This is neutral or better on every program measured. It is the M11-Q3 case: g1, kvg and kvg2 don't stop more often (kvg and kvg2's draws and geoms each write their own queues).
+- **A consumer that is its queue's only instance, fed by one ring and nothing else,** reads the ring only if the ring's size is at least the queue's capacity (`koibl_queue_new`'s `cap`). Otherwise recv stays and moves the ring into `q`. With no such test, kvg across cells took 15% longer and kvg2 8% longer: their 256-item queues were replaced by rings of 120 and 248 words, and a draw blocked on one full ring starves the other bands. That is the 4.5 spill's job; until it exists, the capacity the program asked for is kept by keeping `q`. Unrolling the consumer's remote loads (four in flight) changed nothing, which rules out load latency.
+- `q` stays allocated, unused, for a consumer that reads the ring, so `koibl_queue_hwm` reads 0 there.
+- `-DKOIBL_BRIDGE_DIRECT` (host) forces it: 0 is P2's bridges, 1 producers only, 2 consumers only, 3 (the default) both, under the rule above. Every program passes at 0 to 3.
+
 ### 4.6 The debug check (P6)
 
 Under `KOIBL_DEBUG_HANDLES`, every block has a generation word that every wait increments, and the inline operations take the generation read when the stage copied the fields; a mismatch traps with the stage and output. The release build has neither.
@@ -139,6 +146,17 @@ P2, on manycore2c (one cell unless "across cells"), each run against the P1 head
 | kvg2 across cells, ordered | 23,855,596 | 23,964,201 | +0.5% |
 
 Switch is the one loss, and it is placement. The hot runtime (`koibl__coro_switch` to `koibl__try_pop`, about 3.5 KB) and a program's stage code don't fit the 4 KB I-cache together, so stage code always shares sets with some runtime function. In P1 switch's stage shared them with `koibl__commit`, which switch never calls; in P2 it shares them with `koibl__coro_step`, which every switch runs. Layouts that moved it back (`koibl_pop_n`, `koibl_pop_any` and `koibl__emit_wait` out of line) cost g1 10-14%.
+
+P3, on manycore2c across cells, against the same build with `-DKOIBL_BRIDGE_DIRECT=0` (P2's bridges); logs `logs/m11-p3-*.txt`:
+
+| Program | bridges | direct producers (1) | direct consumers (2, no capacity test) | both, capacity test (3, default) |
+|---|---|---|---|---|
+| g1_koibl, w=4 | 128.62 | 128.71 | 126.10 | 129.28 |
+| kvg (D=2, F=3) | 42,316,940 | 42,587,855 | 45,363,810 | 42,633,540 |
+| kvg2 (G=2, F=3) | 23,840,122 | 23,642,453 | 26,529,673 | 23,273,367 (steps 903 → 390) |
+| kvg2, ordered | 23,834,457 | 23,945,688 | 24,173,037 | 23,781,352 |
+
+g1 across cells varies ±3% from run to run with any setting (three runs each of 0 and 3: 125.4-131.5 and 128.3-133.4), so its column shows no difference. hostq across cells is the same in every column (its host queues aren't bridges).
 
 Still to come (P7): `koibl_io`'s size (largest block times `KOIBL_MAX_IO`, in 4 KB of DMEM) against M9's; the worker's fill cost and `koibl_worker`'s size; the programs' cycles against M9 with every queue `mpmc`; the bridges as `spsc` stages against M9's; cross-cell programs with send and recv left out; then with `spmc` chosen, against the same programs with it forced off.
 

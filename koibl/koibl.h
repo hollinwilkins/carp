@@ -230,6 +230,9 @@ typedef struct {
 #define KOIBL_HOST_RING_WORDS 1024  // a host queue's ring in DRAM (milestone7.md 4.2)
 #endif
 #define KOIBL_BRIDGE_MAX_BATCH 64   // q_p's largest capacity: a frame is at most this many items
+#ifndef KOIBL_BRIDGE_DIRECT
+#define KOIBL_BRIDGE_DIRECT 3       // a single-instance producer (1) or consumer (2) uses the ring itself (no send or recv, milestone11.md P3)
+#endif
 #ifndef KOIBL_BRIDGE_QP_CAP
 #define KOIBL_BRIDGE_QP_CAP 0       // q_p's capacity, a power of two; 0: KOIBL_BRIDGE_MAX_BATCH if the cell's rings have room, else less (hb_layout)
 #endif
@@ -1544,9 +1547,23 @@ static KOIBL__COLD int spsc_pop(koibl_spsc *c, int *out, int max) {
         }
         uint32_t at = sl + 1u + k;
         if (at >= R_DATA + size) at -= size;
-        for (int j = 0; j < take; j++) {
-            out[n + j] = *ring_word(c->ring, at);
-            if (++at == R_DATA + size) at = R_DATA;
+        int *o = out + n;
+        for (int left = take; left > 0;) {
+            // the words up to the ring's end, four loads in flight at a time
+            // (remote loads: their round trips overlap)
+            int run = (int)(R_DATA + size - at);
+            if (run > left) run = left;
+            const volatile int *src = ring_word(c->ring, at);
+            int j = 0;
+            for (; j + 4 <= run; j += 4) {
+                const int v0 = src[j], v1 = src[j + 1], v2 = src[j + 2], v3 = src[j + 3];
+                o[j] = v0; o[j + 1] = v1; o[j + 2] = v2; o[j + 3] = v3;
+            }
+            for (; j < run; j++) o[j] = src[j];
+            o += run;
+            left -= run;
+            at += (uint32_t)run;
+            if (at == R_DATA + size) at = R_DATA;
         }
         n += take;
         k += (uint32_t)take;
@@ -4756,12 +4773,15 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     memset(pc, 0, sizeof pc);
     memset(mb, 0, sizeof mb);
     for (int q = 0; q < g->n_queues; q++) qcell[q] = -1;
+    int ncons[KOIBL_MAX_QUEUES] = { 0 }, cmpmc[KOIBL_MAX_QUEUES] = { 0 };   // consumers; one needs mpmc (koibl__send)
     for (int i = 0; i < g->n_stages; i++) {
         koibl_stage *s = &g->stages[i];
         if (s->cell >= n_cells) return run_fail(g, "koibl_run: a stage is placed in a cell this machine lacks");
         used[s->cell] = 1;
         for (int j = 0; j < s->n_in; j++) {
             int q = s->in[j]->idx;
+            ncons[q]++;
+            if ((uint32_t)s->kind == KOIBL_KIND_SEND) cmpmc[q] = 1;
             if (qcell[q] >= 0 && qcell[q] != s->cell) return run_fail(g, "koibl_run: a queue's consumers are in different cells");
             qcell[q] = s->cell;
         }
@@ -4780,50 +4800,64 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     for (int c = 0; c < n_cells; c++)
         if (used[c]) (void)cell(c);             // its heap, made on first use
 
-    // The queue table: the graph's queues, then one q_p per (bridged queue, producer cell).
+    // The queue table: the graph's queues, then per (bridged queue, producer
+    // cell) its spsc ring and, unless the producer writes the ring itself, q_p.
     static vqueue vq[KOIBL_MAX_QUEUES];
     static vstage vs[MAX_CELLS][KOIBL_MAX_STAGES];
     int nvq = g->n_queues, nvs[MAX_CELLS] = { 0 };
-    // each cell's rings: the spsc queue, q_p, its producers' largest bound, send
+    // each cell's rings: the spsc queue, q_p (-1: none), its producers'
+    // largest bound, send (0: none)
     int rq[MAX_CELLS][KOIBL_MAX_QUEUES], rqp[MAX_CELLS][KOIBL_MAX_QUEUES], rmb[MAX_CELLS][KOIBL_MAX_QUEUES], nr[MAX_CELLS] = { 0 };
     vstage *rsend[MAX_CELLS][KOIBL_MAX_QUEUES];
-    int remap[KOIBL_MAX_QUEUES][MAX_CELLS];
+    int remap[KOIBL_MAX_QUEUES][MAX_CELLS], inmap[KOIBL_MAX_QUEUES];   // what a producer in cell p, and the consumers, use for q
     vstage recv_list[MAX_CELLS][KOIBL_MAX_STAGES];
     int nrecv[MAX_CELLS] = { 0 };
+    int bq[KOIBL_MAX_QUEUES], bqb[KOIBL_MAX_QUEUES], nbq = 0, dcons_ok[KOIBL_MAX_QUEUES];   // each ring: its queue; may its consumer read it
     for (int q = 0; q < g->n_queues; q++) {
         koibl_queue *cq = &g->queues[q];
-        int C = qcell[q] < 0 ? 0 : qcell[q], producers = pc[q][C];
+        int C = qcell[q] < 0 ? 0 : qcell[q], producers = pc[q][C], pcells = 0;   // producers: recvs add theirs (below)
+        inmap[q] = q;
+        for (int p = 0; p < n_cells; p++) pcells += p != C && pc[q][p];
+        // P3: one consumer instance, and one ring is all that feeds q: the
+        // consumer may read the ring (below, once the rings have their sizes)
+        dcons_ok[q] = (KOIBL_BRIDGE_DIRECT & 2) && ncons[q] == 1 && !cmpmc[q] && !pc[q][C] && pcells == 1;
         for (int p = 0; p < n_cells; p++) {
             remap[q][p] = q;
             if (p == C || !pc[q][p]) continue;
+            // one producer instance in p: it writes the ring
+            const int dprod = (KOIBL_BRIDGE_DIRECT & 1) && pc[q][p] == 1;
             if (opts.bulk) return run_fail(g, "koibl_run: bulk mode can't run queues between cells");
-            if (cq->cap < (int)KOIBL_BRIDGE_MAX_BATCH) return run_fail(g, "koibl_run: a queue between cells needs a capacity of at least KOIBL_BRIDGE_MAX_BATCH");
-            if (nvq + 2 > KOIBL_MAX_QUEUES) return run_fail(g, "koibl_run: too many queues with the bridges' added");
-            if (nvs[p] == KOIBL_MAX_STAGES || nrecv[C] == KOIBL_MAX_STAGES) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
-            int qp = nvq++, qb = nvq++;
-            vq[qp] = (vqueue){ 0, 0, (uint32_t)pc[q][p], p, 0, -1, 0 };   // cap: the ring's frame bound (below)
+            if (nvq + 2 - dprod > KOIBL_MAX_QUEUES) return run_fail(g, "koibl_run: too many queues with the bridges' added");
+            if (nvs[p] == KOIBL_MAX_STAGES) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
+            int qb = nvq++, qp = -1;
             vq[qb] = (vqueue){ 0, 0, 1, p, 0, C, 0 };
-            remap[q][p] = qp;
-            producers++;
-            vstage *sv = &vs[p][nvs[p]++];
-            *sv = (vstage){ .d = { .kind = KOIBL_KIND_COPY, .n_in = 1, .in = { (uint32_t)qp },
-                                   .n_out = 1, .out = { (uint32_t)qb } } };
+            vstage *sv = 0;
+            if (dprod) {
+                remap[q][p] = qb;
+            } else {
+                qp = nvq++;
+                vq[qp] = (vqueue){ 0, 0, (uint32_t)pc[q][p], p, 0, -1, 0 };   // cap: the ring's frame bound (below)
+                remap[q][p] = qp;
+                sv = &vs[p][nvs[p]++];
+                *sv = (vstage){ .d = { .kind = KOIBL_KIND_COPY, .n_in = 1, .in = { (uint32_t)qp },
+                                       .n_out = 1, .out = { (uint32_t)qb } } };
+            }
             rq[C][nr[C]] = qb;
             rqp[C][nr[C]] = qp;
             rmb[C][nr[C]] = mb[q][p];
             rsend[C][nr[C]++] = sv;
-            vstage *rv = &recv_list[C][nrecv[C]++];
-            *rv = (vstage){ .d = { .kind = KOIBL_KIND_COPY, .n_in = 1, .in = { (uint32_t)qb },
-                                   .n_out = 1, .out = { (uint32_t)q }, .bound = { KOIBL_BRIDGE_MAX_BATCH } } };
+            bq[nbq] = q;
+            bqb[nbq++] = qb;
             used[C] = used[p] = 1;
         }
         vq[q] = (vqueue){ 0, (uint32_t)cq->cap, (uint32_t)producers, C, 0, -1, 0 };
     }
-    // Each ring's frame bound B, which is q_p's capacity (a power of two,
-    // koibl_mpmc) and send's bound: KOIBL_BRIDGE_MAX_BATCH (g1_koibl across
-    // cells: 126 cycles an item, against 197 with 16, milestone11.md 5) if
-    // the cell's rings have room for such frames, else the producers'
-    // largest bound, rounded up to a power of two.
+    // Each ring's frame bound B. Written by its producer: that producer's
+    // bound. Written by send: q_p's capacity (a power of two, koibl_mpmc) and
+    // send's bound, KOIBL_BRIDGE_MAX_BATCH (g1_koibl across cells: 126 cycles
+    // an item, against 197 with 16, milestone11.md 5) if the cell's rings
+    // have room for such frames, else the producers' largest bound, rounded
+    // up to a power of two.
     for (int c = 0; c < n_cells; c++) {
         uint32_t ring[KOIBL_MAX_QUEUES], size[KOIBL_MAX_QUEUES];
         int B[KOIBL_MAX_QUEUES], fit = 0;
@@ -4831,7 +4865,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
             for (int r = 0; r < nr[c]; r++) {
                 int b = 1;
                 while (b < rmb[c][r]) b *= 2;
-                B[r] = KOIBL_BRIDGE_QP_CAP ? KOIBL_BRIDGE_QP_CAP : level == 0 ? (int)KOIBL_BRIDGE_MAX_BATCH : b;
+                B[r] = !rsend[c][r] ? rmb[c][r] : KOIBL_BRIDGE_QP_CAP ? KOIBL_BRIDGE_QP_CAP : level == 0 ? (int)KOIBL_BRIDGE_MAX_BATCH : b;
             }
             fit = rings_layout(c, nr[c], B, ring, size);
         }
@@ -4839,9 +4873,25 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         for (int r = 0; r < nr[c]; r++) {
             vq[rq[c][r]].ring = ring[r];
             vq[rq[c][r]].cap = size[r];
+            if (!rsend[c][r]) continue;
             vq[rqp[c][r]].cap = (uint32_t)B[r];
             rsend[c][r]->d.bound[0] = (uint32_t)B[r];
         }
+    }
+    // Each ring's consumer side: the consumer reads the ring if it may and
+    // the ring holds the capacity the program asked for (koibl_queue_new's
+    // cap; q itself stays, unused, for koibl_queue_hwm), else recv moves it
+    // into q. (kvg across cells, with rings smaller than its queues, took
+    // 7-11% longer without recv: the queues' room went.)
+    for (int k = 0; k < nbq; k++) {
+        const int q = bq[k], qb = bqb[k], C = vq[q].cell;
+        if (dcons_ok[q] && vq[qb].cap >= (uint32_t)g->queues[q].cap) { inmap[q] = qb; continue; }
+        if (g->queues[q].cap < (int)KOIBL_BRIDGE_MAX_BATCH) return run_fail(g, "koibl_run: a queue between cells needs a capacity of at least KOIBL_BRIDGE_MAX_BATCH");
+        if (nrecv[C] == KOIBL_MAX_STAGES) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
+        vq[q].producers++;
+        vstage *rv = &recv_list[C][nrecv[C]++];
+        *rv = (vstage){ .d = { .kind = KOIBL_KIND_COPY, .n_in = 1, .in = { (uint32_t)qb },
+                               .n_out = 1, .out = { (uint32_t)q }, .bound = { KOIBL_BRIDGE_MAX_BATCH } } };
     }
     // The graph's stages, then the recvs, per cell.
     for (int i = 0; i < g->n_stages; i++) {
@@ -4852,7 +4902,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         *v = (vstage){ .d = { .kind = (uint32_t)s->kind, .n_in = (uint32_t)s->n_in, .n_out = (uint32_t)s->n_out,
                               .batch = (uint32_t)s->batch },
                        .state_bytes = s->state_bytes, .init = s->init, .src = s };
-        for (int j = 0; j < s->n_in; j++) v->d.in[j] = (uint32_t)s->in[j]->idx;
+        for (int j = 0; j < s->n_in; j++) v->d.in[j] = (uint32_t)inmap[s->in[j]->idx];
         for (int j = 0; j < s->n_out; j++) {
             v->d.out[j] = (uint32_t)remap[s->out[j]->idx][c];
             v->d.bound[j] = (uint32_t)s->bound[j];
