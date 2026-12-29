@@ -13,7 +13,7 @@
 // The host checks out against a sequential concatenation. Knobs: -DVARIANT=
 // 'C'|'1'|'2', -DSEGS (tickets), -DMEAN (records per segment), -DSPREAD (one
 // segment in 16 is SPREAD times the mean), -DEMPTY (percent empty), -DPROD,
-// -DWORK (work per record generated).
+// -DWORKERS (one run with that many workers; default 1-4), -DWORK (work per record generated).
 #include "koibl.h"
 
 #ifndef VARIANT
@@ -155,7 +155,11 @@ int main(void) {
     const koibl_dptr scratch = koibl_alloc(4u * PROD * LONGEST);
     static uint32_t out_h[SEGS * LONGEST];
     int bad_runs = 0;
+#ifdef WORKERS
+    for (int workers = WORKERS; workers <= WORKERS; workers++) {   // a sweep's one run
+#else
     for (int workers = 1; workers <= 4; workers++) {
+#endif
         const int32_t zero = 0;
         koibl_write(counter, &zero, 4);
         __builtin_memset(out_h, 0xa5, 4u * total);

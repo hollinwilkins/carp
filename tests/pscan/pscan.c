@@ -10,7 +10,7 @@
 // The host writes N values to DRAM and checks out[] against a sequential
 // exclusive scan. Knobs: -DVARIANT=J|R|L (as 'J', 'R', 'L'), -DK items per
 // ticket, -DPROD producer instances, -DSLOW (one item in SLOW does 100 times
-// the work; 0: even), -DWORK (the work per item), -DMONOID_AFFINE (x -> ax+b
+// the work; 0: even), -DWORKERS (one run with that many workers; default 1-4), -DWORK (the work per item), -DMONOID_AFFINE (x -> ax+b
 // mod 2^32, two words, instead of a 32-bit add), -DN.
 #include "koibl.h"
 
@@ -159,7 +159,11 @@ int main(void) {
     const koibl_dptr in = koibl_alloc(sizeof in_h), out = koibl_alloc(sizeof out_h), counter = koibl_alloc(4);
     koibl_write(in, in_h, sizeof in_h);
     int bad_runs = 0;
+#ifdef WORKERS
+    for (int workers = WORKERS; workers <= WORKERS; workers++) {   // a sweep's one run
+#else
     for (int workers = 1; workers <= 4; workers++) {
+#endif
         const int32_t zero = 0;
         koibl_write(counter, &zero, 4);
         __builtin_memset(out_h, 0xa5, sizeof out_h);
