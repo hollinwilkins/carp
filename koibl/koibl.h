@@ -223,9 +223,9 @@ typedef struct {
 
 // Bridges between cells (the tiles' bridges, below): stage kinds the host inserts, and
 // their States.
-#define KOIBL_KIND_SEND 0x8000u    // host queues (koibl__send, koibl__recv)
-#define KOIBL_KIND_RECV 0x8001u
-#define KOIBL_KIND_COPY 0x8002u    // a bridge's send or recv: an ordinary stage, input 0 to output 0 (koibl__copy)
+#define KOIBL_KIND_SEND 0x8000u    // a host queue's send (to the host): koibl__copy, input 0 to the ring; State: its koibl_spsc
+#define KOIBL_KIND_RECV 0x8001u    // a host queue's recv (from the host): koibl__copy, the ring to output 0; State: its koibl_spsc
+#define KOIBL_KIND_COPY 0x8002u    // a bridge's send or recv: koibl__copy, input 0 to output 0
 #ifndef KOIBL_HOST_RING_WORDS
 #define KOIBL_HOST_RING_WORDS 1024  // a host queue's ring in DRAM (milestone7.md 4.2)
 #endif
@@ -236,8 +236,6 @@ typedef struct {
 #ifndef KOIBL_BRIDGE_QP_CAP
 #define KOIBL_BRIDGE_QP_CAP 0       // q_p's capacity, a power of two; 0: KOIBL_BRIDGE_MAX_BATCH if the cell's rings have room, else less (hb_layout)
 #endif
-typedef struct { uint32_t ring, size, tail, head, split; } koibl_send_state;   // ring: global or DRAM address; split: a send to the host
-typedef struct { uint32_t ring, size, head, _pad; } koibl_recv_state;
 
 // An spsc queue's side (milestone11.md 4.2), in its own cell's DRAM; only the
 // stage instance that claims it touches pos and aux. The ring (a bridge ring:
@@ -2038,54 +2036,51 @@ int koibl_pop_any(koibl_io *iop, int *in, int *out, int max) {
 /* ================================================================
  * Tiles: bridges between cells and host queues (milestone4.md 4.3, milestone7.md 4.2)
  * ================================================================ */
-// Rings between two step functions, send and recv, or between one of them
-// and the host. Two uses:
+// spsc rings (milestone11.md 4.2; the worker's spsc ports carry them). Two uses:
 //   - Bridges between cells (docs/planning/milestone4.md 4.3; cuda-lite).
-//   - Host queues (docs/planning/milestone7.md 4.2): the host is send for a
-//     queue it feeds and recv for a queue it reads. The ring is in DRAM.
+//   - Host queues (docs/planning/milestone7.md 4.2): the host is the producer
+//     of a queue it feeds and the consumer of one it reads. The ring is in
+//     DRAM, the tiles' side is a send or recv step (KOIBL_KIND_SEND, _RECV),
+//     and the host's own code (koibl__ring) keeps the same format.
 //
 // A tile's memory takes remote loads and stores but no remote atomics: an
 // amoswap is a lock, and amoadd is an error (bsg_manycore_endpoint_standard.sv:
-// 232-273). koibl's queues need amoadd, so a queue can't live in another
-// tile's DMEM, and a tile's DRAM addresses only reach its own cell. So the
-// host splits each queue whose producers and consumer are in different cells:
+// 232-273). koibl_mpmc needs amoadd, so it can't live in another tile's DMEM,
+// and a tile's DRAM addresses only reach its own cell. So the host splits
+// each queue whose producers and consumer are in different cells:
 //
 //   producers -> q_p (DRAM, cell p) -> send ==ring==> recv -> q (DRAM, cell C) -> consumer
 //
-// The ring is in the DMEM of a tile in cell C, named by global address.
-// send writes it with remote stores, recv reads it (also by global address:
-// its worker may be any tile of cell C). One send and one recv per ring, and
-// a worker claims a stage before stepping it, so the ring is single-producer,
-// single-consumer and needs no atomics. The host, on its end of a host
-// queue's ring, is one more such writer or reader.
+// The ring is in the DMEM of a tile in cell C, named by global address. Its
+// producer writes it with remote stores, its consumer reads it (also by
+// global address: its worker may be any tile of cell C). One producer and
+// one consumer instance per ring, and a worker claims a stage before
+// stepping it, so it needs no atomics. A producer alone in its cell writes
+// the ring itself, without q_p and send; a consumer alone on q, fed by this
+// ring only, reads it without recv if the ring holds q's capacity
+// (milestone11.md P3).
 //
-// Records: a producer's commit lands in q_p at once (ready += n), and send
-// takes exactly `ready` items, so it only ever moves whole commits. It writes
-// them as one frame, a length word then the items. recv emits whole frames,
-// so the consumer of q sees the producer's commits unsplit, as without a
-// bridge (milestone3.md 4.3 relies on this). A send to the host (split) may
-// cut frames anywhere: the host sees items, not commits.
+// Records: each commit is one frame, a length word then the items, modulo
+// the ring's size. send's bound is q_p's capacity, so it takes all that is
+// ready, whole commits; spsc pops whole frames while they fit, and recv's
+// bound holds a frame. So the consumer of q sees the producer's commits
+// unsplit, as without a bridge (milestone3.md 4.3 relies on this). A send to
+// the host may split commits: the host sees items, not commits.
 //
 // Positions run modulo 2 * size, so they never wrap wrongly (the count of
 // words used is t - h modulo 2 * size, and full and empty differ). The tail
-// word holds the closed flag too, 2 * tail + closed: a reader waiting on
-// that one word (KOIBL__WAIT_WORD) wakes for new frames and for the close.
+// word holds the closed flag too, 2 * tail + closed, so the one word a
+// consumer polls shows new frames and the close.
 //
-// Bridges between cells are spsc queues (milestone11.md 4.2; the worker's
-// spsc ports): send and recv are koibl__copy steps, with an spsc output and
-// an spsc input on the ring. The producer's emits go straight into the ring
-// when the frame can't reach its end, else to its DMEM buffer, copied into
-// the ring at commit.
+// The producer's emits go straight into the ring when the frame can't reach
+// its end, else to its DMEM buffer, copied into the ring at commit.
 
 #define KOIBL__BRIDGE __attribute__((noinline, section(".text.koibl_cold")))   // off the hot code's I-cache lines
 
-// A bridge's send (mpmc q_p to the spsc ring) or recv (the ring to the mpmc
-// q), milestone11.md 4.2: an ordinary step over the kinds. It pops straight
-// into the output's buf (send: the ring itself), at most its room, which is
-// a whole frame's worth: send's bound is q_p's capacity, so it takes all
-// that is ready, whole commits; recv's bound is at least a frame, and spsc
-// pops whole frames when they fit. So the consumer of q sees the producer's
-// commits unsplit.
+// Send (an mpmc queue to an spsc ring) or recv (the ring to an mpmc queue),
+// for bridges and host queues (milestone11.md 4.2, P4): an ordinary step
+// over the kinds. It pops straight into the output's buf (send: the ring
+// itself), at most its room: a whole frame's worth (see above).
 KOIBL__BRIDGE koibl_status koibl__copy(void *s, koibl_io *io) {
     (void)s;
     koibl_out_head *h = &io->out[0].h;
@@ -2095,72 +2090,6 @@ KOIBL__BRIDGE koibl_status koibl__copy(void *s, koibl_io *io) {
     return io->final ? KOIBL_DONE : KOIBL_BLOCKED;
 }
 
-KOIBL__BRIDGE koibl_status koibl__send(koibl_send_state *s, koibl_io *io) {
-    koibl_mpmc *in = io->in[0].mpmc.q;
-    int r = in->ready;
-    if (r == 0) {
-        if (!io->final) return KOIBL_BLOCKED;
-        koibl_fence();                                   // every frame lands first
-        *ring_word(s->ring, R_TAIL) = (int)(2u * s->tail + 1u);
-        koibl_fence();
-        return KOIBL_DONE;
-    }
-    const uint32_t size = s->size, want = s->split ? 2u : (uint32_t)r + 1u;
-    uint32_t room = size - ring_used(s->tail, s->head, size);
-    if (room < want) {
-        s->head = (uint32_t)*ring_word(s->ring, R_HEAD);   // a remote load: only when short
-        room = size - ring_used(s->tail, s->head, size);
-        if (room < want) {                              // wait for the reader to move the head
-            io->pending = KOIBL__WAIT_WORD;
-            io->watch = (const volatile int32_t *)ring_word(s->ring, R_HEAD);
-            io->seen = (int32_t)s->head;
-            return KOIBL_BLOCKED;
-        }
-    }
-    if ((uint32_t)r + 1u > room) r = (int)room - 1; // split only: as much as fits
-    uint32_t t = s->tail;
-    *ring_word(s->ring, ring_slot(t, size)) = r;
-    t = ring_adv(t, 1u, size);
-    int buf[16];
-    for (int done = 0; done < r;) {
-        int k = koibl_mpmc_try_pop(in, buf, r - done < 16 ? r - done : 16);
-        for (int j = 0; j < k; j++) {
-            *ring_word(s->ring, ring_slot(t, size)) = buf[j];
-            t = ring_adv(t, 1u, size);
-        }
-        done += k;
-    }
-    koibl_fence();                                       // the frame before the tail
-    s->tail = t;
-    *ring_word(s->ring, R_TAIL) = (int)(2u * t);
-    return KOIBL_CONTINUE;
-}
-
-KOIBL__BRIDGE koibl_status koibl__recv(koibl_recv_state *s, koibl_io *io) {
-    const uint32_t w = (uint32_t)*ring_word(s->ring, R_TAIL), t = w >> 1, size = s->size;
-    uint32_t h = s->head;
-    if (t == h) {
-        if (w & 1u) return KOIBL_DONE;                   // closed, and everything taken
-        io->pending = KOIBL__WAIT_WORD;                  // wait for a frame or the close
-        io->watch = (const volatile int32_t *)ring_word(s->ring, R_TAIL);
-        io->seen = (int32_t)w;
-        return KOIBL_BLOCKED;
-    }
-    while (h != t) {
-        int n = *ring_word(s->ring, ring_slot(h, size));
-        if (n > koibl_room(io, 0)) break;                // the next frame waits for a later step
-        uint32_t p = ring_adv(h, 1u, size);
-        for (int j = 0; j < n; j++) {
-            koibl_emit(io, 0, *ring_word(s->ring, ring_slot(p, size)));
-            p = ring_adv(p, 1u, size);
-        }
-        h = p;
-    }
-    if (h == s->head) return KOIBL_BLOCKED;
-    s->head = h;
-    *ring_word(s->ring, R_HEAD) = (int)h;
-    return KOIBL_CONTINUE;
-}
 #endif /* KOIBL_IMPL_BRIDGE */
 
 #ifdef KOIBL_IMPL_MAIN
@@ -2191,9 +2120,7 @@ volatile int koibl_mbox[KOIBL_MB_WORDS] __attribute__((section(".dmem.koibl_mbox
 static volatile int bar __attribute__((section(".dram")));
 #endif
 
-koibl_status koibl__send(koibl_send_state *s, koibl_io *io);   // host queues
-koibl_status koibl__recv(koibl_recv_state *s, koibl_io *io);
-koibl_status koibl__copy(void *s, koibl_io *io);               // bridges
+koibl_status koibl__copy(void *s, koibl_io *io);               // bridges and host queues
 
 // koiblcc's table of each stage kind's coroutine stack, bytes (koibl-stack.py:
 // the stage's depth plus a margin), linked into the tile program; absent
@@ -2214,9 +2141,7 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
     for (uint32_t i = 0; i < d->n_stages; i++) {
         koibl_desc_stage *ds = &d->s[i];
         koibl_step_fn step;
-        if (ds->kind == KOIBL_KIND_SEND) step = (koibl_step_fn)koibl__send;
-        else if (ds->kind == KOIBL_KIND_RECV) step = (koibl_step_fn)koibl__recv;
-        else if (ds->kind == KOIBL_KIND_COPY) step = koibl__copy;
+        if (ds->kind == KOIBL_KIND_SEND || ds->kind == KOIBL_KIND_RECV || ds->kind == KOIBL_KIND_COPY) step = koibl__copy;
         else
         if (ds->kind >= (uint32_t)n_kinds) return KOIBL_ERR_KIND;
         else step = kinds[ds->kind];
@@ -2244,6 +2169,21 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
             st.out[k] = (koibl_mpmc *)d->q[ds->out[k]].eva;
             st.bound[k] = ds->bound[k];
             st.kinds |= (int)(KOIBL_DESC_KIND(d->q[ds->out[k]].init) << (KOIBL_KINDS_OUT + 4u * k));
+        }
+        // A host queue's ring is the stage's own spsc port (milestone11.md
+        // P4): its State is the koibl_spsc, and the ring is in DRAM. Sends to
+        // the host take frames of up to the step buffer's size; the host
+        // sees items, not commits.
+        if (ds->kind == KOIBL_KIND_RECV) {
+            st.n_in = 1;
+            st.in[0] = (koibl_mpmc *)ds->state;
+            st.kinds |= KOIBL_KIND_SPSC;
+        } else if (ds->kind == KOIBL_KIND_SEND) {
+            const koibl_spsc *c = (const koibl_spsc *)ds->state;
+            st.n_out = 1;
+            st.out[0] = (koibl_mpmc *)ds->state;
+            st.bound[0] = c->size - 1u < (uint32_t)KOIBL_BUF_WORDS ? (int)c->size - 1 : KOIBL_BUF_WORDS;
+            st.kinds |= KOIBL_KIND_SPSC << KOIBL_KINDS_OUT;
         }
         rs[i] = st;
     }
@@ -3256,7 +3196,7 @@ static void hm_op_read(void *rt, uintptr_t a, uint32_t *dst, uint32_t n) {
 static void hm_op_fence(void *rt) { (void)rt; koibl_mem_fence(); }
 static const koibl__ring_ops hm_ops = { hm_op_load, hm_op_store, hm_op_write, hm_op_read, hm_op_fence };
 
-// The ring a host output feeds -> its queue (the tiles' koibl__recv).
+// The ring a host output feeds -> its queue (as the tiles' recv, koibl__copy).
 static koibl_status koibl__hrecv(void *p, koibl_io *io) {
     koibl__hstate *s = p;
     const uint32_t w = hm_load(&s->ring[KOIBL__RT]), t = w >> 1, size = s->size;
@@ -3284,7 +3224,7 @@ static koibl_status koibl__hrecv(void *p, koibl_io *io) {
     return KOIBL_CONTINUE;
 }
 
-// A queue -> the ring a host input reads (the tiles' koibl__send, split).
+// A queue -> the ring a host input reads (as the tiles' send, koibl__copy; it may split commits).
 static koibl_status koibl__hsend(void *p, koibl_io *io) {
     koibl__hstate *s = p;
     const uint32_t size = s->size;
@@ -3368,7 +3308,8 @@ void koibl__hm_teardown(struct koibl__sess *S) {
 /* ------------------------------------------------------------ rings on the tiles */
 
 // The board and cuda-lite: the tiles' send and recv steps (KOIBL_KIND_SEND,
-// KOIBL_KIND_RECV) carry the host queues, with rings in device memory.
+// KOIBL_KIND_RECV: koibl__copy over an spsc port on the ring) carry the host
+// queues, with rings in device memory.
 // ring_new lays out a ring of `words` data words for queue q (fed: the host
 // feeds q) with its header zeroed, and returns its device address and the
 // cell it is in.
@@ -3392,17 +3333,14 @@ void koibl__dev_setup(struct koibl__sess *S, uint32_t (*ring_new)(koibl_queue *q
         if (!fed) R->tmp = malloc(4u * size);
         koibl_stage *s = &g->stages[g->n_stages];
         *s = (koibl_stage){ .g = g, .idx = g->n_stages++, .cell = cell };
+        koibl_spsc *st = calloc(1, sizeof *st);   // the tiles' side of the ring (KOIBL_KIND_SEND, _RECV)
+        *st = (koibl_spsc){ ring, size, 0, 0 };
+        s->init = (uint32_t *)st; s->state_bytes = sizeof *st;
         if (fed) {
-            koibl_recv_state *st = calloc(1, sizeof *st);
-            *st = (koibl_recv_state){ ring, size, 0, 0 };
             s->kind = KOIBL_KIND_RECV; s->iname = "recv (host)";
-            s->init = (uint32_t *)st; s->state_bytes = sizeof *st;
             s->n_out = 1; s->out[0] = q; s->bound[0] = koibl__recv_bound(h, j);
         } else {
-            koibl_send_state *st = calloc(1, sizeof *st);
-            *st = (koibl_send_state){ ring, size, 0, 0, 1 };
             s->kind = KOIBL_KIND_SEND; s->iname = "send (host)";
-            s->init = (uint32_t *)st; s->state_bytes = sizeof *st;
             s->n_in = 1; s->in[0] = q;
         }
     }
@@ -4773,7 +4711,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     memset(pc, 0, sizeof pc);
     memset(mb, 0, sizeof mb);
     for (int q = 0; q < g->n_queues; q++) qcell[q] = -1;
-    int ncons[KOIBL_MAX_QUEUES] = { 0 }, cmpmc[KOIBL_MAX_QUEUES] = { 0 };   // consumers; one needs mpmc (koibl__send)
+    int ncons[KOIBL_MAX_QUEUES] = { 0 };   // consumer instances
     for (int i = 0; i < g->n_stages; i++) {
         koibl_stage *s = &g->stages[i];
         if (s->cell >= n_cells) return run_fail(g, "koibl_run: a stage is placed in a cell this machine lacks");
@@ -4781,7 +4719,6 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         for (int j = 0; j < s->n_in; j++) {
             int q = s->in[j]->idx;
             ncons[q]++;
-            if ((uint32_t)s->kind == KOIBL_KIND_SEND) cmpmc[q] = 1;
             if (qcell[q] >= 0 && qcell[q] != s->cell) return run_fail(g, "koibl_run: a queue's consumers are in different cells");
             qcell[q] = s->cell;
         }
@@ -4820,7 +4757,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         for (int p = 0; p < n_cells; p++) pcells += p != C && pc[q][p];
         // P3: one consumer instance, and one ring is all that feeds q: the
         // consumer may read the ring (below, once the rings have their sizes)
-        dcons_ok[q] = (KOIBL_BRIDGE_DIRECT & 2) && ncons[q] == 1 && !cmpmc[q] && !pc[q][C] && pcells == 1;
+        dcons_ok[q] = (KOIBL_BRIDGE_DIRECT & 2) && ncons[q] == 1 && !pc[q][C] && pcells == 1;
         for (int p = 0; p < n_cells; p++) {
             remap[q][p] = q;
             if (p == C || !pc[q][p]) continue;

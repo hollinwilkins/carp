@@ -1,6 +1,6 @@
 # Milestone 11: explicit io types, typed handles over queue kinds
 
-Status: **in progress** (P1-P3 done), after M10, last of M12, M13, M10, M11 (*from user*, 2026-12-29). Runs "across cells" are on M13's two-cell bitstream, not the simulator (*from user*, 2026-12-29: "Don't bother with hardware simulation tests anymore"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **in progress** (P1-P4 done), after M10, last of M12, M13, M10, M11 (*from user*, 2026-12-29). Runs "across cells" are on M13's two-cell bitstream, not the simulator (*from user*, 2026-12-29: "Don't bother with hardware simulation tests anymore"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -58,7 +58,7 @@ Done when:
 | P1 | `koibl_io` restructured into `out_kind[]`, `in_kind[]` and per-kind blocks, `mpmc` only, on the tiles and the hosts; no regression | Done: blocks on the tiles (the host's `koibl_io` is opaque, so its blocks wait for P4); every output block starts with `koibl_out_head`. Board: switch and g1 unchanged, yield +2.0% |
 | P2 | `spsc`: the bridge ring as a kind; send and recv as ordinary stages over it (`mpmc` in, `spsc` out; `spsc` in, `mpmc` out) | Done ([4.7](#47-p2-as-built)): send and recv are one step, `koibl__copy`; bridges as fast as P1's or faster (g1 across cells −6%, kvg and kvg2 within 1%) |
 | P3 | The host leaves out send and recv for single-instance producers and consumers | Done ([4.8](#48-p3-as-built)): send goes for every single-instance producer; recv goes only where the ring holds the queue's capacity. kvg2 across cells −2.4% with 57% fewer steps, the rest within noise |
-| P4 | Host queues: the host rings as `spsc`, or `host_spsc` | |
+| P4 | Host queues: the host rings as `spsc`, or `host_spsc` | Done ([4.9](#49-p4-as-built)): `spsc`; the tiles' `koibl__send` and `koibl__recv` are gone. hostq, hostq_idle, hostq_bench and backends pass; hostq_bench's round trip is +5% at w=1, the same at w=4 |
 | P5 | R18-Q1: a microbenchmark of in-place emits against the buffer and copy, by record length; `spmc` if it pays | |
 | P6 | The debug check (a generation counter every wait bumps) | |
 | P7 | Tests: x86 (jittered), the board, across cells; measurements | |
@@ -125,6 +125,16 @@ Where it differs from 4.1 and 4.2 (*from Claude*):
 - **A consumer that is its queue's only instance, fed by one ring and nothing else,** reads the ring only if the ring's size is at least the queue's capacity (`koibl_queue_new`'s `cap`). Otherwise recv stays and moves the ring into `q`. With no such test, kvg across cells took 15% longer and kvg2 8% longer: their 256-item queues were replaced by rings of 120 and 248 words, and a draw blocked on one full ring starves the other bands. That is the 4.5 spill's job; until it exists, the capacity the program asked for is kept by keeping `q`. Unrolling the consumer's remote loads (four in flight) changed nothing, which rules out load latency.
 - `q` stays allocated, unused, for a consumer that reads the ring, so `koibl_queue_hwm` reads 0 there.
 - `-DKOIBL_BRIDGE_DIRECT` (host) forces it: 0 is P2's bridges, 1 producers only, 2 consumers only, 3 (the default) both, under the rule above. Every program passes at 0 to 3.
+
+### 4.9 P4 as built
+
+The host rings needed no change. They already had the spsc layout: the same header words (`KOIBL__RT`, `KOIBL__RH`, `KOIBL__RD` are the tiles' `R_TAIL`, `R_HEAD`, `R_DATA`), frames of a length word then the items modulo the size, and the tail word's close bit. Their tiles' state blocks also match `koibl_spsc` word for word (ring, size, position, the other side's position). So:
+- **A host queue's send and recv are `koibl__copy`**, like a bridge's. Tile 0's setup gives a `KOIBL_KIND_RECV` stage its State, a `koibl_spsc` on the ring in DRAM, as its one `spsc` input, and a `KOIBL_KIND_SEND` stage the same as its one `spsc` output. `koibl__dev_setup` writes that `koibl_spsc`. Nothing else on the ARM or BlackParrot side changed: `koibl__ring` and `koibl__ring_ops` remain the host's end of the same rings.
+- **The split goes.** M7's send to the host cut a commit to fit the room left. A copy's frames are whole, of at most `KOIBL_BUF_WORDS` (128) items (its step buffer, for a frame that wraps). The host still sees items, not commits.
+- **`host_spsc` is not needed**: one layout serves both, and `koibl__ring_ops` is only where the ring is and how the host reaches it.
+- **Not done**: a single-instance producer or consumer on a host queue could use the host's ring directly, as P3 does for bridges. Its send or recv stays. The ring is in DRAM, so it would need `hb_layout` to give host rings queue-table entries.
+- **The cost**: hostq_bench's round trip at w=1 is 9,564 cycles against M13's 9,102 (+5%, two runs), and the same at w=4 (9,100 against 9,108). With one worker, an idle scan now reads the send's and recv's `koibl_spsc` sides (DRAM), where recv had no input and send no output to test. Streams and the host's bulk transfers (stream, in, out) are within 1.5%.
+- BlackParrot's backend runs the same tile code and descriptors. It was not run on the board here, because the BlackParrot bitstream is the old 2×2, kept for grid checks (*from user*, 2026-12-29).
 
 ### 4.6 The debug check (P6)
 
