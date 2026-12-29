@@ -14,7 +14,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTS=("$@")
-[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum)
+[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum backends)
 SEEDS="${SEEDS:-4}" SCENE="${SCENE:-shapes-16-256}"
 SD="$REPO/build/kvg/sweep/$SCENE"
 CC="$REPO/koibl/driver/koiblcc"
@@ -34,7 +34,7 @@ build() {   # build NAME SOURCE ARGS...
 check() {   # check NAME [ENV...]: runs $BIN, which must print "<x>: PASS" last
     local name="$1"; shift
     local last
-    last="$(env "$@" timeout 600 "$BIN" 2>&1 | tail -1)" || true
+    last="$(env "$@" timeout "${CPU_TIMEOUT:-120}" "$BIN" 2>&1 | tail -1)" || true
     if [[ "$last" != *": PASS" ]]; then
         echo "FAIL $name $* : $last"; fails=$((fails + 1))
     fi
