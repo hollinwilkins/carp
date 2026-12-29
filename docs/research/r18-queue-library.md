@@ -226,12 +226,12 @@ out by its queue's kind, and a handle is a pointer to that block:
 ```c
 typedef struct { int *buf; int count, bound; koibl_mpmc *q; } koibl_t2t_out;      // today's fields, per output
 typedef struct { int *slot; int pos, end; koibl_ring *r; } koibl_t2tdirect_out;    // writes in place
-typedef struct { /* ring, credits */ } koibl_c2c_out;
+typedef struct { /* ring, credits */ } koibl_c2cdirect_out;
 
 typedef struct koibl_io {
     ...
     uint8_t out_kind[KOIBL_MAX_IO];
-    union { koibl_t2t_out t2t; koibl_t2tdirect_out direct; koibl_c2c_out c2c; } out[KOIBL_MAX_IO];
+    union { koibl_t2t_out t2t; koibl_t2tdirect_out direct; koibl_c2cdirect_out c2cdirect; } out[KOIBL_MAX_IO];
 } koibl_io;
 
 static inline koibl_t2tdirect_out *koibl_io_get_out_t2tdirect(koibl_io *io, int o) {
