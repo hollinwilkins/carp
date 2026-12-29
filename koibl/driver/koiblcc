@@ -5,7 +5,7 @@
 # dependencies/bsg_manycore.
 #
 #   koibl/driver/koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE] [-IDIR] [-fFLAG] [-OLEVEL]
-#                              [--machine DIR] [--cuda] [--cpu] [--hb]
+#                              [--machine DIR] [--cuda] [--cpu|--no-cpu] [--hb]
 #   koibl/driver/koiblcc foo.c --emit[=DIR] [-DNAME=VALUE] [-IDIR]
 #
 # OUTDIR (default build/koibl/foo) gets:
@@ -15,9 +15,11 @@
 #   tile/kernel.riscv                 with --cuda instead: a cuda-lite kernel, for
 #                                     koibl's cuda-lite host (scripts/hb-arm.sh)
 #   stack.txt                         the stages' stacks and the tile's DMEM
-#   foo.cpu                           with --cpu: the program for this host (any with
-#                                     threads); koibl_run runs a graph on threads
-#                                     (the CPU runtime, koibl.h)
+#   foo.cpu                           the program for this host (any with threads),
+#                                     unless --no-cpu; koibl_run runs a graph on
+#                                     threads (the CPU runtime, koibl.h). With --cpu
+#                                     a failed build is an error, else a warning
+#                                     (milestone12.md: every build has the CPU)
 #   hb/                               with --hb, instead of the tile program: a
 #                                     bsg_replicant example directory for the
 #                                     multi-cell simulator (milestone4.md 4.1);
@@ -44,13 +46,14 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$REPO/scripts/env.sh" >/dev/null
-SRC="" OUT="" DEFS=() FLAGS=() CPU=0 HB=0 EMIT=0 CUDA=0 MACH="${KOIBL_MACHINE:-}"
+SRC="" OUT="" DEFS=() FLAGS=() CPU=1 CPU_ASKED=0 HB=0 EMIT=0 CUDA=0 MACH="${KOIBL_MACHINE:-}"
 while (($#)); do
     case "$1" in
         -o) OUT="$2"; shift 2 ;;
         -D*|-I*) DEFS+=("$1"); shift ;;
         -f*|-O*) FLAGS+=("$1"); shift ;;
-        --cpu) CPU=1; shift ;;
+        --cpu) CPU=1; CPU_ASKED=1; shift ;;
+        --no-cpu) CPU=0; shift ;;
         --hb) HB=1; shift ;;
         --cuda) CUDA=1; shift ;;
         --machine) MACH="$2"; shift 2 ;;
@@ -63,7 +66,7 @@ while (($#)); do
 done
 FP=(-fno-fast-math -ffp-contract=off -fno-math-errno)
 [[ -f "$SRC" ]] || { echo "usage: koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]" >&2; exit 2; }
-((EMIT && (CPU || HB || CUDA))) && { echo "koiblcc: --emit builds nothing, so not with --cpu, --cuda or --hb" >&2; exit 2; }
+((EMIT && (CPU_ASKED || HB || CUDA))) && { echo "koiblcc: --emit builds nothing, so not with --cpu, --cuda or --hb" >&2; exit 2; }
 ((CUDA && HB)) && { echo "koiblcc: --cuda builds the kernel itself; --hb writes a bsg_replicant example: one or the other" >&2; exit 2; }
 SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
 # The source's own directory, for its headers (the builds compile copies elsewhere).
@@ -261,14 +264,18 @@ if ! KOIBL_CORO_DMEM="$CORO_DMEM" python3 "$REPO/koibl/driver/koibl-stack.py" "$
 fi
 [[ "${KOIBLCC_VERBOSE:-0}" == 1 ]] && cat "$OUT/stack.txt" >&2
 
-# 3. With --cpu, the same host code for this host: koibl_run is the CPU runtime
+# 3. Unless --no-cpu, the same host code for this host: koibl_run is the CPU runtime
 # (koibl.h, one thread per worker), koibl_run_host the
 # one-thread scheduler.
 if ((CPU)); then
     rm -f "$OUT/$NAME.cpu"
     # shellcheck disable=SC2086
-    run ${KOIBLCC_CC:-cc} -O2 -g "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} ${DEFS[@]+"${DEFS[@]}"} -I"$REPO/koibl" \
-        -o "$OUT/$NAME.cpu" "$OUT/$NAME.koibl.host.c" "$REPO"/koibl/koibl.c -lm -pthread
+    if ! run ${KOIBLCC_CC:-cc} -O2 -g "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} ${DEFS[@]+"${DEFS[@]}"} -I"$REPO/koibl" \
+            -o "$OUT/$NAME.cpu" "$OUT/$NAME.koibl.host.c" "$REPO"/koibl/koibl.c -lm -pthread > "$OUT/cpu.log" 2>&1; then
+        cat "$OUT/cpu.log" >&2
+        ((CPU_ASKED)) && { echo "koiblcc: CPU build failed" >&2; exit 1; }
+        echo "koiblcc: warning: no CPU program (--no-cpu skips it)" >&2
+    fi
     stamp cpu
 fi
 echo "$OUT"

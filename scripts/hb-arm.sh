@@ -5,6 +5,9 @@
 #
 #   scripts/hb-arm.sh install           # stage the runtime and build it on the board
 #   scripts/hb-arm.sh run PROG [ARGS]   # build PROG here, link and run it there
+#   scripts/hb-arm.sh compare PROG [ARGS]   # the same binary on the hb backend,
+#                                       # then the cpu one (the A53's 4 cores)
+#                                       # (milestone12.md)
 #
 # PROG is tests/PROG/PROG.c or examples/PROG/PROG.c; ARGS go to koiblcc
 # (-D, -I, -f, -O). The tile program is a cuda-lite kernel (koiblcc --cuda);
@@ -74,7 +77,7 @@ do_run() {
     [[ -f "$src" ]] || src="$REPO/examples/$prog/$prog.c"
     [[ -f "$src" ]] || { echo "no tests/$prog/$prog.c or examples/$prog/$prog.c" >&2; exit 1; }
     local out="$REPO/build/koibl/$prog-arm" defs=(-DKOIBL_HB_TG_X="$TX" -DKOIBL_HB_TG_Y="$TY")
-    bsg_tiles_X="$TX" bsg_tiles_Y="$TY" "$REPO/koibl/driver/koiblcc" "$src" --cuda --machine "$MACHINE" \
+    bsg_tiles_X="$TX" bsg_tiles_Y="$TY" "$REPO/koibl/driver/koiblcc" "$src" --cuda --no-cpu --machine "$MACHINE" \
         -o "$out" "$@" >/dev/null
     # The host objects, for the A53.
     local p="$STAGE/prog/$prog"
@@ -104,10 +107,22 @@ do_run() {
     return "$rc"
 }
 
+do_compare() {   # the program's one binary with KOIBL_BACKEND=hb, then =cpu
+    local prog="$1" env0="${HB_ENV:-}" b rc=0 sum=""
+    for b in hb cpu; do
+        HB_ENV="$env0 KOIBL_BACKEND=$b" do_run "$@" || rc=1
+        local log; log="$(ls -t "$REPO"/logs/hb-arm-"$prog"-*.log | head -1)"
+        sum+="$b: $(grep -E ': (PASS|FAIL)$' "$log" | tail -1), $(grep -o '[0-9.]*s wall' "$log" | tail -1)"$'\n'
+    done
+    printf '== %s\n%s' "$prog" "$sum"
+    return "$rc"
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
     stage)   do_stage ;;
     install) do_install ;;
     run)     do_run "$@" ;;
+    compare) do_compare "$@" ;;
     *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
