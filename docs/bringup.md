@@ -1685,3 +1685,43 @@ platform."
   `koibl_run_host` run on minicoro's RV64 switch; tile cycles are M7's
   (w=1 1,492,150).
 
+
+#### B33. The tile program without bench.mk (M8, 2026-12-29)
+
+- koiblcc compiles and links the tile program itself with the HammerBlade
+  GCC, against `dependencies/bsg_manycore` and `koibl/driver/koibl-tile.ld`.
+  The mailbox `koibl_mbox` sits at 0x10, after crt.S's 8-byte interrupt
+  table, padded (the linker script asserts both).
+- Tile 0 hands out the coroutine stacks at setup from a stack heap the host
+  allocates (`koibl_run_opts.stack_heap`, default 1 MB), sized from the
+  `koibl__kind_stack` table koibl-stack.py links into the program. A short
+  heap is `KOIBL_ERR_STACKS`, reported with the bytes needed.
+- BlackParrot's side of a koibl program is built by `hb_prebuild_bp`
+  (scripts/hb-bench.sh) from `NAME.koibl.host.c`, not by koiblcc.
+
+#### B34. The ARM as host; the manycore alone at 4×2 (M9, 2026-12-29)
+
+- **The ARM as host.** koibl's cuda-lite host runs on the A53 over
+  bsg_replicant's runtime, on `board/zynq-replicant/bsg_manycore_platform.cpp`
+  (GP0's FIFOs and CSRs). All ten board programs pass on the BlackParrot
+  bitstream with BlackParrot held in reset (milestone9.md 5.1).
+- **At most 2 loads in flight.** The PL holds about 4 load responses (the
+  endpoint's returned FIFO and the shell's FIFO). Past that it drops them
+  (`returned_fifo_full_o` is a "TODO: Assert"). The ROM's 8 hung the host;
+  the platform clamps the cap to 2.
+- **4×2 without BlackParrot.** manycore-example on the KV260 (patch 0006: 40
+  MHz, a 512 MB DRAM window, the masked-write memory) with the machine in
+  `board/kv260/machines`: 78,334 LUTs (67%), WNS +11.85 ns at 40 MHz,
+  about 33 minutes to build.
+- **Vcaches sharing a DRAM window.** On the first 4×2 bitstream, every koibl
+  program hung, and so did replicant's own koibl kernel. Replicant's stock
+  empty and hw_barrier kernels passed, and so did upstream's SPMD hello from
+  an NBF. With `-DKOIBL_TILE_TRACE`, tiles 1–7 waited at the final barrier
+  while tile 0 never left its worker. `dram-probe` passed every vcache alone,
+  hits and evictions, but with evictions in many vcaches at once vcache x=4
+  read x=5's data, and x=6 read x=7's. Cause: manycore-example's
+  `top_zynq.sv` takes lg(ruche factor) with `BSG_SAFE_CLOG2`, which gives 1
+  for 1 (`bsg_defines.sv:48`). So the DMA id came from x[2:1], and two
+  vcaches on one wormhole link shared an id, and with it a DRAM window
+  ({cache_id, addr} + dram_base). On 2×2 each link has one vcache, so it
+  never shows. Patch 0006 uses `$clog2`.
