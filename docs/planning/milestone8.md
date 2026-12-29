@@ -38,10 +38,10 @@ After M8:
 
 | Phase | What | Status |
 |---|---|---|
-| P1 | Vendor bsg_manycore's tile pieces; koiblcc builds the tile program itself (no bench.mk) | |
-| P2 | The mailbox at a fixed address; the stack table in the tile program; stacks assigned by tile 0's setup from a host-sized stack heap | |
-| P3 | BlackParrot out of koiblcc: hb-bench.sh builds it from `foo.koibl.host.c` | |
-| P4 | Tests: x86, the board (against M7), one multi-cell simulation | |
+| P1 | Vendor bsg_manycore's tile pieces; koiblcc builds the tile program itself (no bench.mk) | Done (ecec964) |
+| P2 | The mailbox at a fixed address; the stack table in the tile program; stacks assigned by tile 0's setup from a host-sized stack heap | Done (0ee74ec) |
+| P3 | BlackParrot out of koiblcc: hb-bench.sh builds it from `foo.koibl.host.c` | Done (a859201) |
+| P4 | Tests: x86, the board (against M7), one multi-cell simulation | x86 passes; the board and the simulation run with M9's P5 |
 | P5 | Docs | |
 
 ## 4. Design
@@ -77,9 +77,14 @@ A host finishes with its own toolchain: `cc foo.koibl.host.c koibl/koibl.c` (the
 
 ## 5. Measurements
 
-To come (P4).
+The tile build (prefix-sum, the mailbox program): `koibl_mbox` at 0x10; `koibl__kind_stack` {464, 480} bytes; DMEM data ends at 2064, leaving 1232 bytes. Its BlackParrot side, from `hb_prebuild_bp`, is 188 KB.
+
+x86 (`SEEDS=2 scripts/koibl-cpu-test.sh`, all 10 programs): pass.
+
+The board, against M7: with M9's P5.
 
 ## 6. Open questions
 
 - **M8-Q1.** `koibl-stack.py` reads only the number from each `.su` line, not GCC's `static`/`dynamic` qualifier, and counts library functions (no `.su`) as 0. The plugin should reject VLAs and `alloca` in device code, and the tool should bound library calls.
-- **M8-Q2.** `--hb` still builds its tiles through bsg_replicant's makefiles, without the stack table (stages get the 8 KB default).
+- **M8-Q2.** `--hb` still builds its tiles through bsg_replicant's makefiles, without the stack table (stages get the 8 KB default). Answered by M9: `koiblcc --cuda` builds the cuda-lite kernel itself, with the table. `--hb` stays for the multi-cell simulation.
+- **M8-Q3.** `koibl-stack.py`'s list of runtime frames assumes the mailbox program's `main`; a cuda-lite kernel enters through cuda-lite's `main` and `koibl_kernel`, so its runtime frames are counted from a different root.

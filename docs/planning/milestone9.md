@@ -38,10 +38,10 @@ Done when:
 
 | Phase | What | Status |
 |---|---|---|
-| P1 | The zynq replicant platform; a koibl program's cuda-lite host built for the A53 and run on the existing bitstream | |
-| P2 | manycore-example on the KV260 at 2×2 (no BlackParrot): utilization, timing, P1's programs | |
-| P3 | A bigger machine, sized from P2; bitstream; P1's programs | |
-| P4 | koiblcc and the scripts take the machine | |
+| P1 | The zynq replicant platform; a koibl program's cuda-lite host built for the A53 and run on the existing bitstream | Done (ef7fbd2): 10 of 10 programs pass |
+| P2 | manycore-example on the KV260 at 2×2 (no BlackParrot): utilization, timing, P1's programs | Sized from the BlackParrot build's routed design instead (§5.2); no 2×2 manycore-only bitstream |
+| P3 | A bigger machine, sized from P2; bitstream; P1's programs | 4×2 (`board/kv260/machines`, patch 0006); bitstream building |
+| P4 | koiblcc and the scripts take the machine | Done (7c747e9, e0510cd, 9d165a5) |
 | P5 | Tests with M8's (x86, both bitstreams, one multi-cell simulation); docs | |
 
 ## 4. Design
@@ -61,11 +61,48 @@ Done when:
 
 Profiler, tracer and DMA are bsg_replicant's `noimpl` features.
 
+**At most 2 loads in flight.** The PL holds about 4 load responses: the endpoint's returned FIFO (3 entries, `rev_fifo_els_gp[0]`) and the shell's 4-word FIFO. When it is full, more responses are dropped: `returned_fifo_full_o` has only a "TODO: Assert". The runtime keeps up to `HB_MC_CONFIG_IO_REMOTE_LOAD_CAP` loads in flight. When the ROM gave 8, responses 2–5 of a burst were lost and the host hung. The platform clamps the cap to `ZYNQ_REMOTE_LOAD_CAP` (2).
+
+**Kernel start and polling.** bsg_replicant's kernel loop calls `receive` with a timeout of 0. `patches/replicant/0004` and the platform give it the meaning that `HB_MC_TIMEOUT` comes back after timeout+1 empty looks.
+
+### 4.2 The tile program and the machine (P4)
+
+`koiblcc --cuda` builds `tile/kernel.riscv`, a cuda-lite kernel (crt.o and cuda-lite's `main` first; `_sp` 0xffc), with the M8 stack table. `--machine DIR` (or `KOIBL_MACHINE`) reads DIR's `Makefile.machine.include` for the mesh, the vcache and the DRAM bank. Both builds then size `bsg_global_X/Y`, `IO_X_INDEX`, `bsg_group_size`, `_bsg_elf_dram_size` and `_bsg_elf_vcache_size` from it. The tile group defaults to the whole mesh. `scripts/hb-arm.sh` builds a program with these options. It compiles the host side for the A53 against bsg_replicant's headers and links it on the board with that design's runtime (`~/hb/arm-$HB_DESIGN`).
+
 ## 5. Measurements
 
-To come.
+### 5.1 P1: the ARM as host, on the BlackParrot bitstream (2×2, BlackParrot held in reset)
+
+| Program | Wall | |
+|---|---|---|
+| prefix-sum | 1.75 s | n=10000: 6,076,792 cycles (M7, BlackParrot host: 5,656,948) |
+| switch | 1.94 s | |
+| g1_koibl | 3.48 s | |
+| order | 2.58 s | |
+| yield | 2.15 s | |
+| hostq | 3.39 s | |
+| hostq_bench | 92.81 s | |
+| hostq_idle | 7.35 s | |
+| kvg | 20.98 s | shapes-16-256, no PNG |
+| kvg2 | 14.29 s | same |
+
+All pass. Wall time includes the bitstream reload and the kernel load. Cycles are the A53's clock in manycore cycles (§4.1).
+
+### 5.2 Utilization (M9-Q2), from the BlackParrot build's routed design
+
+| Block | LUTs |
+|---|---|
+| The whole design | 82,359 (70% of 117,120) |
+| BlackParrot | 38,930 |
+| Manycore, 2×2 | 37,906 |
+| One tile (core 5.9K, router 1.3K) | ~7.2K |
+| One vcache (4 of them: 2 per column) | ~2.25K |
+| The rest (shell, AXI, DMA) | ~5.5K |
+
+Without BlackParrot, a 4×2 mesh (8 tiles, 8 vcaches) comes to about 5.5K + 8 × 7.2K + 8 × 2.25K ≈ 81K LUTs, near the BlackParrot design's 70%. By the same count, 3×3 (9 tiles, 6 vcaches) is about 84K (72%), and 4×3 (12 tiles, 8 vcaches) about 110K (94%), which does not fit. 4×2 is the pick: a power-of-two width like the machines bsg_replicant ships, and the 4×2 tile group koibl's cuda-lite host already assumes (`KOIBL_HB_TG`). 3×3 is M9-Q3. The manycore's worst path is 14.3 ns (the vanilla core's execute pipeline), inside 40 MHz's 25 ns. The design's worst path was in BlackParrot.
 
 ## 6. Open questions
 
 - **M9-Q1** (P1): How fast is the ARM's access to the manycore? Every remote load is 4 AXI writes and 4 AXI reads across the PS–PL boundary, plus polling. The BlackParrot design also has GP1, a direct AXI-to-manycore MMIO bridge (`dest_x`/`dest_y` CSRs), that would make one word one AXI transaction.
-- **M9-Q2** (P2): What does one tile cost in LUTs, and which mesh fits under ~80%?
+- **M9-Q2** (P2): What does one tile cost in LUTs, and which mesh fits under ~80%? About 7.2K per tile plus 2.25K per vcache; 4×2 (§5.2).
+- **M9-Q3** (P3): Would 3×3 (one tile more than 4×2, at about the same LUTs) build and meet 40 MHz, and does the manycore's address hashing accept a width of 3?
