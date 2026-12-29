@@ -15,7 +15,7 @@
 # Environment: HB_APP (hammerblade, the default, or manycore: the manycore
 # alone, whose host is the ARM, scripts/hb-arm.sh), HB_BOARD (ssh host,
 # default kv260), HB_TIMEOUT (run timeout
-# in seconds, default 120), UDMABUF_BYTES (default 134217728 = 128 MiB, what
+# in seconds, default 60; most programs take 1-25 s, hostq_bench 40-95 s), UDMABUF_BYTES (default 134217728 = 128 MiB, what
 # ps.cpp's DRAM_ALLOCATE_SIZE_MB asks for).
 #
 # The board needs ~/hb/udmabuf/u-dma-buf.ko built (docs/bringup.md, phase 3).
@@ -28,7 +28,7 @@ export IGNORE_CADENV=1
 
 BOARD="${HB_BOARD:-kv260}"
 APP="${HB_APP:-hammerblade}"
-HB_TIMEOUT="${HB_TIMEOUT:-120}"
+HB_TIMEOUT="${HB_TIMEOUT:-60}"
 # 512 MB: bsg_cache_to_axi gives each of the 8 DMA ids a 64 MB window
 # ({cache_id, addr[25:0]} + dram_base, top_zynq.sv:691-695).
 UDMABUF_BYTES="${UDMABUF_BYTES:-536870912}"

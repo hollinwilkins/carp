@@ -12,7 +12,7 @@
 # bsg_replicant's headers (build/replicant's clone: scripts/hb-multicell.sh
 # setup) and linked on the board with the runtime, which is built there once
 # per design (its GP0 map differs).
-# Environment: HB_BOARD (default kv260), HB_TIMEOUT (default 300 s),
+# Environment: HB_BOARD (default kv260), HB_TIMEOUT (default 60 s; most programs take 1-25 s, hostq_bench 50-95 s),
 # HB_DESIGN: hammerblade (the BlackParrot bitstream, BlackParrot frozen; the
 # default) or manycore (the manycore alone); HB_MACHINE_PATH: the machine
 # (default: the design's 2x2; for manycore,
@@ -23,7 +23,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO/scripts/env.sh" >/dev/null
 BOARD="${HB_BOARD:-kv260}"
-HB_TIMEOUT="${HB_TIMEOUT:-300}"
+HB_TIMEOUT="${HB_TIMEOUT:-60}"
 DESIGN="${HB_DESIGN:-hammerblade}"
 EX="$ZP_DIR/cosim/$DESIGN-example"
 MAP="$EX/vivado/${DESIGN}_bd_1.map"
