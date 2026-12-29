@@ -1854,24 +1854,41 @@ int koibl_bridge_arena[KOIBL_BRIDGE_WORDS] __attribute__((used, aligned(32)));
 
 // One run on this cell's tile group. cuda-lite has set __bsg_x, __bsg_y
 // and __bsg_id; every tile of the group calls this with the same argument.
+// -DKOIBL_TILE_TRACE: each tile records how far its kernel got in its DMEM
+// (koibl_tile_trace), for a host to read after a hang (the tiles' DMEM
+// outlives a reset).
+#ifdef KOIBL_TILE_TRACE
+volatile int koibl_tile_trace __attribute__((used));
+#define KOIBL_TRACE(n) (koibl_tile_trace = (n))
+#else
+#define KOIBL_TRACE(n) ((void)0)
+#endif
+
 int koibl_kernel(uint32_t desc_eva) {
     koibl_desc *d = (koibl_desc *)desc_eva;
     extern koibl_step_fn const koibl__kinds[];
     extern const int koibl__n_kinds;
+    KOIBL_TRACE(1);
     bsg_barrier_tile_group_init();
+    KOIBL_TRACE(2);
     if (__bsg_id == 0) {
         d->error = setup(d, koibl__kinds, koibl__n_kinds);
         koibl_fence();
+        KOIBL_TRACE(3);
     }
     bsg_barrier_tile_group_sync();
+    KOIBL_TRACE(4);
     if (!d->error && __bsg_id < (int)d->workers) {
         koibl_rt_graph g = { d->n_stages, (koibl_rt_stage *)d->rt_stages,
                             (volatile int *)d->done_count, d->bulk };
         int steps = koibl_worker(&g);
+        KOIBL_TRACE(5);
         koibl_amoadd((volatile int *)&d->steps, steps);
     }
     koibl_fence();
+    KOIBL_TRACE(6);
     bsg_barrier_tile_group_sync();
+    KOIBL_TRACE(7);
     return 0;
 }
 #else

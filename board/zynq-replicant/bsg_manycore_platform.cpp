@@ -135,7 +135,18 @@ int hb_mc_platform_fence(hb_mc_manycore_t *mc, long timeout) {
     zynq_platform_t *p = plat(mc);
     if (timeout != -1) return HB_MC_NOIMPL;
     for (unsigned long n = 0; rd(p, GP0_RD_CREDIT_COUNT) != 0; n++)
-        if (n == 10000000ul) bsg_pr_err("zynq platform: fence: still waiting for %u credits\n", rd(p, GP0_RD_CREDIT_COUNT));
+        if (n == 10000000ul) {
+            bsg_pr_err("zynq platform: fence: still waiting for %u credits (request FIFO %u, response FIFO %u, room to send %u)\n",
+                       rd(p, GP0_RD_CREDIT_COUNT), rd(p, GP0_RD_MC_REQ_FIFO_CTR), rd(p, GP0_RD_MC_RSP_FIFO_CTR),
+                       rd(p, GP0_RD_EP_REQ_FIFO_CTR));
+            // Debugging only: what the tiles are asking the host (consumes it).
+            if (dbg())
+                for (int k = 0; k < 64 && rd(p, GP0_RD_MC_REQ_FIFO_CTR) >= PACKET_WORDS; k++) {
+                    uint32_t w[PACKET_WORDS];
+                    for (unsigned i = 0; i < PACKET_WORDS; i++) w[i] = rd(p, GP0_RD_MC_REQ_FIFO_DATA);
+                    bsg_pr_err("zynq platform: fence: request %08x %08x %08x %08x\n", w[0], w[1], w[2], w[3]);
+                }
+        }
     return HB_MC_SUCCESS;
 }
 

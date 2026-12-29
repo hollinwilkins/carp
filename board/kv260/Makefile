@@ -10,7 +10,9 @@
 CXX ?= g++
 
 DESIGN_DEFINES := $(shell cat design.defines)
-MAP_DEFINES    := $(shell cat hammerblade_bd_1.map)
+# APP=manycore for manycore-example (scripts/hb-board.sh stages its map).
+APP ?= hammerblade
+MAP_DEFINES    := $(shell cat $(APP)_bd_1.map)
 
 CFLAGS += -O2 -std=c++14
 # bsg_replicant's bsg_manycore_features.h requires both (Makefile.host:21)
@@ -24,7 +26,7 @@ CFLAGS += -DHP1_ADDR_BASE=0
 endif
 CFLAGS += -Iinclude/board -Isrc -Iinclude
 
-control-program: src/main.cpp src/ps.cpp $(wildcard include/*.h include/board/*.h) design.defines hammerblade_bd_1.map
+control-program: src/main.cpp src/ps.cpp $(wildcard include/*.h include/board/*.h) design.defines $(APP)_bd_1.map
 	$(CXX) $(CFLAGS) src/main.cpp src/ps.cpp -o $@ -lpthread
 
 clean:
