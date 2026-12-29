@@ -805,6 +805,14 @@ __host__ carp_run_stats carp_run_host(carp_graph *g);
 // closes the host's outputs, waits for the end, and returns the stats; what
 // the graph sent after the host's last pop is still there for carp_pop.
 // carp_run on a graph with a host stage is carp_start, then carp_wait.
+// The host's buffer for an input is refilled from its ring only once the
+// host has popped it empty (inside a wait, always), so a host that never
+// pops an input holds at most its ring and one buffer of it. carp_try_pop
+// returns 0 both when an input is empty and when it has ended: carp_pop
+// (0 only at the end) tells them apart. A queue with several consumers
+// splits commits between them, so records on it are best a fixed size.
+// cuda-lite: the simulator runs only while the host talks to it; during a
+// run carp_cycles lets it go on, so a host may wait on the clock.
 __host__ carp_stage *carp_host_stage(carp_graph *g);
 __host__ carp_io *carp_start(carp_graph *g, carp_run_opts opts);
 __host__ int carp_poll(carp_io *io);

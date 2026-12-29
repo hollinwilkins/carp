@@ -53,8 +53,8 @@ Done when:
 | P1 API, x86 and `carp_close` | done | `tests/hostq` passes on the CPU runtime (1-4 workers, 12 jitter seeds with 2, 3 and 8 threads) and on `carp_run_host`, with 1024- and 24-word host rings; every other program still passes `carp-cpu-test.sh` |
 | P2 board | done | `tests/hostq` passes on the KV260 at 1-4 workers, with 1024- and 24-word rings, with the same counts as x86; `tests/hostq_bench` moves 1M items each way and ends cleanly. M6's programs pass; `tests/switch` is 4% slower and g1_carp's streaming phase 2-4% (I-cache layout, section 5) |
 | P3 cuda-lite (replicant patch, several cells) | done | `tests/hostq -DHOSTQ_SPREAD=1` (work in cell 1, gen in cell 2, so the host rings are in two other cells' DRAM) passes in the 2x2-cell simulator at 1 and 4 workers; g1_carp across cells passes, 10% faster than M6 (section 5.2) |
-| P4 idle cost and the bridges | planned | |
-| P5 write-up | planned | |
+| P4 idle cost and the bridges | done | An idle host queue costs a busy graph 2% at one worker (8% with four idle queues) and nothing measurable at four workers; the bridges between cells, now waiting on the ring's word, are 10% faster on g1_carp (section 5.3, 5.2) |
+| P5 write-up | done | This file, [R17](../research/r17-host-queues.md), bringup.md B31, the API comment in carp.h, overview.md, review-guide.md |
 
 ## 4. Design
 
@@ -168,7 +168,19 @@ Simulator `pod_X2Y2_ruche_X4Y2_hbm`, 2026-12-28; logs `logs/hb-multicell-carp-{h
 - `tests/hostq` (150–200 jobs, 10–19 tokens, 5,000-cycle stalls): w=1 288,003 cycles in 70 steps; w=4 140,332 in 134 steps; PASS, 213 s of wall time.
 - **g1_carp across cells** (`-DN_IDS=256 -DG1_PHASES=0x108 -DG1_SPREAD=1`): stream w=4 124.00 cycles per item in 178 steps, against 137.49 in 173 for M6 (B30). The bridges use the new ring format and wait on the ring's word (`CARP__WAIT_WORD`) instead of polling.
 
-(P4 below.)
+### 5.3 What an idle host queue costs (P4)
+
+`tests/hostq_idle` on the KV260: gen emits 200,000 items to sink, which sends their sum to the host; the host also holds K outputs open, each to a stage that waits on it, and closes them once it has the sum. Cycles per item until the host has the sum; "plain" is gen and sink under `carp_run` with no host stage.
+
+| Workers | plain | K = 0 | K = 1 | K = 4 |
+|---|---|---|---|---|
+| 1 | 88.03 | 89.50 | 91.28 | 96.60 |
+| 4 | 44.48 | 44.56 | 44.60 | 44.65 |
+
+- Each idle queue's recv stage waits on its ring's tail word (`CARP__WAIT_WORD`), so every scan of every worker loads that word from DRAM: about 2% per idle queue when one worker does everything. With four workers the scans run on workers that would be idle anyway.
+- A host stage with nothing idle (K = 0) costs 1.7% at one worker: the send stage that carries `done` and its scans.
+
+All of done-when holds: `carp-cpu-test.sh` and the plugin tests pass; on the board hostq, hostq_bench, hostq_idle, g1_carp, order, yield, switch, kvg and kvg2 pass; hostq and g1_carp pass across cells. The regressions against M6 are the I-cache ones in 5.1.
 
 ## 6. Open questions
 

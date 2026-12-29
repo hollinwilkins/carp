@@ -1628,3 +1628,14 @@ A graph runs until the host closes its outputs: `carp_host_stage(g)`,
   ran stream w=1 at 348 (faster than M6), the last at 371, with only the
   worker loop changed. The hot set is ~5 KB against the 4 KB I-cache (B18,
   B30). Bulk, order, yield, kvg and kvg2 are within 1% of M6 or faster.
+- **Across cells** (M7 P3, simulator `pod_X2Y2_ruche_X4Y2_hbm`): `tests/hostq
+  -DHOSTQ_SPREAD=1` passes with its host rings in cells 1 and 2, through
+  replicant patch 0004 (a kernel launch that returns, a poll, and a DPI
+  receive with a timeout). The first timeout stopped outside the clock
+  window, and the next cycle-counter read failed its assertion (`read()
+  must be called when clk_i == 1`); it now counts only in-window empty
+  tries. g1_carp across cells: 124.00 cycles per item against M6's 137.49,
+  since the bridges wait on the ring's word.
+- **An idle host queue** (M7 P4, `tests/hostq_idle`, board) costs a busy
+  graph ~2% at one worker (its recv's tail word is loaded on every scan),
+  and nothing measurable at four workers.

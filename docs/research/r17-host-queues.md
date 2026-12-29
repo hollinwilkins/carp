@@ -1,6 +1,6 @@
 # R17: host queues, and graphs that run until the host stops them
 
-**Status:** design (2026-12-28), not built. Revised the same day: the host is a stage (*from user*). Line numbers are in the carp tree and in our `zynq-parrot/import/bsg_replicant`.
+**Status:** built in M7 ([milestone7.md](../planning/milestone7.md), 2026-12-28) on x86, the board and cuda-lite across cells. Designed the same day and revised: the host is a stage (*from user*). Line numbers are in the carp tree and in our `zynq-parrot/import/bsg_replicant`. Differences from this design: the host refills an input's buffer only once it is empty (a host that never popped ran BlackParrot's malloc into the carp heap, milestone7.md 5.1); the closed mask lives in the stage's `pending` word, not a word of its own; hostq's generator stops on a blocking `carp_pop` of its control queue, since `carp_try_pop` returns 0 for both empty and ended.
 
 **Question** (*from the user*, after M6):
 - "If I execute a carp graph on a hammerblade device, will it continue to run indefinitely until I stop it?" No: `carp_run` is a batch run (below).

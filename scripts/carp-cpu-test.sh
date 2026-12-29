@@ -3,7 +3,7 @@
 # each test built for x86, run once as written (1-4 workers), then with
 # CARP_CPU_JITTER for several seeds and 2, 3 and 8 threads.
 #
-#   scripts/carp-cpu-test.sh [TEST...]   (default: order g1_carp yield kvg kvg2 kvg2-order hostq hostq-small)
+#   scripts/carp-cpu-test.sh [TEST...]   (default: order g1_carp yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle)
 #
 # hostq also runs once on carp_run_host (CARP_X86_SERIAL=1); hostq-small is
 # hostq with 24-word host rings, so they wrap and fill often.
@@ -14,7 +14,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTS=("$@")
-[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_carp yield kvg kvg2 kvg2-order hostq hostq-small)
+[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_carp yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle)
 SEEDS="${SEEDS:-4}" SCENE="${SCENE:-shapes-16-256}"
 SD="$REPO/build/kvg/sweep/$SCENE"
 CC="$REPO/carp/driver/carpcc"

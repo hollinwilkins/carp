@@ -51,6 +51,7 @@ What to judge here: whether the single-source model holds up. Each stage body is
 | BlackParrot: carp_run on the board's tiles | 196 | The board. BlackParrot writes the descriptor, and the tiles run it through their mailboxes. |
 | cuda-lite: several cells in simulation | 422 | Several cells in simulation. An x86 host over cuda-lite splits cross-cell queues into send, ring and recv (M4). |
 | x86: the CPU runtime | 313 | The workstation, on threads: the tiles' worker loop over the real Q3 code, with a watchdog and jitter (B27). |
+| Host: the host stage (M7) | ~680 | Every platform, with the graph running: the host's `carp_io` (frames, buffers, `carp_poll`/`carp_wait`), rings in host memory (x86) or in device DRAM with the tiles' send and recv steps (board, cuda-lite). Check the buffer policy in `sess_service`, the fence before every tail, and `carp__recv_bound`. |
 | Host: carp_run_host, one thread | 113 | The workstation or BlackParrot, on one thread (`carp_run_host`). |
 | Host: graph objects, building a graph, coroutines; x86: buffers | 492 | Building and checking a graph; host coroutines for blocking stages (ucontext on x86, `carp__swap` on BlackParrot); x86 buffers. |
 

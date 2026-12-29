@@ -1,6 +1,6 @@
 # carp plan: overview
 
-Status: M1–M6 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on carp, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one carp graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `carp_yield`, byte-identical on x86, on the board and across four cells. After M5, ordered queues ([R15](../research/r15-ordered-queues.md), *from user*): tickets, a chunk pool and monoid/concatenation joins in carp.h; kvg2 on them is byte-identical and up to 25% faster when paths are uneven, and splitting long paths into blocks of curves (step 4) takes another 10% off. A CPU runtime for testing ([bringup.md](../bringup.md) B27, *from user*): x86 `carp_run` runs the worker loop and the tiles' queues on threads, with a deadlock watchdog and random interleavings (`scripts/carp-cpu-test.sh`). M6 ([milestone6.md](milestone6.md), *from user*): every stage is written in blocking style, a loop whose `carp_pop` and `carp_emit` wait, run as a coroutine over the same scheduler; step functions and `carp_deep_call` are gone from the API. Next: larger scenes across cells on a cloud instance (*from user*, R12).
+Status: M1–M7 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on carp, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one carp graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `carp_yield`, byte-identical on x86, on the board and across four cells. After M5, ordered queues ([R15](../research/r15-ordered-queues.md), *from user*): tickets, a chunk pool and monoid/concatenation joins in carp.h; kvg2 on them is byte-identical and up to 25% faster when paths are uneven, and splitting long paths into blocks of curves (step 4) takes another 10% off. A CPU runtime for testing ([bringup.md](../bringup.md) B27, *from user*): x86 `carp_run` runs the worker loop and the tiles' queues on threads, with a deadlock watchdog and random interleavings (`scripts/carp-cpu-test.sh`). M6 ([milestone6.md](milestone6.md), *from user*): every stage is written in blocking style, a loop whose `carp_pop` and `carp_emit` wait, run as a coroutine over the same scheduler; step functions and `carp_deep_call` are gone from the API. M7 ([milestone7.md](milestone7.md), *from user*): the host is a stage; `carp_start` returns the host's `carp_io`, and the host feeds and reads queues with `carp_emit`/`carp_pop`/`carp_close` while the graph runs, until it closes them (`carp_wait`). On x86, the board and across cells in simulation (replicant patch 0004). Next: larger scenes across cells on a cloud instance (*from user*, R12).
 
 **Provenance and status labels used in this plan**
 
@@ -107,6 +107,10 @@ Left for later, from the earlier outline (*from user:* hardware changes are opti
 
 *From user* (2026-12-28): "Definitely switch to blocking style away from the state monads. This is much easier code to read and maintain." Each stage is a plain loop; `carp_pop` waits for input and returns 0 at end of stream, `carp_emit` waits for room. Underneath, a stage is a coroutine that a step resumes until it waits, on a DRAM stack by default, so the worker loop, the queues and R4's guarantee are unchanged. Design and measurements: [milestone6.md](milestone6.md).
 
+### 3.7 M7: the host as a stage
+
+*From user* (2026-12-28): "There should be input and output queues that are driven by the host. A graph can have multiple host-managed input and output queues," and "Can we reuse carp_io, carp_emit, carp_pop, carp_close for the queue operations, and just define them differently on host/device?" `carp_host_stage(g)` gives the host a stage outside the scheduler; its queues reach the graph through rings and the tiles' send and recv steps (or directly, under `carp_run_host`). `carp_close` also ends one output of a device stage early. Design: [R17](../research/r17-host-queues.md); plan and measurements: [milestone7.md](milestone7.md).
+
 ## 4. Decisions this plan starts from
 
 | Topic | Decision | Source |
@@ -199,7 +203,7 @@ None at this level. Each milestone document has its own.
 | R14 | [r14-draw-stage-split.md](../research/r14-draw-stage-split.md) | Splitting koivg's draw step into stages; carp_yield for flattening (M5) |
 | R15 | [r15-ordered-queues.md](../research/r15-ordered-queues.md) | Out-of-order work and in-order joins: ticketed fan-out, the monoid join, concatenation as ordered join |
 | R16 | [r16-actor-model.md](../research/r16-actor-model.md) | carp as an actor system: what to take from Akka (dispatcher throughput, routers, priority, resizing, fusion, sharding) |
-| R17 | [r17-host-queues.md](../research/r17-host-queues.md) | The host as a stage: host-fed and host-read queues through the stage API, `carp_close`, graphs that run until the host closes (design) |
+| R17 | [r17-host-queues.md](../research/r17-host-queues.md) | The host as a stage: host-fed and host-read queues through the stage API, `carp_close`, graphs that run until the host closes (built in M7) |
 
 ## Appendix B. Measurements so far
 
