@@ -1,0 +1,19 @@
+{
+    // The zynq-parrot submodule (~600K files with its builds), the host tools
+    // in tools/host and tools/src (~125K), build/ and logs/ are far over the
+    // inotify watch limit (65,536): without these, VS Code can't watch the tree.
+    "files.watcherExclude": {
+        "**/zynq-parrot/**": true,
+        "**/tools/host/**": true,
+        "**/tools/src/**": true,
+        "**/build/**": true,
+        "**/logs/**": true
+    },
+    "search.exclude": {
+        "**/zynq-parrot/**": true,
+        "**/tools/host/**": true,
+        "**/tools/src/**": true,
+        "**/build/**": true,
+        "**/logs/**": true
+    }
+}
