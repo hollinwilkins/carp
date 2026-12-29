@@ -19,6 +19,7 @@ abstraction must keep, and the choices it leaves open.
 - [Dispatch on the tiles](#dispatch-on-the-tiles)
 - [Typed handles](#typed-handles)
   - [Handles are koibl_io's per-output blocks](#handles-are-koibl_ios-per-output-blocks)
+  - [Kind names](#kind-names)
   - [The rules for a handle](#the-rules-for-a-handle)
   - [Costs to measure](#costs-to-measure)
 - [Measuring](#measuring)
@@ -183,7 +184,7 @@ for a typed handle to one of its inputs or outputs, then runs its loop on
 inline functions specialized to that kind:
 
 ```c
-koibl_t2tdirect_out *d = koibl_io_get_out_t2tdirect(io, 0);
+koibl_spmc_out *d = koibl_io_get_out_spmc(io, 0);
 if (d) {
     // the fast loop, on d's own emit
 } else {
@@ -206,8 +207,9 @@ if (d) {
   a stage might give a preference the host weighs instead.
 - **Inputs and outputs are numbered apart** (`koibl_consume` and
   `koibl_produce` order), so getters need a direction:
-  `koibl_io_get_out_t2t(io, o)`, `koibl_io_get_in_t2t(io, i)`. Final names
-  are open; koibl's terms are input and output, not port.
+  `koibl_io_get_out_mpmc(io, o)`, `koibl_io_get_in_mpmc(io, i)`; koibl's
+  terms are input and output, not port. Names: see
+  [Kind names](#kind-names).
 - **Every typed path keeps the contract** above: reserve before the step,
   commit without waiting, records contiguous, end of stream and
   `koibl_close`, statistics. The slow parts (waits, refills, closing) stay
@@ -224,21 +226,21 @@ you wouldn't need to switch on type."
 out by its queue's kind, and a handle is a pointer to that block:
 
 ```c
-typedef struct { int *buf; int count, bound; koibl_mpmc *q; } koibl_t2t_out;      // today's fields, per output
-typedef struct { int *slot; int pos, end; koibl_ring *r; } koibl_t2tdirect_out;    // writes in place
-typedef struct { /* ring, credits */ } koibl_c2cdirect_out;
+typedef struct { int *buf; int count, bound; koibl_mpmc *q; } koibl_mpmc_out;     // today's fields, per output
+typedef struct { uint32_t ring, size, tail, head; int count, bound; } koibl_spsc_out; // the bridges' ring
+typedef struct { int *slot; int pos, end; koibl_mpmc *q; } koibl_spmc_out;         // writes in place
 
 typedef struct koibl_io {
     ...
     uint8_t out_kind[KOIBL_MAX_IO];
-    union { koibl_t2t_out t2t; koibl_t2tdirect_out direct; koibl_c2cdirect_out c2cdirect; } out[KOIBL_MAX_IO];
+    union { koibl_mpmc_out mpmc; koibl_spsc_out spsc; koibl_spmc_out spmc; } out[KOIBL_MAX_IO];
 } koibl_io;
 
-static inline koibl_t2tdirect_out *koibl_io_get_out_t2tdirect(koibl_io *io, int o) {
-    return io->out_kind[o] == KOIBL_Q_T2TDIRECT ? &io->out[o].direct : NULL;   // the only type check
+static inline koibl_spmc_out *koibl_io_get_out_spmc(koibl_io *io, int o) {
+    return io->out_kind[o] == KOIBL_Q_SPMC ? &io->out[o].spmc : NULL;   // the only type check
 }
-static inline void koibl_t2tdirect_emit(koibl_t2tdirect_out *h, int v) {
-    if (h->pos == h->end) koibl__t2tdirect_more(h);   // out of line: commit, reserve, maybe wait
+static inline void koibl_spmc_emit(koibl_spmc_out *h, int v) {
+    if (h->pos == h->end) koibl__spmc_more(h);   // out of line: commit, reserve, maybe wait
     h->slot[h->pos++] = v;                            // the handle's type says which code runs
 }
 ```
@@ -246,12 +248,29 @@ static inline void koibl_t2tdirect_emit(koibl_t2tdirect_out *h, int v) {
 - **No switch on kind in the loop:** the handle's C type picks the code;
   the getter is the one check.
 - **It follows the stage between tiles with no refresh:** `io` is at the
-  same DMEM address on every tile, so `&io->out[o].direct` is the same
+  same DMEM address on every tile, so `&io->out[o].spmc` is the same
   pointer everywhere, and the tile that resumes the stage has filled the
   block for it. On the CPU runtime and `koibl_run_host`, `io` doesn't move.
 - **The generic `koibl_emit(io, o, v)` stays** for stages that take no
   handle: a switch on `out_kind[o]`, or the common kind inline and the
   rest out of line.
+
+### Kind names
+
+*From user* (2026-12-29): "I like your naming suggestions. If the host
+queues have to be different, we can call them host_spsc." Kinds are named
+by who may write and read them, not by where they run, which is the
+host's choice ([milestone11.md](../planning/milestone11.md)):
+
+| Kind | Was called | What |
+|---|---|---|
+| `mpmc` | t2t | `koibl_mpmc`, today's queue |
+| `spsc` | c2c | the bridges' ring: one writer per word, no atomics, commits as frames; can cross cells |
+| `spmc` | t2tdirect | one producer, emits written straight into DRAM slots |
+| `host_spsc` | | the host's rings, only if they can't be `spsc` |
+
+What was called c2cdirect is not a kind: it is a producer given an `spsc`
+output into the consumer's cell, so the host leaves out the send stage.
 
 ### The rules for a handle
 
@@ -274,11 +293,11 @@ static inline void koibl_t2tdirect_emit(koibl_t2tdirect_out *h, int v) {
    across any number of waits.
 
    ```c
-   koibl_t2tdirect_out *h = koibl_io_get_out_t2tdirect(io, 0);   // keep it as long as you like
+   koibl_spmc_out *h = koibl_io_get_out_spmc(io, 0);             // keep it as long as you like
    int *slot = h->slot, pos = h->pos, end = h->end;              // copies of its fields
    while (pos < end) slot[pos++] = next();                       // fine: nothing here waits
    h->pos = pos;                                                 // write back before...
-   koibl_t2tdirect_emit(h, v);                                   // ...anything that can wait
+   koibl_spmc_emit(h, v);                                        // ...anything that can wait
    ```
 
 ### Costs to measure
