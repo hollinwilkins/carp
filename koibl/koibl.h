@@ -237,6 +237,9 @@ typedef struct {
 #ifndef KOIBL_BRIDGE_DIRECT
 #define KOIBL_BRIDGE_DIRECT 3       // a single-instance producer (1) or consumer (2) uses the ring itself (no send or recv, milestone11.md P3)
 #endif
+#ifndef KOIBL_HOST_DIRECT
+#define KOIBL_HOST_DIRECT 3         // the same for host queues (milestone11.md 4.13): a producer to the host (1), a consumer from it (2)
+#endif
 #ifndef KOIBL_BRIDGE_QP_CAP
 #define KOIBL_BRIDGE_QP_CAP 0       // q_p's capacity, a power of two; 0: KOIBL_BRIDGE_MAX_BATCH if the cell's rings have room, else less (hb_layout)
 #endif
@@ -2564,6 +2567,8 @@ struct koibl_queue {
     uint32_t eva;
     struct koibl_hq *hq;          // koibl_run_host's queue
     uint32_t cpu_hwm;            // the CPU runtime's high-water mark
+    uint32_t spsc_eva;           // a host queue its one stage uses directly: the tiles' koibl_spsc
+                                 // on its ring (koibl__dev_setup); 0: an mpmc
 };
 
 struct koibl_stage {
@@ -3592,6 +3597,10 @@ void koibl__hm_teardown(struct koibl__sess *S) {
 // ring_new lays out a ring of `words` data words for queue q (fed: the host
 // feeds q) with its header zeroed, and returns its device address and the
 // cell it is in.
+// A host ring's tiles' side (koibl_spsc) for a stage that uses it directly:
+// after the ring, on its own 128-byte line (ring_new writes it).
+#define KOIBL__RING_STATE(ring, words) ((ring) + ((4u * (8u + (uint32_t)(words)) + 127u) & ~127u))
+
 void koibl__dev_setup(struct koibl__sess *S, uint32_t (*ring_new)(koibl_queue *q, int fed, uint32_t words, int *cell)) {
     koibl_graph *g = S->g;
     koibl_stage *h = &g->host;
@@ -3610,6 +3619,21 @@ void koibl__dev_setup(struct koibl__sess *S, uint32_t (*ring_new)(koibl_queue *q
         R->ring = ring;
         R->size = size;
         if (!fed) R->tmp = malloc(4u * size);
+        // One stage instance on the tiles' end, and no other: it uses the ring
+        // itself, as P3's bridges do (milestone11.md 4.13). A consumer only if
+        // the ring holds the queue's capacity; a producer only if its bound
+        // fits a frame.
+        if (q->producers == 1 && q->consumers == 1) {
+            int b = -1;
+            for (int i = 0; i < g->n_user && b < 0; i++)
+                for (int k = 0; k < g->stages[i].n_out; k++)
+                    if (g->stages[i].out[k] == q) b = g->stages[i].bound[k];
+            if (fed ? (KOIBL_HOST_DIRECT & 2) && (uint32_t)q->cap <= size
+                    : (KOIBL_HOST_DIRECT & 1) && b >= 0 && (uint32_t)b + 1u <= size) {
+                q->spsc_eva = KOIBL__RING_STATE(ring, size);
+                continue;
+            }
+        }
         koibl_stage *s = &g->stages[g->n_stages];
         *s = (koibl_stage){ .g = g, .idx = g->n_stages++, .cell = cell };
         koibl_spsc *st = calloc(1, sizeof *st);   // the tiles' side of the ring (KOIBL_KIND_SEND, _RECV)
@@ -3627,6 +3651,7 @@ void koibl__dev_setup(struct koibl__sess *S, uint32_t (*ring_new)(koibl_queue *q
 
 void koibl__dev_teardown(struct koibl__sess *S) {
     koibl_graph *g = S->g;
+    for (int q = 0; q < g->n_queues; q++) g->queues[q].spsc_eva = 0;
     for (int k = g->n_user; k < g->n_stages; k++) free(g->stages[k].init);
     g->n_stages = g->n_user;
 }
@@ -3920,7 +3945,8 @@ static uint32_t bp_layout(koibl_graph *g, koibl_run_opts opts, koibl_run_stats *
     for (int q = 0; q < g->n_queues; q++) {
         koibl_queue *cq = &g->queues[q];
         cq->eva = alloc(koibl_mpmc_bytes_rv32(cq->cap), 128);
-        d.q[q] = (koibl_desc_queue){ cq->eva, (uint32_t)cq->cap, (uint32_t)cq->producers, 1 };
+        d.q[q] = cq->spsc_eva ? (koibl_desc_queue){ cq->spsc_eva, (uint32_t)cq->cap, 1, KOIBL_DESC_SPSC << 8 }   // a host ring, direct
+                              : (koibl_desc_queue){ cq->eva, (uint32_t)cq->cap, (uint32_t)cq->producers, 1 };
     }
     for (int i = 0; i < g->n_stages; i++) {
         koibl_stage *s = &g->stages[order[i]];
@@ -3999,9 +4025,11 @@ static const koibl__ring_ops bp_ops = { bp_op_load, bp_op_store, bp_op_write, bp
 static uint32_t bp_ring_new(koibl_queue *q, int fed, uint32_t words, int *cell) {
     (void)q; (void)fed;
     *cell = 0;
-    uint32_t r = alloc(4u * (8u + words), 128);
+    uint32_t r = alloc(KOIBL__RING_STATE(0, words) + 16u, 128);
     static const uint32_t zero[8];
     window_write(r, zero, sizeof zero);
+    const uint32_t st[4] = { r, words, 0, 0 };   // the tiles' koibl_spsc (KOIBL__RING_STATE)
+    window_write(KOIBL__RING_STATE(r, words), st, sizeof st);
     return r;
 }
 
@@ -5168,6 +5196,9 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
             // one producer instance, in this cell: its output writes in place (4.12)
             if (vq[q].cell2 < 0 && vq[q].cell == c && vq[q].producers == 1) dc->q[q].init |= KOIBL_DESC_SPMC << 8;
 #endif
+            // a host ring that its one stage uses directly (4.13), in the ring's cell
+            if (q < g->n_queues && g->queues[q].spsc_eva && vq[q].cell == c)
+                dc->q[q] = (koibl_desc_queue){ g->queues[q].spsc_eva, vq[q].cap, 1, KOIBL_DESC_SPSC << 8 };
         }
         for (int i = 0; i < nvs[c]; i++) {
             vstage *v = &vs[c][i];
@@ -5251,9 +5282,11 @@ static uint32_t hb_ring_new(koibl_queue *q, int fed, uint32_t words, int *cell_o
     if (c < 0) c = 0;
     if (c >= n_cells) { koibl__puts("koibl_start: a stage is placed in a cell this machine lacks\n"); koibl__abort(); }
     *cell_out = c;
-    uint32_t r = run_alloc(c, 4u * (8u + words), 128);
+    uint32_t r = run_alloc(c, KOIBL__RING_STATE(0, words) + 16u, 128);
     static const uint32_t zero[8];
     dev_write(r, zero, sizeof zero);
+    const uint32_t st[4] = { r, words, 0, 0 };   // the tiles' koibl_spsc (KOIBL__RING_STATE)
+    dev_write(KOIBL__RING_STATE(r, words), st, sizeof st);
     return r;
 }
 
