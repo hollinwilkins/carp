@@ -1,6 +1,6 @@
 # Milestone 11: explicit io types, typed handles over queue kinds
 
-Status: **in progress** (P1-P6 done), after M10, last of M12, M13, M10, M11 (*from user*, 2026-12-29). Runs "across cells" are on M13's two-cell bitstream, not the simulator (*from user*, 2026-12-29: "Don't bother with hardware simulation tests anymore"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **in progress** (P1-P7 done), after M10, last of M12, M13, M10, M11 (*from user*, 2026-12-29). Runs "across cells" are on M13's two-cell bitstream, not the simulator (*from user*, 2026-12-29: "Don't bother with hardware simulation tests anymore"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -61,7 +61,7 @@ Done when:
 | P4 | Host queues: the host rings as `spsc`, or `host_spsc` | Done ([4.9](#49-p4-as-built)): `spsc`; the tiles' `koibl__send` and `koibl__recv` are gone. hostq, hostq_idle, hostq_bench and backends pass; hostq_bench's round trip is +5% at w=1, the same at w=4 |
 | P5 | R18-Q1: a microbenchmark of in-place emits against the buffer and copy, by record length; `spmc` if it pays | Done ([4.10](#410-p5-spmc-is-dropped)): in place saves 13-16 cycles an item (3% at one item, 15% at 64), but only with a typed, strided emit; the layout `koibl_emit` could write in place costs every queue 5-8%. `spmc` is dropped |
 | P6 | The debug check (a generation counter every wait bumps) | Done ([4.11](#411-p6-as-built)): spans (`koibl_out_span`, `koibl_out_wrote`) and the kind getters on tiles and hosts; `-DKOIBL_DEBUG_HANDLES` fails a run that writes a span after a wait with `KOIBL_ERR_HANDLE`, on one cell and across cells. The release build is unchanged (switch 645 on both) |
-| P7 | Tests: x86 (jittered), the board, across cells; measurements | |
+| P7 | Tests: x86 (jittered), the board, across cells; measurements | Done ([5](#5-measurements)): x86 suite (23 tests, jittered) passes; the board set passes on manycore2c, one cell and across cells, and the grid checks (backends, handles, hostq on the 4×2; backends, handles on BlackParrot's 2×2) pass. Against M10: switch +9.7%, everything else within ±1% or faster; `koibl_io` 240 bytes (−28), `koibl_worker` +180 bytes |
 | P8 | Docs: bringup.md, R18, README's stage API, overview.md | |
 
 ## 4. Design
@@ -189,7 +189,25 @@ P3, on manycore2c across cells, against the same build with `-DKOIBL_BRIDGE_DIRE
 
 g1 across cells varies ±3% from run to run with any setting (three runs each of 0 and 3: 125.4-131.5 and 128.3-133.4), so its column shows no difference. hostq across cells is the same in every column (its host queues aren't bridges).
 
-Still to come (P7): `koibl_io`'s size (largest block times `KOIBL_MAX_IO`, in 4 KB of DMEM) against M9's; the worker's fill cost and `koibl_worker`'s size; the programs' cycles against M9 with every queue `mpmc`; the bridges as `spsc` stages against M9's; cross-cell programs with send and recv left out; then with `spmc` chosen, against the same programs with it forced off.
+P7, the milestone against M10 (5708ceb's header), both built and run on manycore2c the same day, one after the other (logs `logs/m11-p7-m10-set.txt`, `logs/m11-p7-m11-set.txt`). Every run passes.
+
+| Program | M10 | M11 | |
+|---|---|---|---|
+| switch (cycles a switch) | 588 | 645 | +9.7% (placement, above) |
+| yield w=1 | 2,124,314 | 2,100,161 | −1.1% |
+| g1_koibl w=1 / w=4 (cycles an item) | 496.75 / 125.06 | 492.32 / 125.17 | −0.9% / +0.1% |
+| prefix-sum | 9,431,527 | 9,444,055 | +0.1% |
+| g1_koibl across cells, w=4 | 132.04 (2,760 steps) | 128.01 (1,713 steps) | −3.1% (noise is ±3%) |
+| hostq across cells, w=1 / w=4 | 9,604,633 / 9,998,868 | 9,620,675 / 9,887,178 | +0.2% / −1.1% |
+| kvg across cells | 42,492,939 (365 steps) | 42,597,219 (156 steps) | +0.2% |
+| kvg2 across cells | 23,374,119 (886 steps) | 23,248,759 (386 steps) | −0.5% |
+| kvg2 across cells, ordered | 23,985,046 (573 steps) | 23,846,856 (372 steps) | −0.6% |
+
+hostq_bench's round trip at one worker is the one other loss (+5%, 4.9).
+
+Sizes, from g1_koibl's kernel (`riscv32-unknown-elf-dramfs-nm -S`): `koibl_io` is 240 bytes against M10's 268 (M10 kept six arrays of `KOIBL_MAX_IO` per port, queue pointers, bounds, counts, buffers and both capacities; M11 has one block per port, a union of the kinds). `koibl_worker` is 1,672 bytes against 1,492 (+180, the kind tests in the scan and the step). The kernel's text is 10,960 bytes against 9,792 (+1,168: the `spsc` paths, `koibl__copy` and the spans), all of it outside the hot path except the worker's growth.
+
+The plan's other comparisons were made in their phases: bridges as `spsc` stages against M10's in P2 (the P1 column above is M10's runtime with the blocks), and cross-cell programs without send and recv in P3. `spmc` was dropped in P5, so there is nothing to force off.
 
 ## 6. Open questions
 
