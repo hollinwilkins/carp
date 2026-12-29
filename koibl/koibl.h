@@ -191,7 +191,8 @@ typedef struct {
     uint32_t mode;
     uint32_t sp;           // its stack pointer while it waits; 0 not started
     uint32_t gen;          // DMEM mode: times it has waited (which copy is current)
-    uint32_t _pad;
+    uint32_t dbg_gen;      // -DKOIBL_DEBUG_HANDLES: its waits and mid-step commits
+                           // (koibl_io.gen while it runs, wherever it runs)
 } koibl_coro;
 #define KOIBL_CORO_BYTES 32u
 #define KOIBL_CORO_DRAM_MODE 0u
@@ -267,6 +268,7 @@ typedef struct koibl_spsc {
 #define KOIBL_ERR_MAGIC 1
 #define KOIBL_ERR_KIND  2
 #define KOIBL_ERR_STACKS 3  // the stack heap is too small (koibl_desc.stack_need has the bytes)
+#define KOIBL_ERR_HANDLE 4  // -DKOIBL_DEBUG_HANDLES: a stage used a span after a wait (koibl_out_wrote)
 
 typedef uint32_t koibl_dptr;    // a manycore address (DRAM or tile memory)
 
@@ -653,6 +655,9 @@ typedef struct koibl_io {
     int wait;                        // a blocking stage's wait, as `pending` (KOIBL__WAIT_WORD)
     const volatile int32_t *watch;   // wait KOIBL__WAIT_WORD: the word, and what it held
     int32_t seen;
+#ifdef KOIBL_DEBUG_HANDLES
+    uint32_t gen;                    // waits and steps so far (koibl_out_span, koibl_out_wrote)
+#endif
 } koibl_io;
 
 typedef koibl_status (*koibl_step_fn)(void *state, koibl_io *io);
@@ -681,6 +686,12 @@ typedef struct {
     volatile int *done_count;         // DRAM word: instances finished
     int bulk;                         // 1: a stage runs only when all its inputs
                                       // are closed (one stage at a time, as on a GPU)
+#ifdef KOIBL_DEBUG_HANDLES
+    volatile uint32_t *error;         // the descriptor's error word (KOIBL_ERR_HANDLE)
+#define KOIBL__RT_ERROR(p) , (p)
+#else
+#define KOIBL__RT_ERROR(p)
+#endif
 } koibl_rt_graph;
 
 // The out-of-line parts of the pop and emit calls (the worker loop, below):
@@ -722,6 +733,39 @@ static inline void koibl_emit_n(koibl_io *io, int o, const int *v, int n) {
 }
 // Items the stage can emit on output o before the next koibl_emit may wait.
 static inline int koibl_room(const koibl_io *io, int o) { return io->out[o].h.bound - io->out[o].h.count; }
+
+// Handles (milestone11.md 4.1, 4.11; R18). A span of output o: where its next
+// items go and how many fit before an emit would wait. Write up to `room`
+// items at `at`, then call koibl_out_wrote with how many. Every output kind
+// has one (on the tiles, the step's buffer or the ring itself), so a loop
+// over a span runs at memory speed whatever the host chose. The field rule:
+// no wait (koibl_pop, koibl_emit, koibl_yield, ...) between taking a span and
+// koibl_out_wrote, since after one the stage may be on another tile with
+// other room. -DKOIBL_DEBUG_HANDLES checks it: the run fails with
+// KOIBL_ERR_HANDLE.
+typedef struct { int *at; int room; uint32_t gen; } koibl_span;
+void koibl__handle_fault(koibl_io *io, int o);
+static inline koibl_span koibl_out_span(koibl_io *io, int o) {
+    koibl_out_head *h = &io->out[o].h;
+#ifdef KOIBL_DEBUG_HANDLES
+    return (koibl_span){ h->buf + h->count, h->bound - h->count, io->gen };
+#else
+    return (koibl_span){ h->buf + h->count, h->bound - h->count, 0 };
+#endif
+}
+static inline void koibl_out_wrote(koibl_io *io, int o, koibl_span s, int n) {
+#ifdef KOIBL_DEBUG_HANDLES
+    if (s.gen != io->gen || n > s.room) { koibl__handle_fault(io, o); return; }   // the items are dropped
+#else
+    (void)s;
+#endif
+    io->out[o].h.count += n;
+}
+// A port's typed block, or NULL if the host chose another kind for it.
+static inline koibl_mpmc_out *koibl_io_get_out_mpmc(koibl_io *io, int o) { return KOIBL_OUT_KIND(io->kinds, o) == KOIBL_KIND_MPMC ? &io->out[o].mpmc : 0; }
+static inline koibl_spsc_out *koibl_io_get_out_spsc(koibl_io *io, int o) { return KOIBL_OUT_KIND(io->kinds, o) == KOIBL_KIND_SPSC ? &io->out[o].spsc : 0; }
+static inline koibl_mpmc_in *koibl_io_get_in_mpmc(koibl_io *io, int i) { return KOIBL_IN_KIND(io->kinds, i) == KOIBL_KIND_MPMC ? &io->in[i].mpmc : 0; }
+static inline koibl_spsc_in *koibl_io_get_in_spsc(koibl_io *io, int i) { return KOIBL_IN_KIND(io->kinds, i) == KOIBL_KIND_SPSC ? &io->in[i].spsc : 0; }
 // Closes output o now (milestone7.md 4.5): what the stage emitted there is
 // committed, and its consumers see end of stream once they have it all.
 // Returning closes the outputs still open. Emitting on o afterwards is an error.
@@ -793,6 +837,7 @@ typedef struct koibl_io {
     const volatile int32_t *watch;   // wait KOIBL__WAIT_WORD (koibl_yield_on)
     int32_t seen;
     struct koibl__sess *host;         // the host's own io (koibl_start): its run (milestone7.md 4.3)
+    uint32_t gen;                     // a blocking stage's waits (koibl_out_span, -DKOIBL_DEBUG_HANDLES)
 } koibl_io;
 int koibl_try_pop(koibl_io *io, int i, int *out, int max);
 int koibl_pop(koibl_io *io, int i, int *out, int max);
@@ -801,6 +846,19 @@ int koibl_pop_any(koibl_io *io, int *in, int *out, int max);
 void koibl_emit(koibl_io *io, int o, int v);
 void koibl_emit_n(koibl_io *io, int o, const int *v, int n);
 int koibl_room(const koibl_io *io, int o);
+// Handles, as on the tiles. A host's span is a buffer that koibl_out_wrote
+// emits; a host's ports have no typed blocks, so the getters give NULL.
+typedef struct { int *at; int room; uint32_t gen; } koibl_span;
+koibl_span koibl_out_span(koibl_io *io, int o);
+void koibl_out_wrote(koibl_io *io, int o, koibl_span s, int n);
+typedef struct koibl_mpmc_out koibl_mpmc_out;
+typedef struct koibl_spsc_out koibl_spsc_out;
+typedef struct koibl_mpmc_in koibl_mpmc_in;
+typedef struct koibl_spsc_in koibl_spsc_in;
+static inline koibl_mpmc_out *koibl_io_get_out_mpmc(koibl_io *io, int o) { (void)io; (void)o; return 0; }
+static inline koibl_spsc_out *koibl_io_get_out_spsc(koibl_io *io, int o) { (void)io; (void)o; return 0; }
+static inline koibl_mpmc_in *koibl_io_get_in_mpmc(koibl_io *io, int i) { (void)io; (void)i; return 0; }
+static inline koibl_spsc_in *koibl_io_get_in_spsc(koibl_io *io, int i) { (void)io; (void)i; return 0; }
 void koibl_close(koibl_io *io, int o);
 void *koibl_state(void);
 koibl_io *koibl_stage_io(void);
@@ -1453,6 +1511,9 @@ static int pool[KOIBL_BUF_WORDS];
 static koibl_io io;
 void *koibl__state;
 static local_stage *cur;                // the stage whose step is running (koibl_close)
+#ifdef KOIBL_DEBUG_HANDLES
+static volatile uint32_t *run_error;    // the descriptor's error word
+#endif
 
 // spsc ports (milestone11.md 4.2), out of line: a stage whose ports are all
 // mpmc never runs this code. The ring's format is in the bridges' comment;
@@ -1774,6 +1835,9 @@ static inline __attribute__((always_inline)) void worker_init(koibl_rt_graph *g)
 
 int koibl_worker(koibl_rt_graph *g) {
     worker_init(g);
+#ifdef KOIBL_DEBUG_HANDLES
+    run_error = g->error;
+#endif
     int ran_total = 0;
     while (*g->done_count < g->n) {
         int ran = 0;
@@ -1816,6 +1880,17 @@ int koibl_worker(koibl_rt_graph *g) {
 static uint32_t coro_area[CORO_WORDS] __attribute__((aligned(16)));
 static uint32_t worker_sp, coro_sp;
 static koibl_coro *running;              // the coroutine this tile is running
+
+// -DKOIBL_DEBUG_HANDLES: a wait, or a commit inside a step, makes the spans
+// taken before it stale. The count is the stage's own (in its koibl_coro),
+// so it follows the stage to whichever tile resumes it; a per-tile count
+// can come back to the same value there.
+static inline void gen_bump(void) {
+#ifdef KOIBL_DEBUG_HANDLES
+    if (running) io.gen = ++running->dbg_gen;
+    else io.gen++;
+#endif
+}
 static koibl_coro *resident;             // whose stack coro_area holds
 static uint32_t resident_gen;
 #define CORO_DONE (-1)                  // io.wait: the stage function returned
@@ -1852,8 +1927,18 @@ __asm__(".pushsection .text,\"ax\",@progbits\n"
 
 void koibl__yield(void) {
     if (!running) bsg_fail();                   // a wait outside a blocking stage
+    gen_bump();                                  // every wait: spans taken before it are stale
     koibl__coro_switch(&coro_sp, worker_sp);
 }
+
+// koibl_out_wrote on a stale span (-DKOIBL_DEBUG_HANDLES): the run fails.
+#ifdef KOIBL_DEBUG_HANDLES
+KOIBL__COLD void koibl__handle_fault(koibl_io *iop, int o) {
+    (void)iop; (void)o;
+    if (run_error) *run_error = KOIBL_ERR_HANDLE;
+    koibl_fence();
+}
+#endif
 
 void koibl_yield(void) {
     io.wait = 1;
@@ -1893,6 +1978,9 @@ koibl_status koibl__coro_step(void *p, koibl_io *iop) {
     io.wait = 0;
     koibl__state = koibl_ptr(k.state);
     running = c;
+#ifdef KOIBL_DEBUG_HANDLES
+    io.gen = k.dbg_gen;
+#endif
     uint32_t sp = k.sp;
     if (!sp) {                                  // a new stage: a frame for koibl__coro_switch to pop
         sp = top - CORO_FRAME;
@@ -1972,6 +2060,7 @@ void koibl__emit_wait(koibl_io *iop, int o, int n) {
     koibl__commit(o);
     iop->emitted += iop->out[o].h.count;
     iop->out[o].h.count = 0;
+    gen_bump();                                  // o's buffer starts over: spans are stale
     if (KOIBL_OUT_KIND(iop->kinds, o) ? spsc_reserve(o) : koibl_mpmc_reserve(iop->out[o].mpmc.q, iop->out[o].h.bound)) return;
     iop->held &= ~(1 << o);
     iop->wait = 1;
@@ -1991,6 +2080,7 @@ KOIBL__COLD void koibl_close(koibl_io *iop, int o) {
     }
     iop->out[o].h.count = 0;
     iop->out[o].h.bound = 0;
+    gen_bump();
     koibl_fence();                               // the commit lands before the close
     if (KOIBL_OUT_KIND(iop->kinds, o)) spsc_close(iop->out[o].spsc.c);
     else koibl_amoadd(&iop->out[o].mpmc.q->open, -1);
@@ -2229,7 +2319,7 @@ int koibl_kernel(uint32_t desc_eva) {
     KOIBL_TRACE(4);
     if (!d->error && __bsg_id < (int)d->workers) {
         koibl_rt_graph g = { d->n_stages, (koibl_rt_stage *)d->rt_stages,
-                            (volatile int *)d->done_count, d->bulk };
+                            (volatile int *)d->done_count, d->bulk KOIBL__RT_ERROR(&d->error) };
         int steps = koibl_worker(&g);
         KOIBL_TRACE(5);
         koibl_amoadd((volatile int *)&d->steps, steps);
@@ -2260,7 +2350,7 @@ int koibl_device_main(koibl_step_fn const *kinds, int n_kinds) {
         int err = *koibl_tile_ptr(0, 0, &koibl_mbox[KOIBL_MB_ERROR]);
         if (!err && id < (int)d->workers) {
             koibl_rt_graph g = { d->n_stages, (koibl_rt_stage *)d->rt_stages,
-                                (volatile int *)d->done_count, d->bulk };
+                                (volatile int *)d->done_count, d->bulk KOIBL__RT_ERROR(&d->error) };
             int steps = koibl_worker(&g);
             koibl_amoadd((volatile int *)&d->steps, steps);
         }
@@ -2704,6 +2794,33 @@ int koibl_room(const koibl_io *io, int o) {
     return io->h->s->bound[o] - io->h->count[o];
 }
 
+// A host's span: a buffer per output and thread, emitted by koibl_out_wrote.
+#define KOIBL__SPAN_WORDS 256
+#ifdef KOIBL__HOSTED
+static __thread int span_buf[KOIBL_STAGE_IO][KOIBL__SPAN_WORDS];
+#else
+static int span_buf[KOIBL_STAGE_IO][KOIBL__SPAN_WORDS];   // BlackParrot: one thread
+#endif
+// -DKOIBL_DEBUG_HANDLES: a stale span, as on the tiles: its items are
+// dropped, and the run's error is KOIBL_ERR_HANDLE (the finish hooks read it).
+static volatile uint32_t koibl__span_fault;
+koibl_span koibl_out_span(koibl_io *io, int o) {
+    int room = koibl_room(io, o);
+    if (room > KOIBL__SPAN_WORDS) room = KOIBL__SPAN_WORDS;
+    return (koibl_span){ span_buf[o], room, io->gen };
+}
+void koibl_out_wrote(koibl_io *io, int o, koibl_span s, int n) {
+#ifdef KOIBL_DEBUG_HANDLES
+    if (s.gen != io->gen || n > s.room) {
+        if (!koibl__span_fault)
+            koibl__puts("koibl: a stage used a span after a wait (KOIBL_DEBUG_HANDLES)\n");
+        koibl__span_fault = 1;
+        return;
+    }
+#endif
+    if (n > 0) koibl_emit_n(io, o, s.at, n);
+}
+
 // koibl_close (milestone7.md 4.5). koibl_run_host's emits are in the queue
 // already; the CPU runtime commits them first (its close hook).
 void koibl_close(koibl_io *io, int o) {
@@ -2840,7 +2957,7 @@ int koibl__rh_scan(struct koibl__rh *rh) {
         struct koibl_hio h;
         if (s->coro) {
             s->co_hio = (struct koibl_hio){ .s = s, .held = (1 << s->n_out) - 1 };
-            s->co_io = (koibl_io){ .final = s->n_in ? final : 0, .h = &s->co_hio, .coro = 1 };
+            s->co_io = (koibl_io){ .final = s->n_in ? final : 0, .h = &s->co_hio, .coro = 1, .gen = s->co_io.gen };
             r = koibl__coro_resume(s);
             io = &s->co_io;
         } else {
@@ -2870,6 +2987,8 @@ int koibl__rh_scan(struct koibl__rh *rh) {
 
 koibl_run_stats koibl__rh_finish(struct koibl__rh *rh) {
     rh->st.cycles = koibl_cycles() - rh->c0;
+    if (koibl__span_fault && !rh->st.error) rh->st.error = KOIBL_ERR_HANDLE;
+    koibl__span_fault = 0;
     return rh->st;
 }
 
@@ -3490,7 +3609,9 @@ void koibl__co_free(struct koibl__co *c) {
 }
 
 static void co_yield_why(int why) {
-    ((koibl_stage *)co_current()->arg)->co_io.wait = why;
+    koibl_io *io = &((koibl_stage *)co_current()->arg)->co_io;
+    io->wait = why;
+    io->gen++;                                   // spans taken before this wait are stale
     koibl__co_suspend();
 }
 static void co_yield(void) { co_yield_why(1); }
@@ -4176,7 +4297,7 @@ static int try_step(crt *r, cstage *c, int *buf, cworker *w) {
     koibl_status st;
     int pending;
     if (c->coro) {
-        c->s->co_io = (koibl_io){ .final = final, .h = h, .coro = 1 };
+        c->s->co_io = (koibl_io){ .final = final, .h = h, .coro = 1, .gen = c->s->co_io.gen };
         st = koibl__coro_resume(c->s);
         pending = c->s->co_io.pending;
         if (pending == KOIBL__WAIT_WORD) { c->watch = c->s->co_io.watch; c->seen = c->s->co_io.seen; }
@@ -4364,6 +4485,8 @@ static koibl_run_stats cpu_finish(koibl_graph *g, crt *r) {
     cworker *w = cpu_w;
     pthread_join(r->dog, NULL);
     st.error = r->error;
+    if (koibl__span_fault && !st.error) st.error = KOIBL_ERR_HANDLE;
+    koibl__span_fault = 0;
     // A stopped worker leaves at its next scan; one stuck inside a step or a
     // queue operation never does: report it and give up on the process.
     for (int t = 0; t < threads; t++) {
@@ -4919,6 +5042,7 @@ static void hb_collect(koibl_run_stats *st) {
         dev_read(&hb_d[c], hb_desc_eva[c], sizeof hb_d[c]);
         if (hb_d[c].error) st->error = hb_d[c].error;
         if (hb_d[c].error == KOIBL_ERR_STACKS) koibl__report_stacks(hb_d[c].stack_need, hb_d[c].stack_heap_bytes);
+        if (hb_d[c].error == KOIBL_ERR_HANDLE) koibl__puts("koibl: a stage used a span after a wait (KOIBL_DEBUG_HANDLES)\n");
         st->steps += hb_d[c].steps;
     }
 }

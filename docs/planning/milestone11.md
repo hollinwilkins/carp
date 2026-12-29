@@ -1,6 +1,6 @@
 # Milestone 11: explicit io types, typed handles over queue kinds
 
-Status: **in progress** (P1-P4 done), after M10, last of M12, M13, M10, M11 (*from user*, 2026-12-29). Runs "across cells" are on M13's two-cell bitstream, not the simulator (*from user*, 2026-12-29: "Don't bother with hardware simulation tests anymore"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **in progress** (P1-P6 done), after M10, last of M12, M13, M10, M11 (*from user*, 2026-12-29). Runs "across cells" are on M13's two-cell bitstream, not the simulator (*from user*, 2026-12-29: "Don't bother with hardware simulation tests anymore"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -59,8 +59,8 @@ Done when:
 | P2 | `spsc`: the bridge ring as a kind; send and recv as ordinary stages over it (`mpmc` in, `spsc` out; `spsc` in, `mpmc` out) | Done ([4.7](#47-p2-as-built)): send and recv are one step, `koibl__copy`; bridges as fast as P1's or faster (g1 across cells −6%, kvg and kvg2 within 1%) |
 | P3 | The host leaves out send and recv for single-instance producers and consumers | Done ([4.8](#48-p3-as-built)): send goes for every single-instance producer; recv goes only where the ring holds the queue's capacity. kvg2 across cells −2.4% with 57% fewer steps, the rest within noise |
 | P4 | Host queues: the host rings as `spsc`, or `host_spsc` | Done ([4.9](#49-p4-as-built)): `spsc`; the tiles' `koibl__send` and `koibl__recv` are gone. hostq, hostq_idle, hostq_bench and backends pass; hostq_bench's round trip is +5% at w=1, the same at w=4 |
-| P5 | R18-Q1: a microbenchmark of in-place emits against the buffer and copy, by record length; `spmc` if it pays | |
-| P6 | The debug check (a generation counter every wait bumps) | |
+| P5 | R18-Q1: a microbenchmark of in-place emits against the buffer and copy, by record length; `spmc` if it pays | Done ([4.10](#410-p5-spmc-is-dropped)): in place saves 13-16 cycles an item (3% at one item, 15% at 64), but only with a typed, strided emit; the layout `koibl_emit` could write in place costs every queue 5-8%. `spmc` is dropped |
+| P6 | The debug check (a generation counter every wait bumps) | Done ([4.11](#411-p6-as-built)): spans (`koibl_out_span`, `koibl_out_wrote`) and the kind getters on tiles and hosts; `-DKOIBL_DEBUG_HANDLES` fails a run that writes a span after a wait with `KOIBL_ERR_HANDLE`, on one cell and across cells. The release build is unchanged (switch 645 on both) |
 | P7 | Tests: x86 (jittered), the board, across cells; measurements | |
 | P8 | Docs: bringup.md, R18, README's stage API, overview.md | |
 
@@ -138,7 +138,28 @@ The host rings needed no change. They already had the spsc layout: the same head
 
 ### 4.6 The debug check (P6)
 
-Under `KOIBL_DEBUG_HANDLES`, every block has a generation word that every wait increments, and the inline operations take the generation read when the stage copied the fields; a mismatch traps with the stage and output. The release build has neither.
+Under `KOIBL_DEBUG_HANDLES`, every block has a generation word that every wait increments, and the inline operations take the generation read when the stage copied the fields; a mismatch traps with the stage and output. The release build has neither. (As built, the count is per stage and a mismatch fails the run: [4.11](#411-p6-as-built).)
+
+### 4.10 P5: `spmc` is dropped
+
+`tests/emitbench` (M11-Q1, R18-Q1) runs one stage on one tile. It pushes 2,000 records of L items through a `koibl_mpmc` of its own and pops each back, either through a DMEM buffer the commit copies (what `koibl_emit` does) or straight into the slots (what `spmc` would do). Cycles per item, on manycore2c:
+
+| L | copy | in place | saved |
+|---|---|---|---|
+| 1 | 513.5 | 500.2 | 2.6% |
+| 4 | 195.3 | 180.8 | 7.4% |
+| 16 | 125.3 | 109.3 | 12.8% |
+| 64 | 106.9 | 90.5 | 15.3% |
+
+The saving is the copy, 13-16 cycles an item. But an `mpmc` slot is `{seq, value}`, so the slots are strided: the generic `koibl_emit`, whose buffer is a plain array of items (and `koibl_out_span`'s `at`), can't be the slots. Splitting the slots into a sequence array and a value array would make them linear, and that was tried. It cost every queue: yield +8%, g1 +5%, and the benchmark's own copy path +8% (523.6 / 206.3 / 134.0 / 115.3), with in place only back where the interleaved copy was. So in place pays only through a typed `koibl_spmc_emit` that knows the stride, for stages written against it, and only for records of 16 items or more. That is not worth a kind. A single-instance producer across cells already writes the ring in place (P3), which is where long records went in the programs measured. `spmc` is dropped, and the kinds stay `mpmc` and `spsc`.
+
+### 4.11 P6 as built
+
+- **Spans.** `koibl_out_span(io, o)` gives `{at, room, gen}`: where the next items go and how many fit before an emit would wait. On the tiles that is the step's buffer, or the ring itself for an `spsc` output that writes in place. `koibl_out_wrote(io, o, span, n)` adds n. A host has a per-output buffer (256 words, per thread on x86) that `koibl_out_wrote` emits. `koibl_io_get_out_mpmc`, `_spsc` and the `in` pair give a port's block, or NULL if its kind differs (always NULL on a host).
+- **The check.** Under `-DKOIBL_DEBUG_HANDLES` a span carries the stage's generation, which every wait (`koibl__yield`, so every `koibl_pop`, `koibl_emit`, `koibl_yield` that blocks) and every commit inside a step increments. `koibl_out_wrote` with an older generation, or with more than `room`, drops the items and sets the descriptor's error word to `KOIBL_ERR_HANDLE` (4). `hb_collect` names it, and on a host the run's `error` is the same. The run goes on, so the test can read what happened.
+- **The count lives in the stage's `koibl_coro`** (`dbg_gen`, its old padding word), not in the worker. A per-tile count missed the misuse: the stage resumed on another tile whose count happened to match. The host's `co_io` is rebuilt every step, so it keeps `gen` across the rebuild.
+- **Release builds have none of it.** The first version kept the error pointer, its static and the fault function in every build, and switch went from 645 to 675 cycles (I-cache placement, as in P2). Under `#ifdef`, switch is 645 again and the binary's hot code is P4's.
+- **`tests/handles`**: a generator that writes through spans and a checking sink. It passes on hb and cpu, with and without the debug build, and across cells (`HANDLES_SPREAD=1`, where the span is the bridge ring). `HANDLES_MISUSE=1` yields inside its fourth span, and the debug build reports `error=4` on every backend. handles, handles-debug and handles-misuse are in `scripts/koibl-cpu-test.sh`, and the x86 suite passes (23 tests, jittered).
 
 ## 5. Measurements
 
@@ -172,7 +193,7 @@ Still to come (P7): `koibl_io`'s size (largest block times `KOIBL_MAX_IO`, in 4 
 
 ## 6. Open questions
 
-- **M11-Q1** (P5): Is the in-place gain worth having (R18-Q1)? A stage switch is about 423 cycles and the copy about 2 cycles a word, so it likely matters only for long records. If not, `spmc` is dropped.
+- **M11-Q1** (P5), *answered*: Is the in-place gain worth having (R18-Q1)? A stage switch is about 423 cycles and the copy about 2 cycles a word, so it likely matters only for long records. If not, `spmc` is dropped. Answer: 13-16 cycles an item, only through a typed, strided emit; `spmc` is dropped ([4.10](#410-p5-spmc-is-dropped)).
 - **M11-Q2** (P1): Does a union of blocks fit DMEM with `KOIBL_MAX_IO` outputs, or does `koibl_io` need blocks sized per stage (a table of offsets the worker uses)?
 - **M11-Q3** (P3): Does a producer that writes straight into another cell's ring stop more often than it does with send between them? With send, the producer emits into `q_p`, in its own cell's DRAM, and only send waits when the ring (`KOIBL_RING_WORDS`, 112 words) is full; `q_p` absorbs up to 64 more items meanwhile. Without send, a full ring stops the producer itself. Measure on g1_koibl and kvg2 across cells; if it does, the fix is the spill below (overflow into the producer's own DRAM, drained by a send stage), or a larger ring.
 - **M11-Q4** (P2), *answered by user* (2026-12-29): "tile's memory if it fits, spill to DRAM." See [4.5](#45-where-an-spsc-ring-lives).
