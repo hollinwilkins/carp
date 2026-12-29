@@ -1,0 +1,166 @@
+diff --git a/libraries/bsg_manycore_cuda.cpp b/libraries/bsg_manycore_cuda.cpp
+index 7220bd8e..ac44f57d 100644
+--- a/libraries/bsg_manycore_cuda.cpp
++++ b/libraries/bsg_manycore_cuda.cpp
+@@ -1809,18 +1809,23 @@ int hb_mc_device_podv_try_launch_tile_groups(hb_mc_device_t *device,
+  * @return pod_done  The pod on which a tile-group just completed
+  */
+ static
+-int hb_mc_device_podv_wait_for_tile_group_finish_any(hb_mc_device_t *device,
+-                                                     hb_mc_pod_id_t *podv,
+-                                                     int podc,
+-                                                     hb_mc_pod_id_t *pod_done)
++int hb_mc_device_podv_wait_for_tile_group_finish_any_timeout(hb_mc_device_t *device,
++                                                             hb_mc_pod_id_t *podv,
++                                                             int podc,
++                                                             hb_mc_pod_id_t *pod_done,
++                                                             long timeout)
+ {
+         bsg_pr_dbg("%s: calling\n", __func__);
+ 
+         while (true) {
+                 hb_mc_request_packet_t rqst;
+ 
+-                // perform a blocking read from the request fifo
+-                BSG_CUDA_CALL(hb_mc_manycore_request_rx(device->mc, &rqst, -1));
++                // read from the request fifo: blocking with timeout -1;
++                // otherwise HB_MC_TIMEOUT when no packet came in time
++                int rx = hb_mc_manycore_request_rx(device->mc, &rqst, timeout);
++                if (rx == HB_MC_TIMEOUT && timeout != -1)
++                        return HB_MC_TIMEOUT;
++                BSG_CUDA_CALL(rx);
+ 
+                 #ifdef DEBUG
+                 char pkt_str[256];
+@@ -1885,6 +1890,67 @@ int hb_mc_device_podv_wait_for_tile_group_finish_any(hb_mc_device_t *device,
+         }
+ }
+ 
++static
++int hb_mc_device_podv_wait_for_tile_group_finish_any(hb_mc_device_t *device,
++                                                     hb_mc_pod_id_t *podv,
++                                                     int podc,
++                                                     hb_mc_pod_id_t *pod_done)
++{
++        return hb_mc_device_podv_wait_for_tile_group_finish_any_timeout(device, podv, podc,
++                                                                        pod_done, -1);
++}
++
++/**
++ * Launches the kernel invocations enqueued on pods and returns at once
++ * (hb_mc_device_podv_kernels_execute without the wait). Follow with
++ * hb_mc_device_podv_kernels_poll() until it reports them done.
++ * @param[in]  device        Pointer to device
++ * @param[in]  podv          Vector of Pod IDs
++ * @param[in]  podc          Number of Pod IDs
++ * @return HB_MC_SUCCESS if succesful. Otherwise an error code is returned.
++ */
++int hb_mc_device_podv_kernels_start(hb_mc_device_t *device,
++                                    hb_mc_pod_id_t *podv,
++                                    int podc)
++{
++        return hb_mc_device_podv_try_launch_tile_groups(device, podv, podc);
++}
++
++/**
++ * Lets kernels started with hb_mc_device_podv_kernels_start() go on for
++ * at most `timeout` evaluations of the model (0: one), handling any
++ * finish packet that comes in (and launching what waits for it).
++ * @param[in]  device        Pointer to device
++ * @param[in]  podv          Vector of Pod IDs
++ * @param[in]  podc          Number of Pod IDs
++ * @param[in]  timeout       Evaluations to wait for a packet, >= 0
++ * @param[out] done          1 once every tile group has finished, else 0
++ * @return HB_MC_SUCCESS if succesful. Otherwise an error code is returned.
++ */
++int hb_mc_device_podv_kernels_poll(hb_mc_device_t *device,
++                                   hb_mc_pod_id_t *podv,
++                                   int podc,
++                                   long timeout,
++                                   int *done)
++{
++        *done = 0;
++        if (timeout < 0)
++                return HB_MC_INVALID;
++        if (hb_mc_device_podv_all_tile_groups_finished(device, podv, podc) == HB_MC_SUCCESS) {
++                *done = 1;
++                return HB_MC_SUCCESS;
++        }
++        hb_mc_pod_id_t pod;
++        int r = hb_mc_device_podv_wait_for_tile_group_finish_any_timeout(device, podv, podc,
++                                                                         &pod, timeout);
++        if (r == HB_MC_TIMEOUT)
++                return HB_MC_SUCCESS;
++        BSG_CUDA_CALL(r);
++        BSG_CUDA_CALL(hb_mc_device_pod_try_launch_tile_groups(device, &device->pods[pod]));
++        *done = hb_mc_device_podv_all_tile_groups_finished(device, podv, podc) == HB_MC_SUCCESS;
++        return HB_MC_SUCCESS;
++}
++
+ /**
+  * Launches all kernel invocations enqueued on pods.
+  * These kernel invocations are enqueued by
+diff --git a/libraries/bsg_manycore_cuda.h b/libraries/bsg_manycore_cuda.h
+index b72fe1eb..31e267ec 100644
+--- a/libraries/bsg_manycore_cuda.h
++++ b/libraries/bsg_manycore_cuda.h
+@@ -406,6 +406,26 @@ extern "C" {
+                                               hb_mc_pod_id_t *podv,
+                                               int podc);
+ 
++        /**
++         * Launches the kernels enqueued on pods and returns at once.
++         * hb_mc_device_podv_kernels_poll() then lets them run.
++         */
++        __attribute__((warn_unused_result))
++        int hb_mc_device_podv_kernels_start(hb_mc_device_t *device,
++                                            hb_mc_pod_id_t *podv,
++                                            int podc);
++
++        /**
++         * Lets started kernels run for at most timeout (>= 0) evaluations of
++         * the model, handling finish packets; *done is 1 once all finished.
++         */
++        __attribute__((warn_unused_result))
++        int hb_mc_device_podv_kernels_poll(hb_mc_device_t *device,
++                                           hb_mc_pod_id_t *podv,
++                                           int podc,
++                                           long timeout,
++                                           int *done);
++
+         /**
+          * Launches all kernel invocations enqueued on all pods.
+          * These kernel invocations are enqueued by
+diff --git a/libraries/platforms/common/dpi/library/bsg_manycore_platform.cpp b/libraries/platforms/common/dpi/library/bsg_manycore_platform.cpp
+index c19e4e4f..ccbd2259 100644
+--- a/libraries/platforms/common/dpi/library/bsg_manycore_platform.cpp
++++ b/libraries/platforms/common/dpi/library/bsg_manycore_platform.cpp
+@@ -340,11 +340,16 @@ int hb_mc_platform_receive(hb_mc_manycore_t *mc,
+         SimulationWrapper *top = platform->top;
+         __m128i *pkt = reinterpret_cast<__m128i*>(packet);
+ 
+-        if (timeout != -1) {
+-                manycore_pr_err(mc, "%s: Only a timeout value of -1 is supported\n",
+-                                __func__);
++        // timeout -1: wait forever. timeout >= 0: give up with HB_MC_TIMEOUT
++        // after timeout + 1 tries that found the FIFO empty (NOT_VALID: in
++        // the clock window, so the model stops where a received packet
++        // would leave it; the DPI cycle counter can be read there). A poll
++        // that lets the simulation go on; carp's milestone7.md P3.
++        if (timeout < -1) {
++                manycore_pr_err(mc, "%s: timeout must be -1 or >= 0\n", __func__);
+                 return HB_MC_INVALID;
+         }
++        long empty = 0;
+ 
+         do {
+                 top->eval();
+@@ -360,6 +365,8 @@ int hb_mc_platform_receive(hb_mc_manycore_t *mc,
+                         manycore_pr_err(mc, "%s: Unknown packet type\n", __func__);
+                         return HB_MC_NOIMPL;
+                 }
++                if (err == BSG_NONSYNTH_DPI_NOT_VALID && timeout != -1 && empty++ >= timeout)
++                        return HB_MC_TIMEOUT;
+ 
+         } while (err != BSG_NONSYNTH_DPI_SUCCESS &&
+                  (err == BSG_NONSYNTH_DPI_NOT_WINDOW ||

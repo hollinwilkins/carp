@@ -52,7 +52,7 @@ Done when:
 |---|---|---|
 | P1 API, x86 and `carp_close` | done | `tests/hostq` passes on the CPU runtime (1-4 workers, 12 jitter seeds with 2, 3 and 8 threads) and on `carp_run_host`, with 1024- and 24-word host rings; every other program still passes `carp-cpu-test.sh` |
 | P2 board | done | `tests/hostq` passes on the KV260 at 1-4 workers, with 1024- and 24-word rings, with the same counts as x86; `tests/hostq_bench` moves 1M items each way and ends cleanly. M6's programs pass; `tests/switch` is 4% slower and g1_carp's streaming phase 2-4% (I-cache layout, section 5) |
-| P3 cuda-lite (replicant patch, several cells) | planned | |
+| P3 cuda-lite (replicant patch, several cells) | done | `tests/hostq -DHOSTQ_SPREAD=1` (work in cell 1, gen in cell 2, so the host rings are in two other cells' DRAM) passes in the 2x2-cell simulator at 1 and 4 workers; g1_carp across cells passes, 10% faster than M6 (section 5.2) |
 | P4 idle cost and the bridges | planned | |
 | P5 write-up | planned | |
 
@@ -158,7 +158,17 @@ M6's programs, against a worktree at edf7583 run the same day (kvg and kvg2: M6'
 - **g1_carp's streaming phase** depends on placement, not instruction counts: its hot set (~5 KB with the stages) is bigger than the 4 KB I-cache, so the stages share sets with `carp__commit`, `carp__coro_step` and `has_work`. One intermediate P2 build ran stream w=1 at 348.25 (faster than M6) and the final one at 371.44, with only the worker loop changed. Same lesson as B18 and B30; no attempt here to pin the layout.
 - **On BlackParrot** `carp_run_host` became start, scan and finish (so a host stage can advance it); its state moved into `struct carp__rh`, and each scan checks `s->closed` per output. 5%, on the path where BlackParrot runs the graph itself.
 
-(P3–P4 below.)
+### 5.2 cuda-lite, several cells (P3)
+
+Simulator `pod_X2Y2_ruche_X4Y2_hbm`, 2026-12-28; logs `logs/hb-multicell-carp-{hostq-mc,g1s}.*-20261228-18*`.
+
+- **Patch 0004** (`patches/replicant/`): `hb_mc_device_podv_kernels_start` and `hb_mc_device_podv_kernels_poll`, and a DPI receive that accepts a timeout. The first version stopped after a fixed number of `top->eval()` calls and so could stop outside the clock window. The next `hb_mc_manycore_get_cycle` then failed the counter's assertion (`read() must be called when clk_i == 1`). The timeout now counts only tries that were in the window and found the FIFO empty (`NOT_VALID`).
+- **The simulator runs only while the host talks to it.** The host's ring loads and stores are packets, so they move the simulation on. On cuda-lite `carp_cycles()` also polls once while a `carp_start` run is live, so a host that spins on the clock (hostq's stall) doesn't stop time.
+- A host queue's ring sits in the DRAM of the cell where its device-side stage runs: the recv stage of a fed queue goes with the queue's consumers, the send stage of a read queue with its first producer. A producer in another cell then reaches it through an ordinary bridge (not exercised by hostq, whose producers share a cell).
+- `tests/hostq` (150–200 jobs, 10–19 tokens, 5,000-cycle stalls): w=1 288,003 cycles in 70 steps; w=4 140,332 in 134 steps; PASS, 213 s of wall time.
+- **g1_carp across cells** (`-DN_IDS=256 -DG1_PHASES=0x108 -DG1_SPREAD=1`): stream w=4 124.00 cycles per item in 178 steps, against 137.49 in 173 for M6 (B30). The bridges use the new ring format and wait on the ring's word (`CARP__WAIT_WORD`) instead of polling.
+
+(P4 below.)
 
 ## 6. Open questions
 

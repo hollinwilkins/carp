@@ -4164,11 +4164,25 @@ static carp_run_stats run_fail(carp_graph *g, const char *msg) {
 typedef struct { uint32_t eva, cap, producers; int cell; } vqueue;
 typedef struct { carp_desc_stage d; uint32_t state_bytes; const void *init; carp_stage *src; } vstage;
 
+// Each run starts the run heaps over (the rings carp_start adds first, then the layout).
+static void hb_reset_heaps(void) {
+    for (int c = 0; c < n_cells; c++)
+        if (cells[c].base) cells[c].run_next = cells[c].base + BUF_BYTES;
+}
+
+// The run being laid out or running: a descriptor per cell, and the pods launched.
+static carp_desc hb_d[MAX_CELLS];
+static uint32_t hb_desc_eva[MAX_CELLS];
+static hb_mc_pod_id_t hb_podv[MAX_CELLS];
+static int hb_npods;
+static int hb_live;                     // a carp_start run's kernels are running (carp_cycles)
+
 // Each cell that has stages gets a descriptor of its own stage instances
 // (downstream first: sends, the graph's stages in order, recvs) and the
 // whole queue table, of which it initializes the queues in its own DRAM.
-// All cells are launched at once.
-carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
+// The kernels are enqueued, all cells to launch at once. Returns st with
+// error set if g can't run.
+static carp_run_stats hb_layout(carp_graph *g, carp_run_opts opts) {
     carp_run_stats st = { 0 };
     int order[CARP_MAX_STAGES];
     if (!carp__check(g) || !carp__order_stages(g, order)) {
@@ -4207,8 +4221,7 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
     }
     for (int c = 0; c < n_cells; c++) {
         if (!used[c]) continue;
-        cell_t *k = cell(c);
-        k->run_next = k->base + BUF_BYTES;      // each run reuses the run heap
+        (void)cell(c);                          // its arena, made on first use
         memset(&arena[c], 0, sizeof arena[c]);
     }
 
@@ -4275,9 +4288,9 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
     for (int q = 0; q < nvq; q++) vq[q].eva = run_alloc(vq[q].cell, carp_mpmc_bytes_rv32(vq[q].cap), 128);
     for (int q = 0; q < g->n_queues; q++) g->queues[q].eva = vq[q].eva;
 
-    static carp_desc d[MAX_CELLS];
-    uint32_t desc_eva[MAX_CELLS];
-    hb_mc_pod_id_t podv[MAX_CELLS];
+    carp_desc *d = hb_d;
+    uint32_t *desc_eva = hb_desc_eva;
+    hb_mc_pod_id_t *podv = hb_podv;
     int npods = 0;
     for (int c = 0; c < n_cells; c++) {
         if (!used[c]) continue;
@@ -4315,23 +4328,109 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
         podv[npods++] = c;
     }
 
-    uint64_t c0 = carp_cycles();
-    hb_check(hb_mc_device_podv_kernels_execute(&dev, podv, npods), "kernels_execute");
-    st.cycles = carp_cycles() - c0;
+    hb_npods = npods;
+    return st;
+}
 
-    for (int i = 0; i < npods; i++) {
-        int c = podv[i];
-        dev_read(&d[c], desc_eva[c], sizeof d[c]);
-        if (d[c].error) st.error = d[c].error;
-        st.steps += d[c].steps;
+// After the kernels end: each cell's error and step count.
+static void hb_collect(carp_run_stats *st) {
+    for (int i = 0; i < hb_npods; i++) {
+        int c = hb_podv[i];
+        dev_read(&hb_d[c], hb_desc_eva[c], sizeof hb_d[c]);
+        if (hb_d[c].error) st->error = hb_d[c].error;
+        st->steps += hb_d[c].steps;
     }
+}
+
+carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
+    if (g->has_host) return carp_wait(carp_start(g, opts));
+    hb_reset_heaps();
+    carp_run_stats st = hb_layout(g, opts);
+    if (st.error) return st;
+    uint64_t c0 = carp_cycles();
+    hb_check(hb_mc_device_podv_kernels_execute(&dev, hb_podv, hb_npods), "kernels_execute");
+    st.cycles = carp_cycles() - c0;
+    hb_collect(&st);
+    return st;
+}
+
+/* ------------------------------------------------------------ the host stage */
+
+// Host queues' rings in the DRAM of a cell, reached with packets through the
+// network (hb_mc_manycore_eva_read/write), so coherent with the vcaches the
+// tiles use. Host stores are posted: the fence waits until all are acked,
+// so a ring's data lands before its tail.
+static uint32_t hb_op_load(void *rt, uintptr_t a) { (void)rt; uint32_t v; dev_read(&v, (uint32_t)a, 4); return v; }
+static void hb_op_store(void *rt, uintptr_t a, uint32_t v) { (void)rt; dev_write((uint32_t)a, &v, 4); }
+static void hb_op_write(void *rt, uintptr_t a, const uint32_t *src, uint32_t n) { (void)rt; dev_write((uint32_t)a, src, 4u * n); }
+static void hb_op_read(void *rt, uintptr_t a, uint32_t *dst, uint32_t n) { (void)rt; dev_read(dst, (uint32_t)a, 4u * n); }
+static void hb_op_fence(void *rt) { (void)rt; hb_check(hb_mc_manycore_host_request_fence(dev.mc, -1), "host_request_fence"); }
+static const carp__ring_ops hb_ops = { hb_op_load, hb_op_store, hb_op_write, hb_op_read, hb_op_fence };
+
+// A host queue's ring goes in the cell of its stage on the device side: the
+// recv stage of a queue the host feeds sits with the queue's consumers, the
+// send stage of a queue the host reads with its first producer. A producer
+// or consumer in another cell is then an ordinary bridge.
+static uint32_t hb_ring_new(carp_queue *q, int fed, uint32_t words, int *cell_out) {
+    carp_graph *g = q->g;
+    int c = -1;
+    for (int i = 0; i < g->n_user && c < 0; i++) {
+        carp_stage *s = &g->stages[i];
+        if (fed) { for (int j = 0; j < s->n_in; j++) if (s->in[j] == q) c = s->cell; }
+        else     { for (int j = 0; j < s->n_out; j++) if (s->out[j] == q) c = s->cell; }
+    }
+    if (c < 0) c = 0;
+    if (c >= n_cells) { carp__puts("carp_start: a stage is placed in a cell this machine lacks\n"); carp__abort(); }
+    *cell_out = c;
+    uint32_t r = run_alloc(c, 4u * (8u + words), 128);
+    static const uint32_t zero[8];
+    dev_write(r, zero, sizeof zero);
+    return r;
+}
+
+typedef struct { uint64_t c0; } hb_run;
+
+// The simulator runs only while the host talks to it: a poll evaluates the
+// model (once, or up to CARP_HB_POLL_EVALS times when the host waits).
+#ifndef CARP_HB_POLL_EVALS
+#define CARP_HB_POLL_EVALS 256
+#endif
+static int hb_advance(struct carp__sess *S, int waiting) {
+    (void)S;
+    int done = 0;
+    if (!hb_live) return 1;                     // carp_cycles saw the end
+    hb_check(hb_mc_device_podv_kernels_poll(&dev, hb_podv, hb_npods, waiting ? CARP_HB_POLL_EVALS : 0, &done),
+             "kernels_poll");
+    if (done) hb_live = 0;
+    return done;
+}
+
+static carp_run_stats hb_sess_finish(struct carp__sess *S) {
+    hb_run *r = S->rt;
+    carp_run_stats st = { 0 };
+    st.cycles = carp_cycles() - r->c0;
+    hb_collect(&st);
+    free(r);
+    carp__dev_teardown(S);
     return st;
 }
 
 carp_io *carp_start(carp_graph *g, carp_run_opts opts) {
-    (void)g; (void)opts;
-    carp__puts("carp_start: not on cuda-lite yet (milestone7.md P3)\n");
-    carp__abort();
+    struct carp__sess *S = carp__sess_new(g);
+    if (!carp__check(g)) carp__abort();
+    hb_reset_heaps();
+    carp__dev_setup(S, hb_ring_new);
+    S->ops = &hb_ops;
+    carp_run_stats st = hb_layout(g, opts);
+    if (st.error) carp__abort();
+    hb_run *r = calloc(1, sizeof *r);
+    r->c0 = carp_cycles();
+    hb_check(hb_mc_device_podv_kernels_start(&dev, hb_podv, hb_npods), "kernels_start");
+    hb_live = 1;
+    S->rt = r;
+    S->advance = hb_advance;
+    S->finish = hb_sess_finish;
+    return &S->io;
 }
 
 void carp_state_read(carp_stage *s, void *dst, uint32_t bytes) {
@@ -4356,9 +4455,17 @@ void carp_print_fix(uint64_t v, uint64_t d) {
     printf("%llu.%02llu", (unsigned long long)(c / 100), (unsigned long long)(c % 100));
     fflush(stdout);
 }
-// Manycore clock cycles (the simulator's cycle counter).
+// Manycore clock cycles (the simulator's cycle counter). The simulator runs
+// only while the host talks to it, so during a carp_start run reading the
+// clock lets it go on one evaluation: a host that waits on carp_cycles
+// (a stall) doesn't stop time.
 uint64_t carp_cycles(void) {
     uint64_t t = 0;
+    if (hb_live) {
+        int done;
+        hb_check(hb_mc_device_podv_kernels_poll(&dev, hb_podv, hb_npods, 0, &done), "kernels_poll");
+        if (done) hb_live = 0;
+    }
     hb_mc_manycore_get_cycle(dev.mc, &t);
     return t;
 }

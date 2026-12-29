@@ -20,9 +20,25 @@
 #include "carp.h"
 
 #define JOB 4               // words per job: [id, a, b, c]
+#ifndef JOBS_MIN
+#define JOBS_MIN 2000       // jobs per run: JOBS_MIN..JOBS_MAX
+#endif
+#ifndef JOBS_MAX
 #define JOBS_MAX 3000
+#endif
+#ifndef TOKENS_MIN
+#define TOKENS_MIN 50       // control tokens per run: TOKENS_MIN..TOKENS_MIN+99
+#endif
 #define ECHO 40             // echoed records per work instance before carp_close
+#ifndef STALL
 #define STALL 200000        // cycles (ns on x86) of a stall
+#endif
+#ifndef W_STEP
+#define W_STEP 1            // workers 1, 1 + W_STEP, ... up to 4 (the simulator: 3, so 1 and 4)
+#endif
+#ifndef HOSTQ_SPREAD
+#define HOSTQ_SPREAD 0      // 1: work in cell 1, gen in cell 2 (cuda-lite, several cells)
+#endif
 
 typedef struct { uint32_t echo_left, done; } work_t;
 typedef struct { uint32_t next, tokens; } gen_t;
@@ -122,8 +138,8 @@ static int take(carp_io *io, int i, int max, int wait, parse_t *pr, parse_t *pe)
 static int run_once(int workers) {
     errors = n_results = n_echo = n_ticks = 0;
     for (int k = 0; k < JOBS_MAX; k++) answered[k] = echoed[k] = 0;
-    const int njobs = 2000 + (int)rnd(JOBS_MAX - 2000 + 1);
-    const int ntokens = 50 + (int)rnd(100);
+    const int njobs = JOBS_MIN + (int)rnd(JOBS_MAX - JOBS_MIN + 1);
+    const int ntokens = TOKENS_MIN + (int)rnd(TOKENS_MIN < 50 ? TOKENS_MIN : 100);
     for (int k = 0; k < njobs; k++) { a_[k] = (int)rnd(1000); b_[k] = (int)rnd(1000); c_[k] = (int)rnd(1000); }
 
     carp_graph *g = carp_graph_new();
@@ -145,6 +161,10 @@ static int run_once(int workers) {
     carp_stage *gen = carp_stage_new(g, hq_gen, &(gen_t){ 0, 0 }, sizeof(gen_t));
     carp_input(gen, control);
     carp_output(gen, ticks, 8);
+    if (HOSTQ_SPREAD && carp_cells() > 1) {         // host rings in other cells' DRAM
+        carp_place(work[0], 1); carp_place(work[1], 1);   // jobs' consumers share a cell
+        carp_place(gen, carp_cells() > 2 ? 2 : 1);
+    }
 
     carp_io *io = carp_start(g, (carp_run_opts){ .workers = workers });
     parse_t pr = { .have = 0 }, pe = { .have = 0 };
@@ -201,7 +221,7 @@ static int run_once(int workers) {
 
 int main(void) {
     int bad = 0;
-    for (int workers = 1; workers <= 4; workers++) bad += run_once(workers);
+    for (int workers = 1; workers <= 4; workers += W_STEP) bad += run_once(workers);
     carp_print(bad ? "hostq: FAIL\n" : "hostq: PASS\n");
     carp_exit(bad);
 }
