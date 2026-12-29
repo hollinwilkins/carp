@@ -237,6 +237,12 @@ typedef struct {
 #ifndef KOIBL_BRIDGE_DIRECT
 #define KOIBL_BRIDGE_DIRECT 3       // a single-instance producer (1) or consumer (2) uses the ring itself (no send or recv, milestone11.md P3)
 #endif
+#ifndef KOIBL_BRIDGE_SPILL
+#define KOIBL_BRIDGE_SPILL 1        // a direct producer (KOIBL_BRIDGE_DIRECT & 1) spills to its own DRAM when the ring is full (milestone11.md 4.14)
+#endif
+#ifndef KOIBL_BRIDGE_SPILL_WORDS
+#define KOIBL_BRIDGE_SPILL_WORDS 1024u   // its overflow ring's data words (at least two frames)
+#endif
 #ifndef KOIBL_HOST_DIRECT
 #define KOIBL_HOST_DIRECT 3         // the same for host queues (milestone11.md 4.13): a producer to the host (1), a consumer from it (2)
 #endif
@@ -255,6 +261,21 @@ typedef struct koibl_spsc {
     uint32_t aux;          // producer: the head last read; consumer: items taken from the current frame
 } koibl_spsc;
 #define KOIBL_SPSC_BYTES 16u
+// A direct producer's side of a bridge ring that spills (milestone11.md 4.5,
+// 4.14): the ring's side, then the producer's side of an overflow ring in
+// its own cell's DRAM, and the items in the overflow not yet in the ring.
+// The producer writes the ring only while count is 0; a drain stage
+// (koibl__copy) moves the overflow into the ring, and only it writes the
+// ring while count is above 0.
+typedef struct koibl_spill {
+    koibl_spsc c;          // first: a koibl_spsc * to it is the ring's side
+    koibl_spsc ovf;
+    volatile int count;
+    int _pad[3];
+} koibl_spill;
+#define KOIBL_SPILL_BYTES 48u
+#define KOIBL_DESC_SPILL 3u        // the producer's port of a ring that spills (KOIBL_KIND_SPILL)
+#define KOIBL_DESC_DRAIN 5u        // the drain's port into that ring (KOIBL_KIND_DRAIN)
 
 // The tiles' mailbox (koibl_mbox, in each tile's memory), at a fixed
 // address: koiblcc's linker script (koibl/driver/koibl-tile.ld) places it
@@ -640,11 +661,12 @@ static inline int koibl_count_claim(volatile int *next, int k, int n, int *begin
 //         mpmc. Only the producer's port is spmc; consumers see an mpmc.
 // koibl_io.kinds holds each port's kind in 4 bits: input i at 4 * i, output
 // o at KOIBL_KINDS_OUT + 4 * o; 0 (every port mpmc) keeps the mpmc paths.
-enum { KOIBL_KIND_MPMC = 0, KOIBL_KIND_SPSC = 1, KOIBL_KIND_SPMC = 2 };
+enum { KOIBL_KIND_MPMC = 0, KOIBL_KIND_SPSC = 1, KOIBL_KIND_SPMC = 2,
+       KOIBL_KIND_SPILL = 3, KOIBL_KIND_DRAIN = 5 };   // spill, drain: spsc outputs (koibl_spill)
 // Is a port of kind k (non-zero) an spsc? Without KOIBL_SPMC every non-zero
 // kind is, and the tests compile as before.
 #ifdef KOIBL_SPMC
-#define KOIBL__SPSC(k) ((k) == KOIBL_KIND_SPSC)
+#define KOIBL__SPSC(k) ((k) & 1)               // spsc, spill and drain are odd
 #else
 #define KOIBL__SPSC(k) ((k) != 0)
 #endif
@@ -1607,6 +1629,19 @@ static KOIBL__COLD int spsc_room(koibl_spsc *c, int bound, int claimed) {
 static KOIBL__COLD int spsc_reserve(int o) {
     koibl_spsc_out *x = &io.out[o].spsc;
     koibl_spsc *c = x->c;
+    const int k = KOIBL_OUT_KIND(io.kinds, o);
+    if (__builtin_expect(k != KOIBL_KIND_SPSC, 0)) {
+        koibl_spill *sp = (koibl_spill *)c;      // x->c is the koibl_spill outside a reservation
+        if (k == KOIBL_KIND_DRAIN) {
+            // only while the overflow holds items: then the producer leaves the ring alone
+            if (sp->count <= 0) { x->h.bound = 0; return 1; }   // room for nothing (a close still runs)
+            if (!spsc_room(c, x->h.bound, 1)) return 0;
+        } else if (!(sp->count == 0 && spsc_room(c, x->h.bound, 1))) {
+            c = &sp->ovf;                        // the ring is the drain's, or full: the overflow
+            if (!spsc_room(c, x->h.bound, 1)) return 0;
+            x->c = c;
+        }
+    } else
     if (!spsc_room(c, x->h.bound, 1)) return 0;
     const uint32_t sl = ring_slot(c->pos, c->size);
     x->h.buf = sl + 1u + (uint32_t)x->h.bound <= R_DATA + c->size
@@ -1616,10 +1651,15 @@ static KOIBL__COLD int spsc_reserve(int o) {
 
 // The frame o holds (from pool, wrapping at the ring's end), its length
 // word, then (after a fence) the tail.
+static KOIBL__COLD void spill_commit(int o, int n);
+static KOIBL__COLD void spsc_frame(koibl_spsc_out *x, int n);
 static KOIBL__COLD void spsc_commit(int o) {
     koibl_spsc_out *x = &io.out[o].spsc;
     const int n = x->h.count;
-    if (!n) return;
+    if (__builtin_expect(KOIBL_OUT_KIND(io.kinds, o) != KOIBL_KIND_SPSC, 0)) { spill_commit(o, n); return; }
+    if (n) spsc_frame(x, n);
+}
+static KOIBL__COLD void spsc_frame(koibl_spsc_out *x, int n) {
     koibl_spsc *c = x->c;
     uint32_t p = c->pos;
     const uint32_t sl = ring_slot(p, c->size);
@@ -1637,10 +1677,29 @@ static KOIBL__COLD void spsc_commit(int o) {
     *ring_word(c->ring, R_TAIL) = (int)(2u * p);
 }
 
-// Closes an spsc output (after a fence: its frames land first).
-static KOIBL__COLD void spsc_close(void *q) {
-    koibl_spsc *c = (koibl_spsc *)q;
+// Closes an spsc output (after a fence: its frames land first). A spill
+// output closes its overflow: the drain closes the ring once that is empty.
+static KOIBL__COLD void spsc_close(void *q, int kind) {
+    koibl_spsc *c = kind == KOIBL_KIND_SPILL ? &((koibl_spill *)q)->ovf : (koibl_spsc *)q;
     *ring_word(c->ring, R_TAIL) = (int)(2u * c->pos + 1u);
+}
+
+// The commit of a spill or drain output: the frame (on the ring or the
+// overflow, as spsc_reserve chose), then the count, after a fence: the
+// producer adds what it put in the overflow, the drain takes off what it
+// moved into the ring. x->c is the koibl_spill again afterwards.
+static KOIBL__COLD void spill_commit(int o, int n) {
+    koibl_spsc_out *x = &io.out[o].spsc;
+    koibl_spill *sp = (koibl_spill *)cur->out[o];
+    const int k = KOIBL_OUT_KIND(io.kinds, o);
+    if (n) {
+        spsc_frame(x, n);                       // the frame and the tail, as any spsc
+        if (k == KOIBL_KIND_DRAIN || x->c == &sp->ovf) {
+            koibl_fence();                      // the frame before the count
+            koibl_amoadd(&sp->count, k == KOIBL_KIND_DRAIN ? -n : n);
+        }
+    }
+    x->c = &sp->c;
 }
 
 #ifdef KOIBL_SPMC
@@ -1784,6 +1843,12 @@ static KOIBL__COLD int has_work_k(koibl_rt_graph *g, local_stage *l, koibl_io *i
 static KOIBL__COLD int has_room_k(local_stage *l) {
     for (int o = 0; o < l->n_out; o++) {
         if (KOIBL__SPSC(KOIBL_OUT_KIND(l->kinds, o))) {
+            if (__builtin_expect(KOIBL_OUT_KIND(l->kinds, o) == KOIBL_KIND_SPILL, 0)) {
+                koibl_spill *sp = (koibl_spill *)l->out[o];
+                if (!(sp->count == 0 && spsc_room(&sp->c, l->bound[o], 0)) && !spsc_room(&sp->ovf, l->bound[o], 0)) return 0;
+            } else if (KOIBL_OUT_KIND(l->kinds, o) == KOIBL_KIND_DRAIN) {
+                // no test: spsc_reserve gives it no room while count is 0
+            } else
             if (!spsc_room((koibl_spsc *)l->out[o], l->bound[o], 0)) return 0;
         } else if (l->out[o]->credits < l->bound[o]) return 0;
     }
@@ -1839,7 +1904,7 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) finish_stage(
     koibl_fence();                               // commits land before closing
     for (int o = 0; o < l->n_out; o++)
         if (!(l->closed >> o & 1)) {
-            if (KOIBL__SPSC(KOIBL_OUT_KIND(l->kinds, o))) spsc_close(l->out[o]);
+            if (KOIBL__SPSC(KOIBL_OUT_KIND(l->kinds, o))) spsc_close(l->out[o], KOIBL_OUT_KIND(l->kinds, o));
             else koibl_amoadd(&l->out[o]->open, -1);
         }
     l->s->done = 1;
@@ -2226,7 +2291,7 @@ KOIBL__COLD void koibl_close(koibl_io *iop, int o) {
 #endif
     gen_bump();
     koibl_fence();                               // the commit lands before the close
-    if (KOIBL__SPSC(KOIBL_OUT_KIND(iop->kinds, o))) spsc_close(iop->out[o].spsc.c);
+    if (KOIBL__SPSC(KOIBL_OUT_KIND(iop->kinds, o))) spsc_close(l->out[o], KOIBL_OUT_KIND(iop->kinds, o));
     else koibl_amoadd(&iop->out[o].mpmc.q->open, -1);
     l->closed |= 1 << o;
     l->bound[o] = 0;
@@ -2357,6 +2422,7 @@ KOIBL__BRIDGE koibl_status koibl__copy(void *s, koibl_io *io) {
 
 _Static_assert(sizeof(koibl_rt_stage) == KOIBL_RT_STAGE_BYTES, "koibl.h descriptor: KOIBL_RT_STAGE_BYTES");
 _Static_assert(sizeof(koibl_spsc) == KOIBL_SPSC_BYTES, "koibl.h descriptor: KOIBL_SPSC_BYTES");
+_Static_assert(sizeof(koibl_spill) == KOIBL_SPILL_BYTES, "koibl.h descriptor: KOIBL_SPILL_BYTES");
 _Static_assert(sizeof(koibl_mpmc) == KOIBL_MPMC_HEADER_BYTES, "koibl.h descriptor: KOIBL_MPMC_HEADER_BYTES");
 _Static_assert(__builtin_offsetof(koibl_mpmc, hwm) == KOIBL_MPMC_HWM_OFFSET, "koibl.h descriptor: KOIBL_MPMC_HWM_OFFSET");
 _Static_assert(KOIBL_LOCAL_IO >= KOIBL_STAGE_IO && KOIBL_WORKER_MAX_STAGES >= KOIBL_MAX_STAGES, "the worker caches less than koibl_desc allows");
@@ -4983,7 +5049,9 @@ static koibl_run_stats run_fail(koibl_graph *g, const char *msg) {
 // each bridge's q_p queue, spsc ring and send/recv stages. An spsc queue has
 // a side in each of two cells: cell (the producer's) and cell2, each with its
 // own koibl_spsc (eva, eva2); cap is the ring's size. cell2 is -1 for mpmc.
-typedef struct { uint32_t eva, cap, producers; int cell; uint32_t eva2; int cell2; uint32_t ring; } vqueue;
+// role (KOIBL_BRIDGE_SPILL): 1 a ring that spills (link: its overflow),
+// 2 the drain's port into it (link: the ring), 3 the overflow's drain side.
+typedef struct { uint32_t eva, cap, producers; int cell; uint32_t eva2; int cell2; uint32_t ring; int role, link; } vqueue;
 typedef struct { koibl_desc_stage d; uint32_t state_bytes; const void *init; koibl_stage *src; } vstage;
 
 // Each run starts the run heaps over (the rings koibl_start adds first, then the layout).
@@ -5075,13 +5143,21 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
             // one producer instance in p: it writes the ring
             const int dprod = (KOIBL_BRIDGE_DIRECT & 1) && pc[q][p] == 1;
             if (opts.bulk) return run_fail(g, "koibl_run: bulk mode can't run queues between cells");
-            if (nvq + 2 - dprod > KOIBL_MAX_QUEUES) return run_fail(g, "koibl_run: too many queues with the bridges' added");
+            if (nvq + (dprod ? (KOIBL_BRIDGE_SPILL ? 3 : 1) : 2) > KOIBL_MAX_QUEUES) return run_fail(g, "koibl_run: too many queues with the bridges' added");
             if (nvs[p] == KOIBL_MAX_STAGES) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
             int qb = nvq++, qp = -1;
             vq[qb] = (vqueue){ 0, 0, 1, p, 0, C, 0 };
             vstage *sv = 0;
             if (dprod) {
                 remap[q][p] = qb;
+                if (KOIBL_BRIDGE_SPILL) {           // the overflow in p's DRAM, and its drain into the ring
+                    const int qd = nvq++, qo = nvq++;
+                    vq[qb].role = 1; vq[qb].link = qo;
+                    vq[qd] = (vqueue){ 0, 0, 1, p, 0, -1, 0, 2, qb };
+                    vq[qo] = (vqueue){ 0, 0, 1, p, 0, -1, 0, 3, 0 };
+                    vs[p][nvs[p]++] = (vstage){ .d = { .kind = KOIBL_KIND_COPY, .n_in = 1, .in = { (uint32_t)qo },
+                                                       .n_out = 1, .out = { (uint32_t)qd }, .bound = { (uint32_t)mb[q][p] } } };
+                }
             } else {
                 qp = nvq++;
                 vq[qp] = (vqueue){ 0, 0, (uint32_t)pc[q][p], p, 0, -1, 0 };   // cap: the ring's frame bound (below)
@@ -5163,12 +5239,30 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         }
 
     for (int q = 0; q < nvq; q++) {
+        if (vq[q].role == 2) { vq[q].eva = vq[vq[q].link].eva; vq[q].cap = vq[vq[q].link].cap; continue; }
+        if (vq[q].role == 3) continue;          // with its ring (role 1, before it)
         if (vq[q].cell2 < 0) { vq[q].eva = run_alloc(vq[q].cell, koibl_mpmc_bytes_rv32(vq[q].cap), 128); continue; }
         koibl_spsc side = { vq[q].ring, vq[q].cap, 0, 0 };   // each side, in its own cell's DRAM
-        vq[q].eva = run_alloc(vq[q].cell, KOIBL_SPSC_BYTES, 32);
         vq[q].eva2 = run_alloc(vq[q].cell2, KOIBL_SPSC_BYTES, 32);
-        dev_write(vq[q].eva, &side, sizeof side);
         dev_write(vq[q].eva2, &side, sizeof side);
+        if (vq[q].role == 1) {                  // the producer's side spills (4.14)
+            const int qo = vq[q].link, c = vq[q].cell;
+            uint32_t S = KOIBL_BRIDGE_SPILL_WORDS;
+            if (S < 2u * (vq[q].cap + 1u)) S = 2u * (vq[q].cap + 1u);   // two of the ring's frames, at least
+            const uint32_t r = run_alloc(c, 4u * (8u + S), 128);
+            static const uint32_t zero[8];
+            dev_write(r, zero, sizeof zero);
+            const koibl_spill sp = { side, { r, S, 0, 0 }, 0, { 0 } };
+            const koibl_spsc drain = { r, S, 0, 0 };
+            vq[q].eva = run_alloc(c, KOIBL_SPILL_BYTES, 128);
+            dev_write(vq[q].eva, &sp, sizeof sp);
+            vq[qo].eva = run_alloc(c, KOIBL_SPSC_BYTES, 32);
+            vq[qo].cap = S;
+            dev_write(vq[qo].eva, &drain, sizeof drain);
+            continue;
+        }
+        vq[q].eva = run_alloc(vq[q].cell, KOIBL_SPSC_BYTES, 32);
+        dev_write(vq[q].eva, &side, sizeof side);
     }
     for (int q = 0; q < g->n_queues; q++) g->queues[q].eva = vq[q].eva;
 
@@ -5187,14 +5281,18 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         dc->workers = (uint32_t)opts.workers;
         dc->done_count = run_alloc(c, 32, 32);
         for (int q = 0; q < nvq; q++) {
-            if (vq[q].cell2 >= 0)
+            if (vq[q].role >= 2)                // the drain's ports, in the producer's cell
+                dc->q[q] = c == vq[q].cell ? (koibl_desc_queue){ vq[q].eva, vq[q].cap, 1,
+                                                                 (vq[q].role == 2 ? KOIBL_DESC_DRAIN : KOIBL_DESC_SPSC) << 8 }
+                                           : (koibl_desc_queue){ 0, 0, 0, 0 };
+            else if (vq[q].cell2 >= 0)
                 dc->q[q] = (koibl_desc_queue){ c == vq[q].cell ? vq[q].eva : c == vq[q].cell2 ? vq[q].eva2 : 0,
-                                               vq[q].cap, 1, KOIBL_DESC_SPSC << 8 };
+                                               vq[q].cap, 1, (vq[q].role == 1 && c == vq[q].cell ? KOIBL_DESC_SPILL : KOIBL_DESC_SPSC) << 8 };
             else
                 dc->q[q] = (koibl_desc_queue){ vq[q].eva, vq[q].cap, vq[q].producers, (uint32_t)(vq[q].cell == c) };
 #ifdef KOIBL_SPMC
             // one producer instance, in this cell: its output writes in place (4.12)
-            if (vq[q].cell2 < 0 && vq[q].cell == c && vq[q].producers == 1) dc->q[q].init |= KOIBL_DESC_SPMC << 8;
+            if (vq[q].cell2 < 0 && !vq[q].role && vq[q].cell == c && vq[q].producers == 1) dc->q[q].init |= KOIBL_DESC_SPMC << 8;
 #endif
             // a host ring that its one stage uses directly (4.13), in the ring's cell
             if (q < g->n_queues && g->queues[q].spsc_eva && vq[q].cell == c)
