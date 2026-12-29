@@ -19,6 +19,8 @@ for p in "${patches[@]}"; do
   sub="$(dirname "$p")"
   dir="$REPO/$sub"
   file="$REPO/patches/$p"
+  # patches/replicant is for build/replicant's clone (scripts/hb-multicell.sh setup)
+  [[ -d "$dir" ]] || continue
   if git -C "$dir" apply --check --reverse "$file" 2>/dev/null; then state=applied
   elif git -C "$dir" apply --check "$file" 2>/dev/null; then state=unapplied
   else state=CONFLICT; fi

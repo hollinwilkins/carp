@@ -7,13 +7,17 @@
 #   scripts/hb-arm.sh run PROG [ARGS]   # build PROG here, link and run it there
 #
 # PROG is tests/PROG/PROG.c or examples/PROG/PROG.c; ARGS go to koiblcc
-# (-D, -I, -f, -O). The tile program is the cuda-lite kernel (koiblcc --hb,
-# built in build/replicant's clone: scripts/hb-multicell.sh setup); the host
-# objects are compiled here with aarch64-linux-gnu-gcc and linked on the
-# board with the runtime.
+# (-D, -I, -f, -O). The tile program is a cuda-lite kernel (koiblcc --cuda);
+# the host objects are compiled here with aarch64-linux-gnu-gcc against
+# bsg_replicant's headers (build/replicant's clone: scripts/hb-multicell.sh
+# setup) and linked on the board with the runtime, which is built there once
+# per design (its GP0 map differs).
 # Environment: HB_BOARD (default kv260), HB_TIMEOUT (default 300 s),
-# HB_DESIGN (hammerblade, the BlackParrot bitstream, the default), and
-# bsg_tiles_X/Y (the cell's tile group, default the machine's 2x2).
+# HB_DESIGN: hammerblade (the BlackParrot bitstream, BlackParrot frozen; the
+# default) or manycore (the manycore alone); HB_MACHINE_PATH: the machine
+# (default: the design's 2x2; for manycore,
+# board/kv260/machines/pod_X1Y1_mesh_X4Y2_hbm_one_pseudo_channel);
+# bsg_tiles_X/Y: the cell's tile group (default the whole mesh).
 # Logs: logs/hb-arm-<prog>-<timestamp>.log
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -23,10 +27,21 @@ HB_TIMEOUT="${HB_TIMEOUT:-300}"
 DESIGN="${HB_DESIGN:-hammerblade}"
 EX="$ZP_DIR/cosim/$DESIGN-example"
 MAP="$EX/vivado/${DESIGN}_bd_1.map"
-MACHINE="${HB_MACHINE_PATH:-$ZP_DIR/import/bsg_replicant/machines/pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel}"
-TX="${bsg_tiles_X:-2}" TY="${bsg_tiles_Y:-2}"
-STAGE="$REPO/build/kv260/arm"
-REMOTE='hb/arm'
+if [[ "$DESIGN" == manycore ]]; then
+    MACHINE="${HB_MACHINE_PATH:-$REPO/board/kv260/machines/pod_X1Y1_mesh_X4Y2_hbm_one_pseudo_channel}"
+else
+    MACHINE="${HB_MACHINE_PATH:-$ZP_DIR/import/bsg_replicant/machines/pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel}"
+fi
+MACHINE="$(cd "$MACHINE" && pwd)"
+read -r GX GY < <(make -s --no-print-directory -f - <<MK
+include $MACHINE/Makefile.machine.include
+all:
+	@echo \$(BSG_MACHINE_GLOBAL_X) \$(BSG_MACHINE_GLOBAL_Y)
+MK
+)
+TX="${bsg_tiles_X:-$GX}" TY="${bsg_tiles_Y:-$GY}"
+STAGE="$REPO/build/kv260/arm-$DESIGN"
+REMOTE="hb/arm-$DESIGN"
 eval "$("$REPO/scripts/hb-multicell.sh" env)"     # BSG_F1_DIR: the patched bsg_replicant clone
 R="$BSG_F1_DIR/libraries"
 
@@ -57,14 +72,9 @@ do_run() {
     local src="$REPO/tests/$prog/$prog.c"
     [[ -f "$src" ]] || src="$REPO/examples/$prog/$prog.c"
     [[ -f "$src" ]] || { echo "no tests/$prog/$prog.c or examples/$prog/$prog.c" >&2; exit 1; }
-    local out="$REPO/build/koibl/$prog" defs=(-DKOIBL_HB_TG_X="$TX" -DKOIBL_HB_TG_Y="$TY")
-    "$REPO/koibl/driver/koiblcc" "$src" --hb "${defs[@]}" "$@" >/dev/null
-    # The kernel, built in the clone (the example Makefile finds it with git).
-    local kdir="$BSG_F1_DIR/examples/cuda/koibl-arm-$prog"
-    rm -rf "$kdir"; mkdir -p "$kdir"; cp -r "$out/hb/." "$kdir/"
-    make -s -C "$kdir" kernel.riscv BSG_MACHINE_PATH="$MACHINE" TILE_GROUP_DIM_X="$TX" TILE_GROUP_DIM_Y="$TY" \
-        RISCV_GNU_PATH="$RISCV_GNU_PATH" > "$kdir/build.log" 2>&1 ||
-        { tail -20 "$kdir/build.log" >&2; echo "kernel build failed: $kdir/build.log" >&2; exit 1; }
+    local out="$REPO/build/koibl/$prog-arm" defs=(-DKOIBL_HB_TG_X="$TX" -DKOIBL_HB_TG_Y="$TY")
+    bsg_tiles_X="$TX" bsg_tiles_Y="$TY" "$REPO/koibl/driver/koiblcc" "$src" --cuda --machine "$MACHINE" \
+        -o "$out" "$@" >/dev/null
     # The host objects, for the A53.
     local p="$STAGE/prog/$prog"
     rm -rf "$p"; mkdir -p "$p"
@@ -72,9 +82,9 @@ do_run() {
                   -D_GNU_SOURCE -D_DEFAULT_SOURCE -D_BSD_SOURCE -DKOIBL_PLATFORM_HB -DHB_MC_DEVICE_ID=0
                   -I"$REPO/board/zynq-replicant" -I"$R" -I"$R/features/dma" -I"$R/features/profiler"
                   -I"$R/features/tracer" -I"$REPO/koibl" -I"$(dirname "$src")" "${defs[@]}" "$@")
-    aarch64-linux-gnu-gcc "${cflags[@]}" -Dmain=koibl__user_main -c "$out/hb/$prog.koibl.host.c" -o "$p/host.o"
-    aarch64-linux-gnu-gcc "${cflags[@]}" -c "$out/hb/koibl_host.c" -o "$p/koibl.o"
-    cp "$kdir/kernel.riscv" "$p/"
+    aarch64-linux-gnu-gcc "${cflags[@]}" -Dmain=koibl__user_main -c "$out/$prog.koibl.host.c" -o "$p/host.o"
+    aarch64-linux-gnu-gcc "${cflags[@]}" -c "$REPO/koibl/koibl.c" -o "$p/koibl.o"
+    cp "$out/tile/kernel.riscv" "$p/"
     rsync -a "$p" "$BOARD:$REMOTE/prog/"
     ssh "$BOARD" "cd $REMOTE && make -s prog/$prog"
     # A fresh PL for every run: the tiles' and vcaches' state outlives a reset
@@ -82,11 +92,11 @@ do_run() {
     HB_APP="$DESIGN" "$REPO/scripts/hb-board.sh" load > /dev/null
     local log="$REPO/logs/hb-arm-$prog-$(date +%Y%m%d-%H%M%S).log"
     mkdir -p "$REPO/logs"
-    echo "== $prog on $BOARD ($DESIGN, ${TX}x${TY}), log $log"
+    echo "== $prog on $BOARD ($DESIGN, $(basename "$MACHINE"), ${TX}x${TY}), log $log"
     local start rc
     start=$(date +%s.%N)
     set +e
-    ssh "$BOARD" "cd $REMOTE/prog/$prog && sudo timeout $HB_TIMEOUT ./$prog kernel.riscv $prog" 2>&1 | tee "$log"
+    ssh "$BOARD" "cd $REMOTE/prog/$prog && sudo timeout $HB_TIMEOUT stdbuf -oL -eL ./$prog kernel.riscv $prog" 2>&1 | tee "$log"
     rc=${PIPESTATUS[0]}
     set -e
     echo "== rc=$rc, $(printf '%.2f' "$(echo "$(date +%s.%N) - $start" | bc)")s wall" | tee -a "$log"

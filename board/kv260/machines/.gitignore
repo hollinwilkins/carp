@@ -1,0 +1,4 @@
+# bsg_replicant's hardware.mk generates these from Makefile.machine.include.
+*.rom
+*.h
+*.sv

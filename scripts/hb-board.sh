@@ -28,7 +28,7 @@ HB_TIMEOUT="${HB_TIMEOUT:-120}"
 # 512 MB: bsg_cache_to_axi gives each of the 8 DMA ids a 64 MB window
 # ({cache_id, addr[25:0]} + dram_base, top_zynq.sv:691-695).
 UDMABUF_BYTES="${UDMABUF_BYTES:-536870912}"
-EX="$ZP_DIR/cosim/hammerblade-example"
+EX="$ZP_DIR/cosim/$APP-example"      # HB_APP=manycore: the manycore alone (milestone9.md)
 VIV="$EX/vivado"
 OUT="$REPO/build/kv260"
 FW="$OUT/fw"
@@ -37,9 +37,9 @@ BOOTGEN="${BOOTGEN:-$HOME/Xilinx/2026.2/Vivado/bin/bootgen}"
 REMOTE_DIR='~/hb/stage'
 
 do_package() {
-    [[ -f "$VIV/hammerblade_bd_1.bit" ]] || { echo "no $VIV/hammerblade_bd_1.bit: run scripts/hb-fpga.sh" >&2; exit 1; }
+    [[ -f "$VIV/${APP}_bd_1.bit" ]] || { echo "no $VIV/${APP}_bd_1.bit: run scripts/hb-fpga.sh" >&2; exit 1; }
     mkdir -p "$FW"
-    cp "$VIV/hammerblade_bd_1.bit" "$FW/$APP.bit"
+    cp "$VIV/${APP}_bd_1.bit" "$FW/$APP.bit"
     # The FPGA manager loads a .bit.bin (the bitstream without its header).
     (cd "$FW" && echo "all: { $APP.bit }" > $APP.bif &&
         "$BOOTGEN" -arch zynqmp -image $APP.bif -process_bitstream bin -w on > bootgen.log)
@@ -50,7 +50,7 @@ do_package() {
 
 do_stage() {
     local C="$ZP_DIR/cosim" I="$ZP_DIR/import"
-    [[ -f "$VIV/hammerblade_bd_1.map" ]] || { echo "no $VIV/hammerblade_bd_1.map: run scripts/hb-fpga.sh" >&2; exit 1; }
+    [[ -f "$VIV/${APP}_bd_1.map" ]] || { echo "no $VIV/${APP}_bd_1.map: run scripts/hb-fpga.sh" >&2; exit 1; }
     rm -rf "$STAGE"; mkdir -p "$STAGE/src" "$STAGE/include/board"
     cp "$C/src/main.cpp" "$EX/ps.cpp" "$EX/ps.hpp" "$STAGE/src/"
     cp "$REPO/board/kv260/include/bsg_zynq_pl.h" "$STAGE/include/board/"
@@ -59,7 +59,7 @@ do_stage() {
     # header Vivado's collateral step generated.
     cp "$C/include/common/"{bsg_argparse,bsg_printing,bsg_tag_bitbang,bsg_zynq_pl_base,bsg_zynq_pl_hardware,zynq_headers}.h "$STAGE/include/"
     cp "$I/bsg_replicant/libraries/"bsg_manycore_{bits,epa,errno,features,packet,request_packet,response_packet}.h "$STAGE/include/"
-    cp "$VIV/bsg_manycore_machine.h" "$VIV/hammerblade_bd_1.map" "$STAGE/"
+    cp "$VIV/bsg_manycore_machine.h" "$VIV/${APP}_bd_1.map" "$STAGE/"
     mv "$STAGE/bsg_manycore_machine.h" "$STAGE/include/"
     sed -n 's/^DEFINES += //p' "$EX/Makefile.design" | tr '\n' ' ' > "$STAGE/design.defines"
     cp "$REPO/board/kv260/Makefile" "$STAGE/"
