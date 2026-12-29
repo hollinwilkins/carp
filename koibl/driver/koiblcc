@@ -4,12 +4,16 @@
 # toolchain and this repo: bsg_manycore's tile pieces are vendored in
 # dependencies/bsg_manycore.
 #
-#   koibl/driver/koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE] [-IDIR] [-fFLAG] [-OLEVEL] [--cpu] [--hb]
+#   koibl/driver/koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE] [-IDIR] [-fFLAG] [-OLEVEL]
+#                              [--machine DIR] [--cuda] [--cpu] [--hb]
 #   koibl/driver/koiblcc foo.c --emit[=DIR] [-DNAME=VALUE] [-IDIR]
 #
 # OUTDIR (default build/koibl/foo) gets:
 #   foo.koibl.dev.c, foo.koibl.host.c   the plugin's output
-#   tile/main.riscv                   the tile ELF (HammerBlade's GCC, koibl-tile.ld)
+#   tile/main.riscv                   the tile ELF (HammerBlade's GCC, koibl-tile.ld),
+#                                     launched through the mailbox (BlackParrot)
+#   tile/kernel.riscv                 with --cuda instead: a cuda-lite kernel, for
+#                                     koibl's cuda-lite host (scripts/hb-arm.sh)
 #   stack.txt                         the stages' stacks and the tile's DMEM
 #   foo.cpu                           with --cpu: the program for this host (any with
 #                                     threads); koibl_run runs a graph on threads
@@ -30,7 +34,9 @@
 # -D and -I options go to every build, -f and -O to the compiles. Floats are
 # IEEE everywhere (no -ffast-math, no contraction into fused multiply-adds),
 # so the tiles and every host compute the same bits (milestone3.md 4.5).
-# Environment: bsg_tiles_X/Y (default 2 2), KOIBL_HB_BIN (HammerBlade's
+# --machine DIR (or KOIBL_MACHINE): the bsg_replicant machine the tiles are
+# built for (default the board's 2x2; board/kv260/machines has the 4x2).
+# Environment: bsg_tiles_X/Y (default the machine's mesh), KOIBL_HB_BIN (HammerBlade's
 # toolchain, default zynq-parrot's install/bin), KOIBLCC_VERBOSE=1 prints the
 # commands, KOIBLCC_CC (default cc) compiles --cpu's program: a cross
 # compiler builds it for another host (KOIBLCC_CC="aarch64-linux-gnu-gcc
@@ -38,7 +44,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$REPO/scripts/env.sh" >/dev/null
-SRC="" OUT="" DEFS=() FLAGS=() CPU=0 HB=0 EMIT=0
+SRC="" OUT="" DEFS=() FLAGS=() CPU=0 HB=0 EMIT=0 CUDA=0 MACH="${KOIBL_MACHINE:-}"
 while (($#)); do
     case "$1" in
         -o) OUT="$2"; shift 2 ;;
@@ -46,6 +52,9 @@ while (($#)); do
         -f*|-O*) FLAGS+=("$1"); shift ;;
         --cpu) CPU=1; shift ;;
         --hb) HB=1; shift ;;
+        --cuda) CUDA=1; shift ;;
+        --machine) MACH="$2"; shift 2 ;;
+        --machine=*) MACH="${1#--machine=}"; shift ;;
         --emit) EMIT=1; shift ;;
         --emit=*) EMIT=1; OUT="${1#--emit=}"; shift ;;
         -*) echo "koiblcc: unknown option $1" >&2; exit 2 ;;
@@ -54,7 +63,8 @@ while (($#)); do
 done
 FP=(-fno-fast-math -ffp-contract=off -fno-math-errno)
 [[ -f "$SRC" ]] || { echo "usage: koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]" >&2; exit 2; }
-((EMIT && (CPU || HB))) && { echo "koiblcc: --emit builds nothing, so not with --cpu or --hb" >&2; exit 2; }
+((EMIT && (CPU || HB || CUDA))) && { echo "koiblcc: --emit builds nothing, so not with --cpu, --cuda or --hb" >&2; exit 2; }
+((CUDA && HB)) && { echo "koiblcc: --cuda builds the kernel itself; --hb writes a bsg_replicant example: one or the other" >&2; exit 2; }
 SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
 # The source's own directory, for its headers (the builds compile copies elsewhere).
 DEFS+=("-I$(dirname "$SRC")")
@@ -89,10 +99,31 @@ make -s -C "$REPO/koibl/plugin" OUT="$REPO/build/plugin" >&2
 HB_BIN="${KOIBL_HB_BIN:-$ZP_DIR/install/bin}"
 HB_GCC="$HB_BIN/riscv32-unknown-elf-dramfs-gcc"
 BSG="$REPO/dependencies/bsg_manycore/software"
-MACHINE_DEFS=(-Dbsg_tiles_X="$TX" -Dbsg_tiles_Y="$TY" -Dbsg_global_X=2 -Dbsg_global_Y=2
+# The machine (--machine DIR or KOIBL_MACHINE: a bsg_replicant machine
+# directory, its Makefile.machine.include) gives the mesh, the host's
+# coordinates and the vcaches; the default is the board's 2x2,
+# pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel. bsg_tiles_X/Y are the tiles a
+# program runs on (default: the whole mesh).
+GX=2 GY=2 HX=2 HY=0 VSET=64 VWAY=4 VLINE=8 VROWS=1 BANK=134217728
+if [[ -n "$MACH" ]]; then
+    [[ -f "$MACH/Makefile.machine.include" ]] || { echo "koiblcc: no $MACH/Makefile.machine.include" >&2; exit 2; }
+    read -r GX GY HX HY VSET VWAY VLINE VROWS BANK < <(make -s --no-print-directory -f - <<MK
+include $(cd "$MACH" && pwd)/Makefile.machine.include
+all:
+	@echo \$(BSG_MACHINE_GLOBAL_X) \$(BSG_MACHINE_GLOBAL_Y) \$(BSG_MACHINE_HOST_X_CORD) \$(BSG_MACHINE_HOST_Y_CORD) \$(BSG_MACHINE_VCACHE_SET) \$(BSG_MACHINE_VCACHE_WAY) \$(BSG_MACHINE_VCACHE_BLOCK_SIZE_WORDS) \$(BSG_MACHINE_NUM_VCACHE_ROWS) \$(BSG_MACHINE_DRAM_BANK_SIZE_WORDS)
+MK
+)
+    [[ -z "${bsg_tiles_X:-}" ]] && TX="$GX"
+    [[ -z "${bsg_tiles_Y:-}" ]] && TY="$GY"
+fi
+MACHINE_DEFS=(-Dbsg_tiles_X="$TX" -Dbsg_tiles_Y="$TY" -Dbsg_global_X="$GX" -Dbsg_global_Y="$GY"
               -Dbsg_group_size=$((TX * TY)) -Dbsg_pods_X=1 -Dbsg_pods_Y=1 -Dnum_pods_X=1 -Dnum_pods_Y=1
-              -DVCACHE_BLOCK_SIZE_WORDS=8 -DVCACHE_CAPACITY_WORDS=8192 -DBARRIER_RUCHE_FACTOR_X=1
-              -DIO_X_INDEX=2 -DIO_Y_INDEX=0 -DPREALLOCATE=0 -DHOST_DEBUG=0)
+              -DVCACHE_BLOCK_SIZE_WORDS="$VLINE" -DVCACHE_CAPACITY_WORDS=$((GX * VSET * VWAY * VLINE * 2 * VROWS))
+              -DBARRIER_RUCHE_FACTOR_X=1 -DIO_X_INDEX="$HX" -DIO_Y_INDEX="$HY" -DPREALLOCATE=0 -DHOST_DEBUG=0)
+# --cuda: a cuda-lite kernel (koibl.h's koibl_kernel, for koibl's cuda-lite
+# host: the ARM, scripts/hb-arm.sh, or the multi-cell simulator) instead of
+# the mailbox program BlackParrot launches.
+((CUDA)) && MACHINE_DEFS+=(-DKOIBL_CUDA -DKOIBL_NO_MAIN -DKOIBL_HB_TG_X="$TX" -DKOIBL_HB_TG_Y="$TY")
 TILE_INCS=(-I"$REPO/koibl" -I"$BSG/spmd/common" -I"$BSG/bsg_manycore_lib")
 TILE_OPTS=(-march=rv32imaf -static -std=gnu99 -ffast-math -fno-common -mtune=bsg_vanilla_2020 -O2
            -fweb -frename-registers -frerun-cse-after-loop
@@ -172,7 +203,7 @@ fi
 # 2. The tile program. Link order: the worker loop and the stage code first,
 # cold code last, so the hot code shares the 4 KB I-cache without
 # overlapping itself (M2 P1).
-rm -f "$TILE"/*.o "$TILE"/*.su "$TILE"/*.a "$TILE/main.riscv"
+rm -f "$TILE"/*.o "$TILE"/*.su "$TILE"/*.a "$TILE/main.riscv" "$TILE/kernel.riscv"
 : > "$TILE/build.log"
 tcc() {   # tcc OUT.o SRC [-D...]: one tile compile, in $TILE (GCC puts the .su beside the .o)
     local o="$1" src="$2"; shift 2
@@ -186,6 +217,13 @@ tcc koibl_bridge.o "$REPO/koibl/koibl.c" -DKOIBL_IMPL_BRIDGE
 tcc bsg_tile_config_vars.o "$BSG/bsg_manycore_lib/bsg_tile_config_vars.c"
 tcc bsg_set_tile_x_y.o "$BSG/bsg_manycore_lib/bsg_set_tile_x_y.c"
 tcc crt.o "$BSG/spmd/common/crt.S" -D__ASSEMBLY__=1
+LIB_OBJS=(bsg_tile_config_vars.o bsg_set_tile_x_y.o)
+if ((CUDA)); then   # cuda-lite's main and barrier (bsg_replicant's examples/cuda/riscv.mk)
+    tcc cuda_main.o "$BSG/spmd/bsg_cuda_lite_runtime/main/main.c"
+    tcc bsg_cuda_lite_barrier.o "$BSG/bsg_manycore_lib/bsg_cuda_lite_barrier.c"
+    tcc bsg_barrier_amoadd.o "$BSG/bsg_manycore_lib/bsg_barrier_amoadd.S" -D__ASSEMBLY__=1
+    LIB_OBJS+=(bsg_cuda_lite_barrier.o bsg_barrier_amoadd.o)
+fi
 
 # The blocking stages' stacks by kind (stage depth from the .su files plus a
 # margin), linked in as koibl__kind_stack: tile 0's setup sizes their stacks
@@ -196,18 +234,27 @@ KOIBL_CORO_DMEM="$CORO_DMEM" python3 "$REPO/koibl/driver/koibl-stack.py" "$CALLG
     "$TILE/koibl_stacks.c" > /dev/null
 tcc koibl_stacks.o "$TILE/koibl_stacks.c"
 
+# The link. The mailbox program: as bsg_manycore's spmd makefiles
+# (Makefile.builddefs:28-47, 184-194). A kernel: as riscv.mk's, crt.o and
+# cuda-lite's main first, the stack at 0xffc.
+DRAM_SIZE=$((BANK * GX * 4 * 2)) VC_SIZE=$((GX * VSET * VWAY * VLINE * 4 * 2)) SP=0x00001000 ELF=main.riscv
+OBJS=(koibl_worker.o "$NAME.koibl.dev.o" koibl_main.o koibl_bridge.o koibl_stacks.o)
+if ((CUDA)); then
+    DRAM_SIZE=$((BANK * GX * 4)) VC_SIZE=$((GX * VSET * VWAY * VLINE * 4)) SP=0x00000ffc ELF=kernel.riscv
+    OBJS=(crt.o cuda_main.o koibl_worker.o "$NAME.koibl.dev.o" koibl_bridge.o koibl_main.o koibl_stacks.o)
+fi
+((DRAM_SIZE > 2147483648)) && DRAM_SIZE=2147483648      # the EVA space's DRAM half
 (cd "$TILE" && run "$HB_GCC" -T "$REPO/koibl/driver/koibl-tile.ld" \
-    -Wl,--defsym,bsg_group_size=$((TX * TY)) -Wl,--defsym,_bsg_elf_dram_size=2147483648 \
-    -Wl,--defsym,_bsg_elf_vcache_size=32768 -Wl,--defsym,_bsg_elf_stack_ptr=0x00001000 \
-    -Wl,--no-check-sections \
-    koibl_worker.o "$NAME.koibl.dev.o" koibl_main.o koibl_bridge.o koibl_stacks.o \
-    bsg_tile_config_vars.o bsg_set_tile_x_y.o \
-    -o main.riscv -nostdlib -march=rv32imaf -nostartfiles -ffast-math -lc -lm -lgcc crt.o) >> "$TILE/build.log" 2>&1 ||
+    -Wl,--defsym,bsg_group_size=$((TX * TY)) -Wl,--defsym,_bsg_elf_dram_size=$DRAM_SIZE \
+    -Wl,--defsym,_bsg_elf_vcache_size=$VC_SIZE -Wl,--defsym,_bsg_elf_stack_ptr=$SP \
+    -Wl,--defsym,koibl_sp=$SP -Wl,--no-check-sections \
+    "${OBJS[@]}" "${LIB_OBJS[@]}" \
+    -o "$ELF" -nostdlib -march=rv32imaf -nostartfiles -ffast-math -lc -lm -lgcc $( ((CUDA)) || echo crt.o)) >> "$TILE/build.log" 2>&1 ||
     { cat "$TILE/build.log" >&2; echo "koiblcc: tile link failed" >&2; exit 1; }
 stamp tile
 
 # Stack depth per stage, and the tile's own stack in 4 KB DMEM (M2-Q2): a warning, not an error.
-"$HB_BIN/riscv32-unknown-elf-dramfs-objdump" -h "$TILE/main.riscv" > "$TILE/sections.txt"
+"$HB_BIN/riscv32-unknown-elf-dramfs-objdump" -h "$TILE/$ELF" > "$TILE/sections.txt"
 if ! KOIBL_CORO_DMEM="$CORO_DMEM" python3 "$REPO/koibl/driver/koibl-stack.py" "$CALLGRAPH" "$TILE" "$TILE/sections.txt" \
         > "$OUT/stack.txt"; then
     echo "koiblcc: warning: the tile's stack may overflow:" >&2; cat "$OUT/stack.txt" >&2

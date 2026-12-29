@@ -91,7 +91,7 @@ AT(LOADADDR(.tbss.dmem) + ADDR(.striped.data.dmem) - ADDR(.tbss.dmem)) {
 
 __dmem_end = .;
 ASSERT((__dmem_end <= 0x00001000), "Error: dmem size limit exceeded")
-ASSERT(!DEFINED(koibl_mbox) || koibl_mbox == 0x10, "koibl: koibl_mbox is not at KOIBL_MBOX_ADDR (0x10)")
+ASSERT(DEFINED(koibl_mbox) ? koibl_mbox == 0x10 : 1, "koibl: koibl_mbox is not at KOIBL_MBOX_ADDR (0x10)")
 
 .text.dram 0x0 :
  {
@@ -138,7 +138,7 @@ ASSERT(!DEFINED(koibl_mbox) || koibl_mbox == 0x10, "koibl: koibl_mbox is not at 
 }  AT>DRAM_D_LMA
 
 _gp = ADDR(.sdata.dmem) + 0x800;
-_sp = 0x00001000;
+_sp = DEFINED(koibl_sp) ? koibl_sp : 0x00001000;   /* koiblcc: 0xffc for a cuda-lite kernel */
 _bsg_data_start_addr = 0x00000000;
 _bsg_data_end_addr = ADDR(.striped.data.dmem) + SIZEOF(.striped.data.dmem);
 _bsg_striped_data_start = ADDR(.striped.data.dmem);
