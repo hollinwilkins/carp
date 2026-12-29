@@ -18,6 +18,7 @@
 # (default: the design's 2x2; for manycore,
 # board/kv260/machines/pod_X1Y1_mesh_X4Y2_hbm_one_pseudo_channel);
 # bsg_tiles_X/Y: the cell's tile group (default the whole mesh).
+# HB_ENV: variables for the program, e.g. HB_ENV="KOIBL_BACKEND=cpu KOIBL_DEBUG=1".
 # Logs: logs/hb-arm-<prog>-<timestamp>.log
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -96,7 +97,7 @@ do_run() {
     local start rc
     start=$(date +%s.%N)
     set +e
-    ssh "$BOARD" "cd $REMOTE/prog/$prog && sudo timeout $HB_TIMEOUT stdbuf -oL -eL ./$prog kernel.riscv $prog" 2>&1 | tee "$log"
+    ssh "$BOARD" "cd $REMOTE/prog/$prog && sudo env ${HB_ENV:-} timeout $HB_TIMEOUT stdbuf -oL -eL ./$prog kernel.riscv $prog" 2>&1 | tee "$log"
     rc=${PIPESTATUS[0]}
     set -e
     echo "== rc=$rc, $(printf '%.2f' "$(echo "$(date +%s.%N) - $start" | bc)")s wall" | tee -a "$log"
