@@ -1,6 +1,6 @@
 # Milestone 13: two cells on the FPGA
 
-Status: **in progress**, second of M12, M13, M10, M11 (*from user*, 2026-12-29: "just get m13 done after the current milestone"). The bitstream (P1) is being built early, *from user* (2026-12-29): "While you are working on M10-12, can you get the bitstream compiling for the 2 x 2 x 2 HammerBlade grid that milestone 13 will need? Run it in the background." Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **done** (2026-12-29), second of M12, M13, M10, M11 (*from user*, 2026-12-29: "just get m13 done after the current milestone"). The bitstream (P1) is being built early, *from user* (2026-12-29): "While you are working on M10-12, can you get the bitstream compiling for the 2 x 2 x 2 HammerBlade grid that milestone 13 will need? Run it in the background." Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -34,9 +34,9 @@ Done when:
 | Phase | What | State |
 |---|---|---|
 | P1 | The machine `board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel` (the 4×2 machine with pods_x = 2, tiles 2×2, host and origin at x = 2); `patches/zynq-parrot/0007-manycore-example-pods-in-a-row.patch`; the bitstream: fit and timing | Done: 78,277 LUTs (66.8%), WNS +12.05 ns at 40 MHz, 31.5 min; firmware `manycore2c` |
-| P2 | Firmware as its own app (the design is still `manycore`, so `hb-board.sh` needs a firmware name apart from the design); dram-probe across both pods; stock replicant tests per pod | |
-| P3 | koibl on two cells on the board: multicell, g1_koibl spread, hostq; whatever the ARM replicant platform needs for a second pod | |
-| P4 | Measurements and docs (bringup, overview) | |
+| P2 | Firmware as its own app (the design is still `manycore`, so `hb-board.sh` needs a firmware name apart from the design); dram-probe across both pods; stock replicant tests per pod | Done: firmware `manycore2c` (`HB_FW`); dram-probe passes on all 8 vcaches of both cells (217 checks) |
+| P3 | koibl on two cells on the board: multicell, g1_koibl spread, hostq; whatever the ARM replicant platform needs for a second pod | Done: no host changes needed; g1_koibl spread, hostq spread, kvg and kvg2 spread (both orders) pass; the ten programs pass both backends |
+| P4 | Measurements and docs (bringup, overview) | Done (§5); manycore2c is the default test bed (*from user*) |
 
 ## 4. Design
 
@@ -51,10 +51,24 @@ I/O router x sits at global x `tiles_x + x`, which is column `x` of the pod row,
 
 ## 5. Measurements
 
-The bitstream (P1): 78,277 LUTs (66.8%) placed, against the 4×2's 78,334; WNS +12.05 ns at 40 MHz (25 ns); 1,893 s to build. Its products are kept in `build/kv260/vivado-manycore2c/`, and the firmware is `build/kv260/fw/manycore2c.*`, installed as the board app `manycore2c`. To come: board cycles for multicell and g1 stream w=1–4 spread, against Verilator (pod_X2Y2_ruche_X4Y2_hbm) and the 4×2 board.
+The bitstream (P1): 78,277 LUTs (66.8%) placed, against the 4×2's 78,334; WNS +12.05 ns at 40 MHz (25 ns); 1,893 s to build. Its products are kept in `build/kv260/vivado-manycore2c/`, and the firmware is `build/kv260/fw/manycore2c.*`, installed as the board app `manycore2c`. *From user* (2026-12-29): "Once manycore2c is working, we should use it for all of our testing. The only testing we should do with the old 2x2 is to make sure that the HB backend can support different grid configurations." `scripts/hb-arm.sh` now defaults to it.
+
+Multi-cell programs on the board (ARM host, 40 MHz, logs `logs/hb-arm-*-20261229-124*`):
+
+| Program | Cells | Result |
+|---|---|---|
+| g1_koibl `-DG1_SPREAD=1 -DG1_PHASES=0x108` | accumulators in cell 1 | PASS; stream w=4 132.12 cycles/item, against 125.10 in one cell (+5.6% for the crossing) |
+| hostq `-DHOSTQ_SPREAD=1` | work and gen in cell 1 | PASS |
+| kvg `-DKVG_SPREAD=1 -DKVG_CONFIGS=2` | draws in cell 0, fine in cell 1 | PASS, byte-identical; D=2 F=3 w=8 42,549,779 cycles |
+| kvg2 `-DKVG_SPREAD=1 -DKVG_CONFIGS=2` | geom in cell 0, bands in cell 1 | PASS, byte-identical; G=2 F=3 w=4 23,672,647 cycles |
+| kvg2 `-DKVG_SPREAD=1 -DKVG2_ORDER=1` | the same, with ordered joins | PASS |
+
+Each run takes 2–7 s, against about 100 s and 8 GB for a Verilator multi-cell run. kvg and kvg2 with their default config set refuse to spread: their queues' bounds exceed `KOIBL_BRIDGE_MAX_BATCH` (64), a check that predates M13; `KVG_CONFIGS=2` is the set M4 made for several cells.
+
+One cell of manycore2c against the 4×2 (hb backend, the same programs): switch 588 cycles per switch (617), g1 stream w=4 125.10 (133.06), yield w=1 2,124,268 (2,314,956), prefix-sum 9,435,651 (9,477,497), hostq_bench round trip 9,102 (9,100). A 2×2 cell is a little faster per item than the 4×2 mesh: shorter routes. All ten programs pass on both backends.
 
 ## 6. Open questions
 
-- M13-Q1: does the ARM replicant platform (`board/zynq-replicant/bsg_manycore_platform.cpp`) handle a second pod as it stands (pod coordinates, per-pod DRAM, the pod tag reset)?
-- M13-Q2: is one reset tag broadcast to both pods enough, or does replicant expect to reset pods one at a time?
-- M13-Q3: does one I/O row across both pods slow cross-pod traffic, which the bridges care about, compared with the Verilator machine?
+- M13-Q1: does the ARM replicant platform (`board/zynq-replicant/bsg_manycore_platform.cpp`) handle a second pod as it stands (pod coordinates, per-pod DRAM, the pod tag reset)? **Yes**: replicant reads two pods from the bitstream's ROM, and koibl's hb backend opens two cells, with no change.
+- M13-Q2: is one reset tag broadcast to both pods enough, or does replicant expect to reset pods one at a time? **Enough**: the platform has one tag client, and both pods start clean on every load.
+- M13-Q3: does one I/O row across both pods slow cross-pod traffic, which the bridges care about, compared with the Verilator machine? Partly answered: g1's crossing costs 5.6% per item at w=4. The Verilator machine (2×2 pods of 4×2, ruche) is too different for a direct comparison.

@@ -1746,3 +1746,21 @@ platform."
   (firmware `build/kv260/fw/manycore-4x2.*`) for M13's build in the same
   directory: manycore-example's generated collateral has no prerequisites, so
   a machine change is ignored unless it is deleted.
+
+#### B36. Two cells on the KV260 (M13, 2026-12-29)
+
+- **The machine** `board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel`:
+  two pods of 2×2 tiles side by side, 8 tiles and 8 vcaches like the 4×2.
+  **Patch 0007** widens manycore-example's I/O row and north/south links to
+  both pods' columns and broadcasts the one reset tag to both pods. pods_y
+  must be 1.
+- **The bitstream**: 78,277 LUTs (66.8%), WNS +12.05 ns at 40 MHz, 31.5
+  minutes. Firmware `manycore2c` (`HB_FW`), next to the 4×2's `manycore`.
+- **No host changes.** Replicant reads two pods from the ROM, and koibl's hb
+  backend opens two cells. dram-probe passes on all 8 vcaches. g1_koibl,
+  hostq, kvg and kvg2 pass with stages in the second cell, kvg and kvg2
+  byte-identical. Each run takes 2–7 s, against ~100 s and 8 GB for a
+  Verilator multi-cell run.
+- **The test bed** (*from user*): `scripts/hb-arm.sh` defaults to
+  manycore2c. The old 2×2 only checks that the HB backend takes other grid
+  shapes. No more hardware simulations (*from user*).
