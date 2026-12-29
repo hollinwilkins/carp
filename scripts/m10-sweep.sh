@@ -4,20 +4,24 @@
 # over block size, producers, uneven work, the monoid, and for pcat the
 # spread of lengths and the fraction empty. One board run at a time.
 #
-#   scripts/m10-sweep.sh pscan|pcat [DESIGN]     # DESIGN: manycore (4x2, the default) or hammerblade (2x2)
+#   scripts/m10-sweep.sh pscan|pcat
 #
-# Writes logs/m10-<test>-<design>-<timestamp>.tsv: the knobs, then cycles,
+# On the test bed, manycore2c (hb-arm.sh's default; *from user*: "use it for
+# all of our testing"): one cell of 2x2, 4 workers, 1-4 producers. Scans and
+# length scans stay within a cell (milestone10.md section 2).
+#
+# Writes logs/m10-<test>-manycore2c-<timestamp>.tsv: the knobs, then cycles,
 # cycles per element x100 and errors ("-" when the run failed).
 set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TEST="${1:?usage: m10-sweep.sh pscan|pcat [manycore|hammerblade]}" DESIGN="${2:-manycore}"
-if [[ $DESIGN == manycore ]]; then W=8 PRODS=(1 2 4 7); else W=4 PRODS=(1 2 3); fi
-TSV="$REPO/logs/m10-$TEST-$DESIGN-$(date +%Y%m%d-%H%M%S).tsv"
+TEST="${1:?usage: m10-sweep.sh pscan|pcat}"
+W=4 PRODS=(1 2 3 4)
+TSV="$REPO/logs/m10-$TEST-manycore2c-$(date +%Y%m%d-%H%M%S).tsv"
 mkdir -p "$REPO/logs"
 one() {   # one LABEL ARGS...: a run, and its row
     local label="$1"; shift
     local out line
-    out="$(HB_DESIGN=$DESIGN HB_TIMEOUT=60 timeout 240 "$REPO/scripts/hb-arm.sh" run "$TEST" -DWORKERS=$W "$@" 2>&1)"
+    out="$(HB_TIMEOUT=60 timeout 240 "$REPO/scripts/hb-arm.sh" run "$TEST" -DWORKERS=$W "$@" 2>&1)"
     line="$(grep -E "^$TEST " <<< "$out" | tail -1)"
     if [[ -z "$line" ]]; then
         printf '%s\t-\t-\t-\n' "$label" >> "$TSV"; echo "$label: no result"; return

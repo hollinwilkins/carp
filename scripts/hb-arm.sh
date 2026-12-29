@@ -16,13 +16,16 @@
 # setup) and linked on the board with the runtime, which is built there once
 # per design (its GP0 map differs).
 # Environment: HB_BOARD (default kv260), HB_TIMEOUT (default 60 s; most programs take 1-25 s, hostq_bench 50-95 s),
-# HB_DESIGN: hammerblade (the BlackParrot bitstream, BlackParrot frozen; the
-# default) or manycore (the manycore alone); HB_MACHINE_PATH: the machine
-# (default: the design's 2x2; for manycore,
-# board/kv260/machines/pod_X1Y1_mesh_X4Y2_hbm_one_pseudo_channel);
-# HB_FW: the firmware to load (default the design; manycore2c is the
-# two-cell build, with HB_MACHINE_PATH=board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel,
-# milestone13.md). The runtime is per design, so manycore2c shares manycore's.
+# The default is the test bed (*from user*: "Once manycore2c is working, we
+# should use it for all of our testing"): manycore2c, two cells of 2x2
+# (milestone13.md). Other grids only check the HB backend's shapes:
+# HB_DESIGN: manycore (the manycore alone, the default) or hammerblade (the
+# BlackParrot bitstream, BlackParrot frozen); HB_MACHINE_PATH: the machine
+# (default for manycore: board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel;
+# pod_X1Y1_mesh_X4Y2_hbm_one_pseudo_channel is the 4x2; for hammerblade,
+# replicant's 2x2); HB_FW: the firmware to load (default manycore2c for the
+# two-cell machine, else the design). The runtime is per design, so
+# manycore2c shares manycore's.
 # bsg_tiles_X/Y: the cell's tile group (default the whole mesh).
 # HB_ENV: variables for the program, e.g. HB_ENV="KOIBL_BACKEND=cpu KOIBL_DEBUG=1".
 # Logs: logs/hb-arm-<prog>-<timestamp>.log
@@ -31,15 +34,20 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO/scripts/env.sh" >/dev/null
 BOARD="${HB_BOARD:-kv260}"
 HB_TIMEOUT="${HB_TIMEOUT:-60}"
-DESIGN="${HB_DESIGN:-hammerblade}"
+DESIGN="${HB_DESIGN:-manycore}"
 EX="$ZP_DIR/cosim/$DESIGN-example"
 MAP="$EX/vivado/${DESIGN}_bd_1.map"
 if [[ "$DESIGN" == manycore ]]; then
-    MACHINE="${HB_MACHINE_PATH:-$REPO/board/kv260/machines/pod_X1Y1_mesh_X4Y2_hbm_one_pseudo_channel}"
+    MACHINE="${HB_MACHINE_PATH:-$REPO/board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel}"
 else
     MACHINE="${HB_MACHINE_PATH:-$ZP_DIR/import/bsg_replicant/machines/pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel}"
 fi
 MACHINE="$(cd "$MACHINE" && pwd)"
+# the firmware: the two-cell machine is manycore2c; any other is its design's
+if [[ -z "${HB_FW:-}" ]]; then
+    [[ "$(basename "$MACHINE")" == pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel ]] && HB_FW=manycore2c || HB_FW="$DESIGN"
+fi
+export HB_FW
 read -r GX GY < <(make -s --no-print-directory -f - <<MK
 include $MACHINE/Makefile.machine.include
 all:
