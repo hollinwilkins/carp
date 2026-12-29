@@ -33,7 +33,7 @@ Done when:
 
 | Phase | What | State |
 |---|---|---|
-| P1 | The machine `board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel` (the 4×2 machine with pods_x = 2, tiles 2×2, host and origin at x = 2); `patches/zynq-parrot/0007-manycore-example-pods-in-a-row.patch`; the bitstream: fit and timing | building |
+| P1 | The machine `board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel` (the 4×2 machine with pods_x = 2, tiles 2×2, host and origin at x = 2); `patches/zynq-parrot/0007-manycore-example-pods-in-a-row.patch`; the bitstream: fit and timing | Done: 78,277 LUTs (66.8%), WNS +12.05 ns at 40 MHz, 31.5 min; firmware `manycore2c` |
 | P2 | Firmware as its own app (the design is still `manycore`, so `hb-board.sh` needs a firmware name apart from the design); dram-probe across both pods; stock replicant tests per pod | |
 | P3 | koibl on two cells on the board: multicell, g1_koibl spread, hostq; whatever the ARM replicant platform needs for a second pod | |
 | P4 | Measurements and docs (bringup, overview) | |
@@ -51,7 +51,7 @@ I/O router x sits at global x `tiles_x + x`, which is column `x` of the pod row,
 
 ## 5. Measurements
 
-To come: LUTs, WNS, build time; board cycles for multicell and g1 stream w=1–4 spread, against Verilator (pod_X2Y2_ruche_X4Y2_hbm) and the 4×2 board.
+The bitstream (P1): 78,277 LUTs (66.8%) placed, against the 4×2's 78,334; WNS +12.05 ns at 40 MHz (25 ns); 1,893 s to build. Its products are kept in `build/kv260/vivado-manycore2c/`, and the firmware is `build/kv260/fw/manycore2c.*`, installed as the board app `manycore2c`. To come: board cycles for multicell and g1 stream w=1–4 spread, against Verilator (pod_X2Y2_ruche_X4Y2_hbm) and the 4×2 board.
 
 ## 6. Open questions
 
