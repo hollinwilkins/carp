@@ -199,6 +199,7 @@ None at this level. Each milestone document has its own.
 | R14 | [r14-draw-stage-split.md](../research/r14-draw-stage-split.md) | Splitting koivg's draw step into stages; carp_yield for flattening (M5) |
 | R15 | [r15-ordered-queues.md](../research/r15-ordered-queues.md) | Out-of-order work and in-order joins: ticketed fan-out, the monoid join, concatenation as ordered join |
 | R16 | [r16-actor-model.md](../research/r16-actor-model.md) | carp as an actor system: what to take from Akka (dispatcher throughput, routers, priority, resizing, fusion, sharding) |
+| R17 | [r17-host-queues.md](../research/r17-host-queues.md) | Host input and output queues, and graphs that run until the host closes their inputs (design) |
 
 ## Appendix B. Measurements so far
 
