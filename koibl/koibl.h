@@ -121,7 +121,7 @@
 // (docs/planning/milestone2.md, 4.3). Only uint32_t fields, so RV64
 // (BlackParrot) and RV32 (tiles) lay it out the same way.
 
-#define KOIBL_DESC_MAGIC 0xca4b0004u
+#define KOIBL_DESC_MAGIC 0xca4b0005u
 #define KOIBL_MAX_STAGES 12          // the worker's local stage cache (the worker loop)
 #define KOIBL_MAX_QUEUES 32
 #define KOIBL_STAGE_IO 4             // inputs or outputs per stage (the worker loop's KOIBL_LOCAL_IO)
@@ -193,6 +193,9 @@ typedef struct {
     uint32_t done_count;   // a DRAM word on its own line
     uint32_t steps;        // steps run, summed by the workers
     uint32_t error;        // koibl_kernel (cuda-lite): 0, or KOIBL_ERR_*
+    uint32_t stack_heap, stack_heap_bytes;  // the blocking stages' stacks (the host sizes it, tile 0 fills it)
+    uint32_t stack_need;   // KOIBL_ERR_STACKS: the bytes the stages needed
+    uint32_t _pad3;
     koibl_desc_queue q[KOIBL_MAX_QUEUES];
     koibl_desc_stage s[KOIBL_MAX_STAGES];   // downstream first
 } koibl_desc;
@@ -209,7 +212,11 @@ typedef struct {
 typedef struct { uint32_t ring, size, tail, head, split; } koibl_send_state;   // ring: global or DRAM address; split: a send to the host
 typedef struct { uint32_t ring, size, head, _pad; } koibl_recv_state;
 
-// The tiles' mailbox (koibl_mbox, in each tile's memory):
+// The tiles' mailbox (koibl_mbox, in each tile's memory), at a fixed
+// address: koiblcc's linker script (koibl/driver/koibl-tile.ld) places it
+// right after crt.S's interrupt table, so a host needs nothing from the
+// tile build to launch it (milestone8.md 4.2).
+#define KOIBL_MBOX_ADDR 0x10u
 #define KOIBL_MB_GO     0   // sequence number; BlackParrot writes it last; < 0 stops
 #define KOIBL_MB_DESC   1   // koibl_desc address
 #define KOIBL_MB_DONE   2   // tile 0: the sequence number when the run is over
@@ -218,6 +225,7 @@ typedef struct { uint32_t ring, size, head, _pad; } koibl_recv_state;
 
 #define KOIBL_ERR_MAGIC 1
 #define KOIBL_ERR_KIND  2
+#define KOIBL_ERR_STACKS 3  // the stack heap is too small (koibl_desc.stack_need has the bytes)
 
 typedef uint32_t koibl_dptr;    // a manycore address (DRAM or tile memory)
 
@@ -776,7 +784,10 @@ typedef void (*koibl_any_fn)(void);
 typedef struct {
     int workers;    // tiles running the worker loop, 1..4 (threads on x86)
     int bulk;       // 1: a stage runs only when all its inputs are closed
+    uint32_t stack_heap;   // bytes for the blocking stages' tile stacks, per cell
+                           // (0: KOIBL_STACK_HEAP_DEFAULT); tile 0 assigns them at setup
 } koibl_run_opts;
+#define KOIBL_STACK_HEAP_DEFAULT (1u << 20)
 
 typedef struct {
     uint64_t cycles;       // manycore cycles from launch to done (nanoseconds on x86)
@@ -1773,17 +1784,27 @@ _Static_assert(KOIBL_LOCAL_IO >= KOIBL_STAGE_IO && KOIBL_WORKER_MAX_STAGES >= KO
 _Static_assert(KOIBL_BUF_WORDS == KOIBL_OUT_BUF_WORDS, "koibl.h descriptor: KOIBL_OUT_BUF_WORDS");
 
 #ifndef KOIBL_CUDA
-volatile int koibl_mbox[KOIBL_MB_WORDS];
+volatile int koibl_mbox[KOIBL_MB_WORDS] __attribute__((section(".dmem.koibl_mbox")));
 static volatile int bar __attribute__((section(".dram")));
 #endif
 
 koibl_status koibl__send(koibl_send_state *s, koibl_io *io);   // bridges and host queues
 koibl_status koibl__recv(koibl_recv_state *s, koibl_io *io);
 
-// Tile 0: build the worker's stage table and initialize the queues.
+// koiblcc's table of each stage kind's coroutine stack, bytes (koibl-stack.py:
+// the stage's depth plus a margin), linked into the tile program; absent
+// (weak) when koiblcc didn't build it, and a blocking stage then gets
+// KOIBL_CORO_STACK.
+extern const uint32_t koibl__kind_stack[] __attribute__((weak));
+
+// Tile 0: build the worker's stage table, initialize the queues, and give
+// each blocking stage its stack from the stack heap (milestone8.md 4.3): DMEM
+// mode when its need fits the coroutine area (KOIBL_CORO_DMEM), else DRAM
+// mode; `bytes` is its save area or its stack.
 static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
     if (d->magic != KOIBL_DESC_MAGIC) return KOIBL_ERR_MAGIC;
     koibl_rt_stage *rs = (koibl_rt_stage *)d->rt_stages;
+    uint32_t heap = d->stack_heap, used = 0;
     for (uint32_t q = 0; q < d->n_queues; q++)
         if (d->q[q].init) koibl_queue_init((koibl_mpmc *)d->q[q].eva, d->q[q].cap, d->q[q].producers);
     for (uint32_t i = 0; i < d->n_stages; i++) {
@@ -1798,6 +1819,14 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
                              .n_in = ds->n_in, .n_out = ds->n_out, .batch = ds->batch };
         if (ds->coro) {                    // a blocking stage: its step resumes it
             koibl_coro *c = (koibl_coro *)ds->coro;
+            uint32_t need = koibl__kind_stack && ds->kind < (uint32_t)n_kinds ? koibl__kind_stack[ds->kind] : 0;
+            if (!need) need = KOIBL_CORO_STACK;
+            need = (need + 15u) & ~15u;
+            c->mode = need <= KOIBL_CORO_DMEM ? KOIBL_CORO_DMEM_MODE : KOIBL_CORO_DRAM_MODE;
+            used = (used + 127u) & ~127u;  // each stack starts on a 128-byte line
+            c->stack = heap + used;
+            c->bytes = need;
+            used += need;
             c->fn = (uint32_t)(uintptr_t)step;
             st.step = koibl__coro_step;
             st.state = c;
@@ -1809,6 +1838,7 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
         }
         rs[i] = st;
     }
+    if (used > d->stack_heap_bytes) { d->stack_need = used; koibl_fence(); return KOIBL_ERR_STACKS; }
     *(volatile int *)d->done_count = 0;
     d->steps = 0;
     koibl_fence();
@@ -1964,11 +1994,12 @@ void koibl__co_free(struct koibl__co *c);
 // for this step. Returns as a step function would.
 koibl_status koibl__coro_resume(koibl_stage *s);
 void koibl__coro_reset(koibl_stage *s);        // drops a coroutine left from an earlier run
-// A blocking stage's koibl_coro, but for state, stack and fn: DMEM mode when
-// koiblcc's depth for it (koibl__kind_stack) fits the coroutine area, else
-// DRAM mode (KOIBL_CORO_STACK when there is no depth). Also gives the bytes
-// to allocate for its stack or save area.
-koibl_coro koibl__coro_plan(int kind);
+// The stack heap a run gives each cell's blocking stages (koibl_run_opts.stack_heap,
+// rounded to 128 bytes, or KOIBL_STACK_HEAP_DEFAULT); tile 0's setup assigns
+// the stacks in it (milestone8.md 4.3), and fails with KOIBL_ERR_STACKS, the
+// bytes needed in koibl_desc.stack_need, when it is short.
+uint32_t koibl__stack_heap_bytes(koibl_run_opts opts);
+void koibl__report_stacks(uint32_t need, uint32_t have);
 
 int koibl__order_stages(koibl_graph *g, int *order);   // downstream first; 0 on a cycle
 int koibl__check(koibl_graph *g);
@@ -2053,15 +2084,14 @@ koibl_stage *koibl_stage_new_(koibl_graph *g, koibl_any_fn fn, const void *state
     return s;
 }
 
-// koiblcc's table of blocking stages' tile stacks (stage depth plus a
-// margin), by kind; absent when the program wasn't built by koiblcc.
-extern const uint32_t koibl__kind_stack[] __attribute__((weak));
-koibl_coro koibl__coro_plan(int kind) {
-    uint32_t need = koibl__kind_stack ? koibl__kind_stack[kind] : 0;
-    if (!need) need = KOIBL_CORO_STACK;
-    need = (need + 15u) & ~15u;
-    if (need <= KOIBL_CORO_DMEM) return (koibl_coro){ .mode = KOIBL_CORO_DMEM_MODE, .bytes = need };
-    return (koibl_coro){ .mode = KOIBL_CORO_DRAM_MODE, .bytes = need };
+uint32_t koibl__stack_heap_bytes(koibl_run_opts opts) {
+    return opts.stack_heap ? (opts.stack_heap + 127u) & ~127u : KOIBL_STACK_HEAP_DEFAULT;
+}
+
+void koibl__report_stacks(uint32_t need, uint32_t have) {
+    koibl__puts("koibl_run: the stack heap is too small for the blocking stages: ");
+    koibl_print_u(need); koibl__puts(" bytes needed, "); koibl_print_u(have);
+    koibl__puts(" given (koibl_run_opts.stack_heap)\n");
 }
 
 void koibl_consume(koibl_stage *s, koibl_queue *q) {
@@ -3122,12 +3152,10 @@ void koibl_yield(void) {
 // A graph is built in BlackParrot's memory (graph building, above). koibl_run checks it, orders the
 // stages downstream first, lays out the descriptor, the States and the
 // queues in the koibl heap through the vcache window, and launches the tiles
-// through their mailboxes (the tiles' main). KOIBL_MBOX, the tiles'
-// mailbox address, comes from mbox.h, which the build generates from the
-// tile ELF.
+// through their mailboxes (the tiles' main), at KOIBL_MBOX_ADDR in every
+// tile's DMEM (koibl-tile.ld places them there).
 #include <stdlib.h>
 #include <string.h>
-#include "mbox.h"
 
 // The koibl heap (manycore DRAM addresses; milestone3.md 4.5). BlackParrot's
 // own image starts at 0x82000000 and is a few MB; the vcache windows alias
@@ -3136,7 +3164,7 @@ void koibl_yield(void) {
 #define HEAP_END  0x88000000u
 #define BUF_BASE  0x88000000u   // koibl_alloc: program lifetime
 #define BUF_END   0x8c000000u
-#define MB(i) (KOIBL_MBOX + 4u * (i))
+#define MB(i) (KOIBL_MBOX_ADDR + 4u * (i))
 
 static uint32_t run_seq;
 int koibl__ran_on_host;
@@ -3261,12 +3289,14 @@ static uint32_t bp_layout(koibl_graph *g, koibl_run_opts opts, koibl_run_stats *
         for (int k = 0; k < s->n_out; k++) { ds->out[k] = s->out[k]->idx; ds->bound[k] = s->bound[k]; }
         ds->batch = s->batch;
         window_write(s->state_eva, s->init, s->state_bytes);
-        if (s->coro) {                     // its koibl_coro (sp 0: not started) and stack
-            koibl_coro c = koibl__coro_plan(s->kind);
-            c.state = s->state_eva;
-            c.stack = alloc(c.bytes, 128);
+        if (s->coro) {                     // its koibl_coro (sp 0: not started); tile 0 gives it its stack
+            koibl_coro c = { .state = s->state_eva };
             ds->coro = alloc(KOIBL_CORO_BYTES, 32);
             window_write(ds->coro, &c, sizeof c);
+            if (!d.stack_heap) {
+                d.stack_heap_bytes = koibl__stack_heap_bytes(opts);
+                d.stack_heap = alloc(d.stack_heap_bytes, 128);
+            }
         }
     }
     if (heap > HEAP_END) { fail(g, "the graph doesn't fit in the koibl heap (64 MB)"); st->error = (uint32_t)-1; return 0; }
@@ -3288,6 +3318,9 @@ static int bp_ended(uint32_t seq) { return koibl_bp_load(0, 0, MB(KOIBL_MB_DONE)
 static void bp_collect(uint32_t desc_eva, koibl_run_stats *st) {
     st->error = koibl_bp_load(0, 0, MB(KOIBL_MB_ERROR));
     st->steps = *koibl_bp_dram_ptr(desc_eva + __builtin_offsetof(koibl_desc, steps));
+    if (st->error == KOIBL_ERR_STACKS)
+        koibl__report_stacks(*koibl_bp_dram_ptr(desc_eva + __builtin_offsetof(koibl_desc, stack_need)),
+                             *koibl_bp_dram_ptr(desc_eva + __builtin_offsetof(koibl_desc, stack_heap_bytes)));
 }
 
 koibl_run_stats koibl_run(koibl_graph *g, koibl_run_opts opts) {
@@ -4268,12 +4301,14 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
             dev_write(eva, v->init, v->state_bytes);
             dc->s[i] = v->d;
             dc->s[i].state = eva;
-            if (v->src && v->src->coro) {  // its koibl_coro (sp 0: not started) and stack
-                koibl_coro co = koibl__coro_plan(v->src->kind);
-                co.state = eva;
-                co.stack = run_alloc(c, co.bytes, 128);
+            if (v->src && v->src->coro) {  // its koibl_coro (sp 0: not started); tile 0 gives it its stack
+                koibl_coro co = { .state = eva };
                 dc->s[i].coro = run_alloc(c, KOIBL_CORO_BYTES, 32);
                 dev_write(dc->s[i].coro, &co, sizeof co);
+                if (!dc->stack_heap) {     // this cell's stack heap, in its DRAM
+                    dc->stack_heap_bytes = koibl__stack_heap_bytes(opts);
+                    dc->stack_heap = run_alloc(c, dc->stack_heap_bytes, 128);
+                }
             }
         }
         dc->n_stages = (uint32_t)nvs[c];
@@ -4295,6 +4330,7 @@ static void hb_collect(koibl_run_stats *st) {
         int c = hb_podv[i];
         dev_read(&hb_d[c], hb_desc_eva[c], sizeof hb_d[c]);
         if (hb_d[c].error) st->error = hb_d[c].error;
+        if (hb_d[c].error == KOIBL_ERR_STACKS) koibl__report_stacks(hb_d[c].stack_need, hb_d[c].stack_heap_bytes);
         st->steps += hb_d[c].steps;
     }
 }
