@@ -2,15 +2,19 @@
 # Run hammerblade-example on the KV260.
 #
 #   scripts/hb-board.sh package        # .bit -> .bit.bin, .dtbo, shell.json
-#   scripts/hb-board.sh install        # copy firmware + sources, build the
-#                                      #   control program on the board
-#   scripts/hb-board.sh load           # u-dma-buf + xmutil loadapp hammerblade
+#   scripts/hb-board.sh firmware       # install the firmware (xmutil's app)
+#   scripts/hb-board.sh install        # the firmware, and for hammerblade
+#                                      #   the sources: builds the control
+#                                      #   program on the board
+#   scripts/hb-board.sh load           # u-dma-buf + xmutil loadapp $HB_APP
 #   scripts/hb-board.sh run [MC_PROG] [BP_PROG] [TILES_X] [TILES_Y]
 #                                      # make the NBF here, run it there
 #   scripts/hb-board.sh all [MC_PROG] [BP_PROG] [TILES_X] [TILES_Y]
 #
 # Defaults for run: hello hello_world 1 1 (as scripts/hb-sim.sh).
-# Environment: HB_BOARD (ssh host, default kv260), HB_TIMEOUT (run timeout
+# Environment: HB_APP (hammerblade, the default, or manycore: the manycore
+# alone, whose host is the ARM, scripts/hb-arm.sh), HB_BOARD (ssh host,
+# default kv260), HB_TIMEOUT (run timeout
 # in seconds, default 120), UDMABUF_BYTES (default 134217728 = 128 MiB, what
 # ps.cpp's DRAM_ALLOCATE_SIZE_MB asks for).
 #
@@ -65,16 +69,23 @@ do_stage() {
     cp "$REPO/board/kv260/Makefile" "$STAGE/"
 }
 
-do_install() {
-    do_stage
+do_firmware() {
     [[ -f "$FW/$APP.bit.bin" ]] || do_package
-    ssh "$BOARD" "mkdir -p $REMOTE_DIR"
-    rsync -a --delete "$STAGE/" "$BOARD:${REMOTE_DIR#\~/}/"
     scp -q "$FW/$APP.bit.bin" "$FW/$APP.dtbo" "$FW/shell.json" "$BOARD:/tmp/"
     ssh "$BOARD" "set -e
         sudo mkdir -p /lib/firmware/xilinx/$APP
-        sudo mv /tmp/$APP.bit.bin /tmp/$APP.dtbo /tmp/shell.json /lib/firmware/xilinx/$APP/
-        cd $REMOTE_DIR && make -s control-program && ls -l control-program"
+        sudo mv /tmp/$APP.bit.bin /tmp/$APP.dtbo /tmp/shell.json /lib/firmware/xilinx/$APP/"
+}
+
+do_install() {
+    do_firmware
+    # Only hammerblade has BlackParrot's control program; the other designs
+    # are run from the ARM (scripts/hb-arm.sh).
+    [[ "$APP" == hammerblade ]] || return 0
+    do_stage
+    ssh "$BOARD" "mkdir -p $REMOTE_DIR"
+    rsync -a --delete "$STAGE/" "$BOARD:${REMOTE_DIR#\~/}/"
+    ssh "$BOARD" "cd $REMOTE_DIR && make -s control-program && ls -l control-program"
 }
 
 do_load() {
@@ -140,10 +151,11 @@ do_run() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
     package) do_package ;;
+    firmware) do_firmware ;;
     stage)   do_stage ;;
     install) do_install ;;
     load)    do_load ;;
     run)     do_run "$@" ;;
     all)     do_package; do_install; do_load; do_run "$@" ;;
-    *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
