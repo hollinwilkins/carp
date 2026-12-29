@@ -20,6 +20,9 @@
 # default) or manycore (the manycore alone); HB_MACHINE_PATH: the machine
 # (default: the design's 2x2; for manycore,
 # board/kv260/machines/pod_X1Y1_mesh_X4Y2_hbm_one_pseudo_channel);
+# HB_FW: the firmware to load (default the design; manycore2c is the
+# two-cell build, with HB_MACHINE_PATH=board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel,
+# milestone13.md). The runtime is per design, so manycore2c shares manycore's.
 # bsg_tiles_X/Y: the cell's tile group (default the whole mesh).
 # HB_ENV: variables for the program, e.g. HB_ENV="KOIBL_BACKEND=cpu KOIBL_DEBUG=1".
 # Logs: logs/hb-arm-<prog>-<timestamp>.log

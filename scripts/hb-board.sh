@@ -13,7 +13,9 @@
 #
 # Defaults for run: hello hello_world 1 1 (as scripts/hb-sim.sh).
 # Environment: HB_APP (hammerblade, the default, or manycore: the manycore
-# alone, whose host is the ARM, scripts/hb-arm.sh), HB_BOARD (ssh host,
+# alone, whose host is the ARM, scripts/hb-arm.sh), HB_FW (the firmware's
+# name, xmutil's app: default HB_APP; e.g. manycore2c for the two-cell
+# manycore build, milestone13.md, so it sits beside the 4x2), HB_BOARD (ssh host,
 # default kv260), HB_TIMEOUT (run timeout
 # in seconds, default 60; most programs take 1-25 s, hostq_bench 40-95 s), UDMABUF_BYTES (default 134217728 = 128 MiB, what
 # ps.cpp's DRAM_ALLOCATE_SIZE_MB asks for).
@@ -28,6 +30,7 @@ export IGNORE_CADENV=1
 
 BOARD="${HB_BOARD:-kv260}"
 APP="${HB_APP:-hammerblade}"
+FWN="${HB_FW:-$APP}"                  # the firmware / xmutil app name
 HB_TIMEOUT="${HB_TIMEOUT:-60}"
 # 512 MB: bsg_cache_to_axi gives each of the 8 DMA ids a 64 MB window
 # ({cache_id, addr[25:0]} + dram_base, top_zynq.sv:691-695).
@@ -43,13 +46,14 @@ REMOTE_DIR='~/hb/stage'
 do_package() {
     [[ -f "$VIV/${APP}_bd_1.bit" ]] || { echo "no $VIV/${APP}_bd_1.bit: run scripts/hb-fpga.sh" >&2; exit 1; }
     mkdir -p "$FW"
-    cp "$VIV/${APP}_bd_1.bit" "$FW/$APP.bit"
+    cp "$VIV/${APP}_bd_1.bit" "$FW/$FWN.bit"
     # The FPGA manager loads a .bit.bin (the bitstream without its header).
-    (cd "$FW" && echo "all: { $APP.bit }" > $APP.bif &&
-        "$BOOTGEN" -arch zynqmp -image $APP.bif -process_bitstream bin -w on > bootgen.log)
-    dtc -q -@ -I dts -O dtb -o "$FW/$APP.dtbo" "$REPO/board/kv260/fpga/$APP.dts"
+    (cd "$FW" && echo "all: { $FWN.bit }" > $FWN.bif &&
+        "$BOOTGEN" -arch zynqmp -image $FWN.bif -process_bitstream bin -w on > bootgen.log)
+    sed "s/firmware-name = \"$APP.bit.bin\"/firmware-name = \"$FWN.bit.bin\"/" "$REPO/board/kv260/fpga/$APP.dts" |
+        dtc -q -@ -I dts -O dtb -o "$FW/$FWN.dtbo" -
     echo '{"shell_type": "XRT_FLAT", "num_slots": "1"}' > "$FW/shell.json"
-    ls -l "$FW/$APP.bit.bin" "$FW/$APP.dtbo" "$FW/shell.json"
+    ls -l "$FW/$FWN.bit.bin" "$FW/$FWN.dtbo" "$FW/shell.json"
 }
 
 do_stage() {
@@ -70,11 +74,11 @@ do_stage() {
 }
 
 do_firmware() {
-    [[ -f "$FW/$APP.bit.bin" ]] || do_package
-    scp -q "$FW/$APP.bit.bin" "$FW/$APP.dtbo" "$FW/shell.json" "$BOARD:/tmp/"
+    [[ -f "$FW/$FWN.bit.bin" ]] || do_package
+    scp -q "$FW/$FWN.bit.bin" "$FW/$FWN.dtbo" "$FW/shell.json" "$BOARD:/tmp/"
     ssh "$BOARD" "set -e
-        sudo mkdir -p /lib/firmware/xilinx/$APP
-        sudo mv /tmp/$APP.bit.bin /tmp/$APP.dtbo /tmp/shell.json /lib/firmware/xilinx/$APP/"
+        sudo mkdir -p /lib/firmware/xilinx/$FWN
+        sudo mv /tmp/$FWN.bit.bin /tmp/$FWN.dtbo /tmp/shell.json /lib/firmware/xilinx/$FWN/"
 }
 
 do_install() {
@@ -95,8 +99,8 @@ do_load() {
         fi
         printf 'udmabuf0 phys_addr=%s size=%s\n' \$(cat /sys/class/u-dma-buf/udmabuf0/phys_addr) \$(cat /sys/class/u-dma-buf/udmabuf0/size)
         sudo xmutil unloadapp >/dev/null 2>&1 || true
-        sudo xmutil loadapp $APP
-        sudo xmutil listapps | grep -w $APP"
+        sudo xmutil loadapp $FWN
+        sudo xmutil listapps | grep -w $FWN"
 }
 
 do_run() {
