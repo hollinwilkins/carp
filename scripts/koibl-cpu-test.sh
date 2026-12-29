@@ -14,7 +14,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTS=("$@")
-[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum backends pscan-J pscan-R pscan-L pscan-L-affine-slow)
+[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum backends pscan-J pscan-R pscan-L pscan-L-affine-slow pcat-C pcat-1 pcat-2 pcat-C-empty pcat-2-empty)
 SEEDS="${SEEDS:-4}" SCENE="${SCENE:-shapes-16-256}"
 SD="$REPO/build/kvg/sweep/$SCENE"
 CC="$REPO/koibl/driver/koiblcc"
@@ -56,6 +56,10 @@ for t in "${TESTS[@]}"; do
             [[ $t == *-slow* ]] && a+=(-DSLOW=7)
             [[ $t == *-k1* ]] && a+=(-DK=1)
             build "$t" "$REPO/tests/pscan/pscan.c" "${a[@]}" || { fails=$((fails + 1)); continue; } ;;
+        pcat-*)     # pcat-VARIANT[-empty] (milestone10.md): C, 1 (W1), 2 (W2)
+            a=(-DVARIANT="'${t:5:1}'")
+            [[ $t == *-empty* ]] && a+=(-DEMPTY=30 -DSPREAD=16)
+            build "$t" "$REPO/tests/pcat/pcat.c" "${a[@]}" || { fails=$((fails + 1)); continue; } ;;
         hostq-small) build hostq-small "$REPO/tests/hostq/hostq.c" -DKOIBL_HOST_RING_WORDS=24 || { fails=$((fails + 1)); continue; } ;;
         *)          src="$REPO/tests/$t/$t.c"; [[ -f "$src" ]] || src="$REPO/examples/$t/$t.c"
                     build "$t" "$src" || { fails=$((fails + 1)); continue; } ;;
