@@ -1,33 +1,37 @@
 #!/usr/bin/env bash
-# koiblcc: build one koibl source file into a tile program and a BlackParrot
-# program (docs/planning/milestone2.md, 4.1).
+# koiblcc: build one koibl source file into a tile program (docs/planning/
+# milestone8.md; milestone2.md 4.1). It needs only HammerBlade's tile
+# toolchain and this repo: bsg_manycore's tile pieces are vendored in
+# dependencies/bsg_manycore.
 #
 #   koibl/driver/koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE] [-IDIR] [-fFLAG] [-OLEVEL] [--cpu] [--hb]
 #   koibl/driver/koiblcc foo.c --emit[=DIR] [-DNAME=VALUE] [-IDIR]
 #
 # OUTDIR (default build/koibl/foo) gets:
 #   foo.koibl.dev.c, foo.koibl.host.c   the plugin's output
-#   tile/main.riscv                   the tile ELF (manycore GCC, bench.mk)
-#   mbox.h                            the tiles' mailbox address
-#   foo.riscv                         the BlackParrot ELF
+#   tile/main.riscv                   the tile ELF (HammerBlade's GCC, koibl-tile.ld)
+#   stack.txt                         the stages' stacks and the tile's DMEM
 #   foo.cpu                           with --cpu: the program for this host (any with
 #                                     threads); koibl_run runs a graph on threads
 #                                     (the CPU runtime, koibl.h)
-#   hb/                               with --hb, instead of the tile and BlackParrot
-#                                     programs: a bsg_replicant example directory for
-#                                     the multi-cell simulator (milestone4.md 4.1);
+#   hb/                               with --hb, instead of the tile program: a
+#                                     bsg_replicant example directory for the
+#                                     multi-cell simulator (milestone4.md 4.1);
 #                                     run it with scripts/hb-multicell.sh run OUTDIR/hb
+# A host program for the tiles is built from foo.koibl.host.c with that host's
+# own toolchain (BlackParrot: scripts/hb-bench.sh's hb_prebuild_bp).
 # --emit (like koicc's --koi-emit) only runs the plugin: it writes
 # foo.koibl.dev.c and foo.koibl.host.c to DIR (default OUTDIR) and builds
 # nothing, for builds of their own. foo.koibl.dev.c is the device code (what
-# the tiles compile, with bench.mk's flags and koibl.c's worker); the host
+# the tiles compile, with koiblcc's tile flags and koibl.c's worker); the host
 # side is foo.koibl.host.c, which includes foo.c by its absolute path, with
 # koibl/koibl.c. For the CPU runtime, on any host:
 #   cc -Ikoibl foo.koibl.host.c koibl/koibl.c -lm -pthread
 # -D and -I options go to every build, -f and -O to the compiles. Floats are
 # IEEE everywhere (no -ffast-math, no contraction into fused multiply-adds),
-# so the tiles, BlackParrot and x86 compute the same bits (milestone3.md 4.5).
-# Environment: bsg_tiles_X/Y (default 2 2), KOIBLCC_VERBOSE=1 prints the
+# so the tiles and every host compute the same bits (milestone3.md 4.5).
+# Environment: bsg_tiles_X/Y (default 2 2), KOIBL_HB_BIN (HammerBlade's
+# toolchain, default zynq-parrot's install/bin), KOIBLCC_VERBOSE=1 prints the
 # commands, KOIBLCC_CC (default cc) compiles --cpu's program: a cross
 # compiler builds it for another host (KOIBLCC_CC="aarch64-linux-gnu-gcc
 # -static"; the CPU runtime runs on any hosted platform).
@@ -58,8 +62,8 @@ NAME="$(basename "$SRC" .c)"
 OUT="${OUT:-$REPO/build/koibl/$NAME}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
-# The tile build's directory; with --emit a scratch one (only its print-opts
-# is used), so DIR gets the plugin's output and nothing else.
+# The tile build's directory; with --emit a scratch one for the callgraph, so
+# DIR gets the plugin's output and nothing else.
 if ((EMIT)); then
     TILE="$(mktemp -d)"; trap 'rm -rf "$TILE"' EXIT
     CALLGRAPH="$TILE/$NAME.callgraph"
@@ -69,9 +73,6 @@ else
 fi
 LLVM="${LLVM:-$HOME/.cache/koi-deps/llvm-21.1.8}"
 TX="${bsg_tiles_X:-2}" TY="${bsg_tiles_Y:-2}"
-MACHINE=pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel
-IMP="$ZP_DIR/import"
-BIN="$ZP_DIR/install/bin"
 run() { [[ "${KOIBLCC_VERBOSE:-0}" == 1 ]] && echo "+ $*" >&2; "$@"; }
 t0=$(date +%s.%N)
 stamp() { [[ "${KOIBLCC_VERBOSE:-0}" == 1 ]] && printf '  %-12s %.2fs\n' "$1" "$(echo "$(date +%s.%N) - $t0" | bc)" >&2; return 0; }
@@ -79,25 +80,28 @@ stamp() { [[ "${KOIBLCC_VERBOSE:-0}" == 1 ]] && printf '  %-12s %.2fs\n' "$1" "$
 # The plugin (rebuilt when its source changes).
 make -s -C "$REPO/koibl/plugin" OUT="$REPO/build/plugin" >&2
 
-# The tile build's Makefile. Link order: the worker loop and the stage code
-# first, cold code last, so the hot code shares the 4 KB I-cache without
-# overlapping itself (M2 P1).
-cat > "$TILE/Makefile" <<MK
-BENCH_DEFS = -DKOIBL_STATS -D__KOIBL_DEVICE__ -fstack-usage ${FP[*]} ${DEFS[*]:-} ${FLAGS[*]:-}
-OBJECT_FILES = koibl_worker.o $NAME.koibl.dev.o koibl_main.o koibl_bridge.o
-include $REPO/bench/manycore/common/bench.mk
-vpath %.c $OUT
-print-opts:
-	@echo \$(RISCV_GCC_OPTS)
-MK
-MAKEVARS=(IGNORE_CADENV=1 RISCV_BIN_DIR="$BIN" BSG_MANYCORE_DIR="$IMP/bsg_manycore"
-          BSG_MACHINE="$MACHINE" BSG_MACHINE_PATH="$IMP/bsg_replicant/machines/$MACHINE"
-          bsg_tiles_X="$TX" bsg_tiles_Y="$TY")
+# The tile build: HammerBlade's GCC (KOIBL_HB_BIN, default zynq-parrot's
+# install/bin) with bsg_manycore's crt.S and tile library, vendored in
+# dependencies/bsg_manycore, and koibl-tile.ld. The flags are the ones
+# bsg_manycore's spmd makefiles gave M7's builds (Makefile.builddefs:86-101,
+# 141-149, 184-194) for the pod_X1Y1_mesh_X2Y2 machine; -O and -f options
+# come after them.
+HB_BIN="${KOIBL_HB_BIN:-$ZP_DIR/install/bin}"
+HB_GCC="$HB_BIN/riscv32-unknown-elf-dramfs-gcc"
+BSG="$REPO/dependencies/bsg_manycore/software"
+MACHINE_DEFS=(-Dbsg_tiles_X="$TX" -Dbsg_tiles_Y="$TY" -Dbsg_global_X=2 -Dbsg_global_Y=2
+              -Dbsg_group_size=$((TX * TY)) -Dbsg_pods_X=1 -Dbsg_pods_Y=1 -Dnum_pods_X=1 -Dnum_pods_Y=1
+              -DVCACHE_BLOCK_SIZE_WORDS=8 -DVCACHE_CAPACITY_WORDS=8192 -DBARRIER_RUCHE_FACTOR_X=1
+              -DIO_X_INDEX=2 -DIO_Y_INDEX=0 -DPREALLOCATE=0 -DHOST_DEBUG=0)
+TILE_INCS=(-I"$REPO/koibl" -I"$BSG/spmd/common" -I"$BSG/bsg_manycore_lib")
+TILE_OPTS=(-march=rv32imaf -static -std=gnu99 -ffast-math -fno-common -mtune=bsg_vanilla_2020 -O2
+           -fweb -frename-registers -frerun-cse-after-loop
+           -DKOIBL_STATS -D__KOIBL_DEVICE__ -fstack-usage "${FP[@]}"
+           ${DEFS[@]+"${DEFS[@]}"} "${TILE_INCS[@]}" "${MACHINE_DEFS[@]}" ${FLAGS[@]+"${FLAGS[@]}"})
 
-# 1. The plugin pass, with the tile build's own flags (minus GCC-only ones).
-OPTS="$(make -s -C "$TILE" print-opts "${MAKEVARS[@]}" 2>/dev/null | grep -v '^CAD\|^Dimensions\|^Machine' | tail -1)"
+# 1. The plugin pass, with the tile build's flags (minus GCC-only ones).
 CLANG_OPTS=()
-for o in $OPTS; do
+for o in "${TILE_OPTS[@]}"; do
     case "$o" in
         -mtune=*|-fweb|-frename-registers|-frerun-cse-after-loop|-static|-ffast-math|-march=*) ;;
         *) CLANG_OPTS+=("$o") ;;
@@ -165,40 +169,52 @@ MK
     exit 0
 fi
 
-# 2. The tile program.
-rm -f "$OUT/tile/"*.o "$OUT/tile/main.riscv"
-if ! run make -s -C "$OUT/tile" main.riscv "${MAKEVARS[@]}" > "$OUT/tile/build.log" 2>&1; then
-    grep -E "error|Error" "$OUT/tile/build.log" >&2 || tail -20 "$OUT/tile/build.log" >&2
-    exit 1
-fi
+# 2. The tile program. Link order: the worker loop and the stage code first,
+# cold code last, so the hot code shares the 4 KB I-cache without
+# overlapping itself (M2 P1).
+rm -f "$TILE"/*.o "$TILE"/*.su "$TILE"/*.a "$TILE/main.riscv"
+: > "$TILE/build.log"
+tcc() {   # tcc OUT.o SRC [-D...]: one tile compile, in $TILE (GCC puts the .su beside the .o)
+    local o="$1" src="$2"; shift 2
+    (cd "$TILE" && run "$HB_GCC" "${TILE_OPTS[@]}" "$@" -c "$src" -o "$o") >> "$TILE/build.log" 2>&1 ||
+        { cat "$TILE/build.log" >&2; echo "koiblcc: tile build failed" >&2; exit 1; }
+}
+tcc koibl_worker.o "$REPO/koibl/koibl.c" -DKOIBL_IMPL_WORKER
+tcc "$NAME.koibl.dev.o" "$OUT/$NAME.koibl.dev.c"
+tcc koibl_main.o "$REPO/koibl/koibl.c" -DKOIBL_IMPL_MAIN
+tcc koibl_bridge.o "$REPO/koibl/koibl.c" -DKOIBL_IMPL_BRIDGE
+tcc bsg_tile_config_vars.o "$BSG/bsg_manycore_lib/bsg_tile_config_vars.c"
+tcc bsg_set_tile_x_y.o "$BSG/bsg_manycore_lib/bsg_set_tile_x_y.c"
+tcc crt.o "$BSG/spmd/common/crt.S" -D__ASSEMBLY__=1
+
+# The blocking stages' stacks by kind (stage depth from the .su files plus a
+# margin), linked in as koibl__kind_stack: tile 0's setup sizes their stacks
+# in the run's stack heap from it (milestone8.md 4.3).
+CORO_DMEM=0
+for d in "${DEFS[@]:-}"; do [[ "$d" == -DKOIBL_CORO_DMEM=* ]] && CORO_DMEM="${d#-DKOIBL_CORO_DMEM=}"; done
+KOIBL_CORO_DMEM="$CORO_DMEM" python3 "$REPO/koibl/driver/koibl-stack.py" "$CALLGRAPH" "$TILE" - \
+    "$TILE/koibl_stacks.c" > /dev/null
+tcc koibl_stacks.o "$TILE/koibl_stacks.c"
+
+(cd "$TILE" && run "$HB_GCC" -T "$REPO/koibl/driver/koibl-tile.ld" \
+    -Wl,--defsym,bsg_group_size=$((TX * TY)) -Wl,--defsym,_bsg_elf_dram_size=2147483648 \
+    -Wl,--defsym,_bsg_elf_vcache_size=32768 -Wl,--defsym,_bsg_elf_stack_ptr=0x00001000 \
+    -Wl,--no-check-sections \
+    koibl_worker.o "$NAME.koibl.dev.o" koibl_main.o koibl_bridge.o koibl_stacks.o \
+    bsg_tile_config_vars.o bsg_set_tile_x_y.o \
+    -o main.riscv -nostdlib -march=rv32imaf -nostartfiles -ffast-math -lc -lm -lgcc crt.o) >> "$TILE/build.log" 2>&1 ||
+    { cat "$TILE/build.log" >&2; echo "koiblcc: tile link failed" >&2; exit 1; }
 stamp tile
 
 # Stack depth per stage, and the tile's own stack in 4 KB DMEM (M2-Q2): a warning, not an error.
-"$BIN/riscv32-unknown-elf-dramfs-objdump" -h "$OUT/tile/main.riscv" > "$OUT/tile/sections.txt"
-# It also writes the blocking stages' stack sizes, for the hosts' builds.
-CORO_DMEM=0
-for d in "${DEFS[@]:-}"; do [[ "$d" == -DKOIBL_CORO_DMEM=* ]] && CORO_DMEM="${d#-DKOIBL_CORO_DMEM=}"; done
-if ! KOIBL_CORO_DMEM="$CORO_DMEM" python3 "$REPO/koibl/driver/koibl-stack.py" "$OUT/$NAME.callgraph" "$OUT/tile" "$OUT/tile/sections.txt" \
-        "$OUT/$NAME.koibl.stacks.c" > "$OUT/stack.txt"; then
+"$HB_BIN/riscv32-unknown-elf-dramfs-objdump" -h "$TILE/main.riscv" > "$TILE/sections.txt"
+if ! KOIBL_CORO_DMEM="$CORO_DMEM" python3 "$REPO/koibl/driver/koibl-stack.py" "$CALLGRAPH" "$TILE" "$TILE/sections.txt" \
+        > "$OUT/stack.txt"; then
     echo "koiblcc: warning: the tile's stack may overflow:" >&2; cat "$OUT/stack.txt" >&2
 fi
 [[ "${KOIBLCC_VERBOSE:-0}" == 1 ]] && cat "$OUT/stack.txt" >&2
 
-# 3. The tiles' mailbox address, for BlackParrot.
-"$BIN/riscv64-unknown-elf-nm" "$OUT/tile/main.riscv" |
-    awk '$3 == "koibl_mbox" { printf "#define KOIBL_MBOX 0x%sU\n", $1; f = 1 }
-         END { if (!f) print "#error koibl_mbox not in the tile program" }' > "$OUT/mbox.h"
-
-# 4. The BlackParrot program.
-rm -f "$OUT/$NAME.riscv"
-run "$BIN/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} \
-    --specs=dramfs.specs --specs=perch.specs -ffunction-sections -Wl,--gc-sections \
-    ${DEFS[@]+"${DEFS[@]}"} -I"$OUT" -I"$REPO/koibl" \
-    -o "$OUT/$NAME.riscv" "$OUT/$NAME.koibl.host.c" "$OUT/$NAME.koibl.stacks.c" "$REPO"/koibl/koibl.c -lm 2>&1 | grep -v "RWX permissions" >&2 || true
-[[ -f "$OUT/$NAME.riscv" ]] || { echo "koiblcc: BlackParrot build failed" >&2; exit 1; }
-stamp blackparrot
-
-# 5. With --cpu, the same host code for this host: koibl_run is the CPU runtime
+# 3. With --cpu, the same host code for this host: koibl_run is the CPU runtime
 # (koibl.h, one thread per worker), koibl_run_host the
 # one-thread scheduler.
 if ((CPU)); then
