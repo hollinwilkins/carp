@@ -164,6 +164,9 @@ typedef struct {
 } koibl_desc_queue;
 #define KOIBL_DESC_KIND(init) ((init) >> 8 & 15u)
 #define KOIBL_DESC_SPSC 1u         // an spsc ring's side in this cell (milestone11.md 4.2)
+#define KOIBL_DESC_SPMC 2u         // -DKOIBL_SPMC: a koibl_mpmc with one producer instance,
+                                   // whose output writes in place (milestone11.md 4.12); its
+                                   // consumers read it as an mpmc
 
 typedef struct {
     uint32_t kind;         // index into the tiles' koibl__kinds[]
@@ -628,9 +631,20 @@ static inline int koibl_count_claim(volatile int *next, int k, int n, int *begin
 //   spsc  a ring in a tile's DMEM (koibl_spsc); emits go straight into the
 //         ring, as one frame, by remote stores, when the frame can't reach
 //         the ring's end; else to the DMEM buffer, copied at commit
+//   spmc  (-DKOIBL_SPMC, experimental, milestone11.md 4.12) a koibl_mpmc
+//         with one producer instance: koibl_spmc_emit writes the slots in
+//         place; koibl_emit goes to the DMEM buffer, copied at commit, as
+//         mpmc. Only the producer's port is spmc; consumers see an mpmc.
 // koibl_io.kinds holds each port's kind in 4 bits: input i at 4 * i, output
 // o at KOIBL_KINDS_OUT + 4 * o; 0 (every port mpmc) keeps the mpmc paths.
-enum { KOIBL_KIND_MPMC = 0, KOIBL_KIND_SPSC = 1 };
+enum { KOIBL_KIND_MPMC = 0, KOIBL_KIND_SPSC = 1, KOIBL_KIND_SPMC = 2 };
+// Is a port of kind k (non-zero) an spsc? Without KOIBL_SPMC every non-zero
+// kind is, and the tests compile as before.
+#ifdef KOIBL_SPMC
+#define KOIBL__SPSC(k) ((k) == KOIBL_KIND_SPSC)
+#else
+#define KOIBL__SPSC(k) ((k) != 0)
+#endif
 #define KOIBL_KINDS_OUT 16
 #define KOIBL_IN_KIND(kinds, i) ((int)((uint32_t)(kinds) >> (4 * (i)) & 15u))
 #define KOIBL_OUT_KIND(kinds, o) ((int)((uint32_t)(kinds) >> (KOIBL_KINDS_OUT + 4 * (o)) & 15u))
@@ -639,6 +653,17 @@ typedef struct { koibl_out_head h; koibl_mpmc *q; int cap; } koibl_mpmc_out;   /
 typedef struct { koibl_mpmc *q; } koibl_mpmc_in;
 typedef struct { koibl_out_head h; koibl_spsc *c; int *pool; } koibl_spsc_out;   // buf: the frame's first item, in the ring or pool (its DMEM buffer)
 typedef struct { koibl_spsc *c; } koibl_spsc_in;
+#ifdef KOIBL_SPMC
+// spmc: the reservation is end slots from ticket t (the producer owns the
+// tail). lim: slots from t known free; koibl_spmc_emit writes in place
+// below it. 0 means generic mode (koibl_emit into buf, as mpmc). Once an
+// in-place emit has run, h.bound is 0, so a koibl_emit after it commits
+// first (koibl__emit_wait) and the items stay in order.
+typedef struct { koibl_out_head h; koibl_mpmc *q; int cap; int t, lim, end; } koibl_spmc_out;
+#define KOIBL__SPMC_OUT ; koibl_spmc_out spmc
+#else
+#define KOIBL__SPMC_OUT
+#endif
 
 typedef struct koibl_io {
     int n_in, n_out;
@@ -647,7 +672,7 @@ typedef struct koibl_io {
                                      // can run again without new input
     uint32_t kinds;                  // each port's kind (KOIBL_IN_KIND, KOIBL_OUT_KIND)
     union { koibl_mpmc_in mpmc; koibl_spsc_in spsc; } in[KOIBL_MAX_IO];
-    union { koibl_out_head h; koibl_mpmc_out mpmc; koibl_spsc_out spsc; } out[KOIBL_MAX_IO];
+    union { koibl_out_head h; koibl_mpmc_out mpmc; koibl_spsc_out spsc KOIBL__SPMC_OUT; } out[KOIBL_MAX_IO];
     int coro;                        // a blocking stage: koibl_pop and koibl_emit wait
     int popped;                      // items popped this step
     int emitted;                     // items committed during this step (a blocking stage)
@@ -719,7 +744,11 @@ static inline int koibl_pop(koibl_io *io, int i, int *out, int max) {
 // within bound[o].)
 static inline void koibl_emit(koibl_io *io, int o, int v) {
     koibl_out_head *h = &io->out[o].h;
+#ifdef KOIBL_SPMC
+    if (h->count >= h->bound) koibl__emit_wait(io, o, 1);   // spmc in place: bound 0
+#else
     if (h->count == h->bound) koibl__emit_wait(io, o, 1);
+#endif
     h->buf[h->count++] = v;
 }
 // Emits n items on output o together: no other producer's items come
@@ -766,6 +795,23 @@ static inline koibl_mpmc_out *koibl_io_get_out_mpmc(koibl_io *io, int o) { retur
 static inline koibl_spsc_out *koibl_io_get_out_spsc(koibl_io *io, int o) { return KOIBL_OUT_KIND(io->kinds, o) == KOIBL_KIND_SPSC ? &io->out[o].spsc : 0; }
 static inline koibl_mpmc_in *koibl_io_get_in_mpmc(koibl_io *io, int i) { return KOIBL_IN_KIND(io->kinds, i) == KOIBL_KIND_MPMC ? &io->in[i].mpmc : 0; }
 static inline koibl_spsc_in *koibl_io_get_in_spsc(koibl_io *io, int i) { return KOIBL_IN_KIND(io->kinds, i) == KOIBL_KIND_SPSC ? &io->in[i].spsc : 0; }
+#ifdef KOIBL_SPMC
+// spmc (milestone11.md 4.12): an output's block if the host made it spmc,
+// else NULL; then koibl_spmc_emit(x, v) writes v straight into the queue's
+// slot. Keep x across waits; it is io's block. Out of line every
+// KOIBL_SPMC_CHECK items (it checks that many slots are free) and when the
+// reservation is full (commit, reserve, perhaps wait).
+#ifndef KOIBL_SPMC_CHECK
+#define KOIBL_SPMC_CHECK 8
+#endif
+void koibl__spmc_more(koibl_spmc_out *x);
+static inline koibl_spmc_out *koibl_io_get_out_spmc(koibl_io *io, int o) { return KOIBL_OUT_KIND(io->kinds, o) == KOIBL_KIND_SPMC ? &io->out[o].spmc : 0; }
+static inline void koibl_spmc_emit(koibl_spmc_out *x, int v) {
+    if (__builtin_expect(x->h.count >= x->lim, 0)) koibl__spmc_more(x);
+    x->q->slot[2 * ((x->t + x->h.count) & (x->cap - 1)) + 1] = v;
+    x->h.count++;
+}
+#endif
 // Closes output o now (milestone7.md 4.5): what the stage emitted there is
 // committed, and its consumers see end of stream once they have it all.
 // Returning closes the outputs still open. Emitting on o afterwards is an error.
@@ -859,6 +905,11 @@ static inline koibl_mpmc_out *koibl_io_get_out_mpmc(koibl_io *io, int o) { (void
 static inline koibl_spsc_out *koibl_io_get_out_spsc(koibl_io *io, int o) { (void)io; (void)o; return 0; }
 static inline koibl_mpmc_in *koibl_io_get_in_mpmc(koibl_io *io, int i) { (void)io; (void)i; return 0; }
 static inline koibl_spsc_in *koibl_io_get_in_spsc(koibl_io *io, int i) { (void)io; (void)i; return 0; }
+#ifdef KOIBL_SPMC
+typedef struct koibl_spmc_out koibl_spmc_out;   // a host's ports are never spmc
+static inline koibl_spmc_out *koibl_io_get_out_spmc(koibl_io *io, int o) { (void)io; (void)o; return 0; }
+static inline void koibl_spmc_emit(koibl_spmc_out *x, int v) { (void)x; (void)v; }
+#endif
 void koibl_close(koibl_io *io, int o);
 void *koibl_state(void);
 koibl_io *koibl_stage_io(void);
@@ -1589,6 +1640,73 @@ static KOIBL__COLD void spsc_close(void *q) {
     *ring_word(c->ring, R_TAIL) = (int)(2u * c->pos + 1u);
 }
 
+#ifdef KOIBL_SPMC
+// spmc outputs (milestone11.md 4.12): a koibl_mpmc whose one producer owns
+// the tail, so it knows its tickets before it emits. Reserve takes end
+// credits, as mpmc, and reads the tail; nothing is claimed until commit.
+static KOIBL__COLD int spmc_reserve(int o) {
+    koibl_spmc_out *x = &io.out[o].spmc;
+    if (!koibl_mpmc_reserve(x->q, x->end)) return 0;
+    x->t = x->q->tail;
+    x->lim = 0;
+    x->h.bound = x->end;
+    return 1;
+}
+// The items [0, count) in the slots from t: copied from buf in generic mode
+// (lim 0), already there in place. Then the sequence words, the tail and
+// ready, as koibl_mpmc_commit; the credits not used go back.
+static KOIBL__COLD void spmc_commit(int o) {
+    koibl_spmc_out *x = &io.out[o].spmc;
+    koibl_mpmc *q = x->q;
+    const int n = x->h.count, t = x->t, m = x->cap - 1;
+    if (n > 0) {
+        if (!x->lim) {
+            koibl_mpmc_wait_free(q, t, n, m);
+            for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m) + 1] = x->h.buf[j];
+        }
+        koibl_fence();                          // the values before the sequence words
+        for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
+        q->tail = t + n;                        // only this producer writes it
+        koibl_fence();
+        koibl_amoadd(&q->ready, n);
+    }
+    if (x->end > n) koibl_amoadd(&q->credits, x->end - n);
+    x->t = t + n;
+    x->lim = 0;
+}
+// koibl_spmc_emit's slow path: at the reservation's end, commit and reserve
+// again (perhaps waiting), as koibl__emit_wait; in generic mode, first move
+// the items koibl_emit buffered into their slots; then check the next
+// KOIBL_SPMC_CHECK slots are free (their last consumers have read them).
+void KOIBL__COLD koibl__spmc_more(koibl_spmc_out *x) {
+    const int o = (int)(((char *)x - (char *)io.out) / (int)sizeof io.out[0]);
+    if (x->h.count >= x->end) {
+        if (!x->end) bsg_fail();                // closed (koibl_close)
+        koibl__emit_wait(&io, o, 1);            // generic mode again, count 0
+    }
+    koibl_mpmc *q = x->q;
+    const int m = x->cap - 1;
+    if (!x->lim && x->h.count) {                // koibl_emit's items first, in order
+        koibl_mpmc_wait_free(q, x->t, x->h.count, m);
+        for (int j = 0; j < x->h.count; j++) q->slot[2 * ((x->t + j) & m) + 1] = x->h.buf[j];
+        x->lim = x->h.count;
+    }
+    int k = x->end - x->lim;
+    if (k > KOIBL_SPMC_CHECK) k = KOIBL_SPMC_CHECK;
+    koibl_mpmc_wait_free(q, x->t + x->lim, k, m);
+    x->lim += k;
+    x->h.bound = 0;                             // a koibl_emit now commits first
+}
+#endif
+
+// Reserves output o's bound again (koibl__emit_wait), whatever its kind.
+static inline int out_reserve(koibl_io *iop, int o) {
+#ifdef KOIBL_SPMC
+    if (KOIBL_OUT_KIND(iop->kinds, o) == KOIBL_KIND_SPMC) return spmc_reserve(o);
+#endif
+    return KOIBL_OUT_KIND(iop->kinds, o) ? spsc_reserve(o) : koibl_mpmc_reserve(iop->out[o].mpmc.q, iop->out[o].h.bound);
+}
+
 // Up to max items from c: whole frames while they fit, and part of one only
 // when the first doesn't (so a consumer with room for a frame, as recv, gets
 // the producer's commits unsplit). The head moves past each finished frame.
@@ -1662,7 +1780,7 @@ static KOIBL__COLD int has_work_k(koibl_rt_graph *g, local_stage *l, koibl_io *i
 // has_room below, for a stage with an spsc output.
 static KOIBL__COLD int has_room_k(local_stage *l) {
     for (int o = 0; o < l->n_out; o++) {
-        if (KOIBL_OUT_KIND(l->kinds, o)) {
+        if (KOIBL__SPSC(KOIBL_OUT_KIND(l->kinds, o))) {
             if (!spsc_room((koibl_spsc *)l->out[o], l->bound[o], 0)) return 0;
         } else if (l->out[o]->credits < l->bound[o]) return 0;
     }
@@ -1718,7 +1836,7 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) finish_stage(
     koibl_fence();                               // commits land before closing
     for (int o = 0; o < l->n_out; o++)
         if (!(l->closed >> o & 1)) {
-            if (KOIBL_OUT_KIND(l->kinds, o)) spsc_close(l->out[o]);
+            if (KOIBL__SPSC(KOIBL_OUT_KIND(l->kinds, o))) spsc_close(l->out[o]);
             else koibl_amoadd(&l->out[o]->open, -1);
         }
     l->s->done = 1;
@@ -1730,6 +1848,9 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) finish_stage(
 // progress; a KOIBL_BLOCKED step counts as not run, so the scan goes on.
 // One copy of the commit, for try_step and koibl__emit_wait (I-cache).
 static void __attribute__((noinline)) koibl__commit(int o) {
+#ifdef KOIBL_SPMC
+    if (__builtin_expect(KOIBL_OUT_KIND(io.kinds, o) == KOIBL_KIND_SPMC, 0)) { spmc_commit(o); return; }
+#endif
     if (__builtin_expect(KOIBL_OUT_KIND(io.kinds, o) != 0, 0)) { spsc_commit(o); return; }
     koibl_mpmc_out *m = &io.out[o].mpmc;
     koibl_mpmc_commit(m->q, m->h.buf, m->h.count, m->h.bound, m->cap);
@@ -1750,6 +1871,9 @@ static void set_pending(local_stage *l) {
 
 // Gives back output o's room (an spsc output reserved none: only its producer writes).
 static inline void give_back(int o) {
+#ifdef KOIBL_SPMC
+    if (KOIBL_OUT_KIND(io.kinds, o) == KOIBL_KIND_SPMC) { koibl_mpmc_unreserve(io.out[o].spmc.q, io.out[o].spmc.end); return; }
+#endif
     if (!KOIBL_OUT_KIND(io.kinds, o)) koibl_mpmc_unreserve(io.out[o].mpmc.q, io.out[o].h.bound);
 }
 
@@ -1777,6 +1901,13 @@ static int try_step(koibl_rt_graph *g, local_stage *l) {
         m->cap = l->cap[o];
         used += l->bound[o];
         if (__builtin_expect(KOIBL_OUT_KIND(kinds, o) != 0, 0)) {
+#ifdef KOIBL_SPMC
+            if (KOIBL_OUT_KIND(kinds, o) == KOIBL_KIND_SPMC) {
+                io.out[o].spmc.end = m->h.bound;
+                if (!spmc_reserve(o)) break;
+                continue;
+            }
+#endif
             io.out[o].spsc.pool = m->h.buf;     // over cap: its buffer, for a frame that wraps
             if (!spsc_reserve(o)) break;
             continue;
@@ -1826,7 +1957,7 @@ static inline __attribute__((always_inline)) void worker_init(koibl_rt_graph *g)
         for (int i = 0; i < l->n_in; i++) l->in[i] = s->in[i];
         for (int o = 0; o < l->n_out; o++) {
             l->out[o] = s->out[o]; l->bound[o] = s->bound[o];
-            l->cap[o] = KOIBL_OUT_KIND(l->kinds, o) ? 0 : s->out[o]->cap;
+            l->cap[o] = KOIBL__SPSC(KOIBL_OUT_KIND(l->kinds, o)) ? 0 : s->out[o]->cap;
             used += l->bound[o];
         }
         if (used > KOIBL_BUF_WORDS) bsg_fail();     // the stage's bounds are too big
@@ -2056,12 +2187,17 @@ KOIBL__COLD int koibl__pop_wait(koibl_io *iop, int i, int *out, int max) {
 // the next bound[o] at once, so the stage goes on without a switch; only a
 // full queue makes it wait (and the next step reserves room again).
 void koibl__emit_wait(koibl_io *iop, int o, int n) {
+#ifdef KOIBL_SPMC
+    const int b = KOIBL_OUT_KIND(iop->kinds, o) == KOIBL_KIND_SPMC ? iop->out[o].spmc.end : iop->out[o].h.bound;
+    if (!iop->coro || n > b) bsg_fail();         // spmc in place: h.bound is 0, end the reservation
+#else
     if (!iop->coro || n > iop->out[o].h.bound) bsg_fail();   // past a step's bound, or a record bigger than it
+#endif
     koibl__commit(o);
     iop->emitted += iop->out[o].h.count;
     iop->out[o].h.count = 0;
     gen_bump();                                  // o's buffer starts over: spans are stale
-    if (KOIBL_OUT_KIND(iop->kinds, o) ? spsc_reserve(o) : koibl_mpmc_reserve(iop->out[o].mpmc.q, iop->out[o].h.bound)) return;
+    if (out_reserve(iop, o)) return;
     iop->held &= ~(1 << o);
     iop->wait = 1;
     koibl__yield();                              // the next step has bound[o] free
@@ -2080,9 +2216,12 @@ KOIBL__COLD void koibl_close(koibl_io *iop, int o) {
     }
     iop->out[o].h.count = 0;
     iop->out[o].h.bound = 0;
+#ifdef KOIBL_SPMC
+    if (KOIBL_OUT_KIND(iop->kinds, o) == KOIBL_KIND_SPMC) iop->out[o].spmc.end = iop->out[o].spmc.lim = 0;
+#endif
     gen_bump();
     koibl_fence();                               // the commit lands before the close
-    if (KOIBL_OUT_KIND(iop->kinds, o)) spsc_close(iop->out[o].spsc.c);
+    if (KOIBL__SPSC(KOIBL_OUT_KIND(iop->kinds, o))) spsc_close(iop->out[o].spsc.c);
     else koibl_amoadd(&iop->out[o].mpmc.q->open, -1);
     l->closed |= 1 << o;
     l->bound[o] = 0;
@@ -2253,7 +2392,12 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
         }
         for (uint32_t k = 0; k < ds->n_in; k++) {
             st.in[k] = (koibl_mpmc *)d->q[ds->in[k]].eva;
+#ifdef KOIBL_SPMC
+            const uint32_t ik = KOIBL_DESC_KIND(d->q[ds->in[k]].init);
+            st.kinds |= (int)((ik == KOIBL_DESC_SPMC ? 0u : ik) << (4u * k));   // an spmc's consumers read an mpmc
+#else
             st.kinds |= (int)(KOIBL_DESC_KIND(d->q[ds->in[k]].init) << (4u * k));
+#endif
         }
         for (uint32_t k = 0; k < ds->n_out; k++) {
             st.out[k] = (koibl_mpmc *)d->q[ds->out[k]].eva;
@@ -5004,6 +5148,10 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
                                                vq[q].cap, 1, KOIBL_DESC_SPSC << 8 };
             else
                 dc->q[q] = (koibl_desc_queue){ vq[q].eva, vq[q].cap, vq[q].producers, (uint32_t)(vq[q].cell == c) };
+#ifdef KOIBL_SPMC
+            // one producer instance, in this cell: its output writes in place (4.12)
+            if (vq[q].cell2 < 0 && vq[q].cell == c && vq[q].producers == 1) dc->q[q].init |= KOIBL_DESC_SPMC << 8;
+#endif
         }
         for (int i = 0; i < nvs[c]; i++) {
             vstage *v = &vs[c][i];

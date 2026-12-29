@@ -161,6 +161,29 @@ The saving is the copy, 13-16 cycles an item. But an `mpmc` slot is `{seq, value
 - **Release builds have none of it.** The first version kept the error pointer, its static and the fault function in every build, and switch went from 645 to 675 cycles (I-cache placement, as in P2). Under `#ifdef`, switch is 645 again and the binary's hot code is P4's.
 - **`tests/handles`**: a generator that writes through spans and a checking sink. It passes on hb and cpu, with and without the debug build, and across cells (`HANDLES_SPREAD=1`, where the span is the bridge ring). `HANDLES_MISUSE=1` yields inside its fourth span, and the debug build reports `error=4` on every backend. handles, handles-debug and handles-misuse are in `scripts/koibl-cpu-test.sh`, and the x86 suite passes (23 tests, jittered).
 
+### 4.12 `spmc` under `-DKOIBL_SPMC` (after P8)
+
+*From user* (2026-12-29): "Bring back spmc under a macro guard. It would be good to come back to it to see if we can make it faster." It is the 4.4 design, built for the hb backend, and off by default. Without the macro, the tile code is byte-identical to the release build (`objdump -d` of g1_koibl's kernel compared), and switch is still 645.
+- **The choice.** `hb_layout` marks a queue `KOIBL_DESC_SPMC` when it has one producer instance, in the queue's cell (not a bridge ring), including bridges' `q_p` and recv outputs. Only the producer's port is `spmc`; tile 0's `setup` gives its consumers an `mpmc` input. BlackParrot's and the CPU backends never choose it.
+- **The block** `koibl_spmc_out {h, q, cap, t, lim, end}`: `end` is the reservation, `t` its first ticket (the producer owns the tail, so it knows its tickets before it emits), and `lim` how many slots from `t` are known free.
+- **`koibl_spmc_emit(x, v)`** stores `v` straight into slot `t + count`. Every `KOIBL_SPMC_CHECK` items (8) it goes out of line, to check that many slots are free. At the reservation's end it commits and reserves again, which may wait.
+- **The generic calls still work.** `koibl_emit` and spans write the DMEM buffer, and the commit copies it, as `mpmc` does. Mixing the two keeps the order: the first in-place emit copies what `koibl_emit` buffered, then sets `h.bound` to 0. A later `koibl_emit` then commits first. Under `KOIBL_SPMC`, `koibl_emit` tests `count >= bound`, not `==`.
+- **The commit** writes the sequence words, `tail` (a plain store), and `ready`, and gives back the unused credits.
+- **Not faster yet.** `tests/spmc` has one producer emitting 16,384 items in records of L, and a sink, on two workers. Cycles an item (`logs/m11-spmc-sweep.txt`):
+
+| L | `koibl_emit` (mpmc) | `koibl_spmc_emit`, check 8 | check 64 |
+|---|---|---|---|
+| 1 | 68.9 | 87.8 | 76.2 |
+| 16 | 67.8 | 72.0 | 70.2 |
+| 64 | 70.4 | 70.3 | 71.8 |
+
+  In a graph, the per-item cost is the consumer's pop and the queue's round trips, not the copy that emitbench isolated (13-16 cycles of 90-500). The in-place store is a remote store per item, where the copy batches them. And each typed emit loads `q`, `t`, `cap` and `lim` from `io`, where `koibl_emit` loads `buf` and `bound`.
+- **Ways to make it faster:**
+  - Keep `slot + 2t` and the mask in the block, so an emit is one address computation.
+  - Check freeness once per reservation, with one remote load of `head` instead of per-slot sequence words.
+  - Let consumers pop contiguous runs of an `spmc` queue without the per-slot sequence check (the producer is one writer, so `ready` alone orders them).
+- **Tests.** `tests/spmc` passes on hb and cpu with and without the macro, with `SPMC_MIX=1` (both emits inside and across records) and at L = 1, 16 and 64. With `-DKOIBL_SPMC`, switch, yield, g1, prefix-sum, hostq, g1/kvg/kvg2 across cells, pscan L and pcat W2 all pass. spmc and spmc-on are in the x86 suite.
+
 ## 5. Measurements
 
 P2, on manycore2c (one cell unless "across cells"), each run against the P1 header built the same day (logs `logs/m11-p2-v1-*.txt`, `logs/m11-p2-base-*.txt`):
