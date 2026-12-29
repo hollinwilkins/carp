@@ -79,8 +79,13 @@ Other notes:
 - The default checkout also clones Linux, Yocto, SPEC wrappers etc. inside
   black-parrot-sdk. The whole `zynq-parrot/` tree is now **23 GB**, including
   builds.
-- Remote: `origin = git@github-hammerblade:hollinwilkins/hammerblade-bringup.git`
-  (ssh alias with deploy key `~/.ssh/id_ed25519_hammerblade`). Nothing pushed yet.
+- Remote: `origin = git@github-hammerblade:hollinwilkins/carp.git`
+  (ssh alias with deploy key `~/.ssh/id_ed25519_hammerblade`). The repo was
+  `hammerblade-bringup` until 2026-12-28, when the user renamed it to `carp`.
+- Working copy: `~/.t3/projects/carp`. The old path
+  `~/.t3/projects/hammerblade-bringup` is a symlink to it and must stay:
+  `tools/host` (libtool `.la`, Boost cmake) and the builds under
+  `zynq-parrot/` have the old absolute path baked in.
 
 ---
 
