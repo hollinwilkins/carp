@@ -1979,7 +1979,9 @@ int koibl_worker(koibl_rt_graph *g) {
             koibl_rt_stage *s = l->s;
             if (s->done || s->claim) continue;
             koibl_io probe;
-            if (!has_room(l) || !has_work(g, l, &probe, pass ? 1 : l->batch)) continue;
+            // work before room: an idle stage costs only its input test (an
+            // spsc output's room is remote loads, milestone11.md 4.13)
+            if (!has_work(g, l, &probe, pass ? 1 : l->batch) || !has_room(l)) continue;
             if (koibl_amoswap(&s->claim, 1)) continue;               // another worker has it
             if (!s->done) ran = try_step(g, l);
             koibl_fence();
@@ -2315,6 +2317,20 @@ KOIBL__BRIDGE koibl_status koibl__copy(void *s, koibl_io *io) {
     koibl_out_head *h = &io->out[0].h;
     const int n = koibl_try_pop(io, 0, h->buf + h->count, h->bound - h->count);
     h->count += n;
+    // A host queue's recv (its ring in DRAM) that has emptied the ring waits
+    // on the tail word, which the scan tests inline (has_work), not with
+    // has_work_k (milestone11.md 4.13). Closed: no wait; the next scan sees the close.
+    if (KOIBL_IN_KIND(io->kinds, 0) == KOIBL_KIND_SPSC) {
+        const koibl_spsc *c = io->in[0].spsc.c;
+        if (c->ring >> 31) {                    // DRAM
+            const uint32_t w = (uint32_t)*ring_word(c->ring, R_TAIL);
+            if (!(w & 1u) && (w >> 1) == c->pos && !c->aux) {
+                io->pending = KOIBL__WAIT_WORD;
+                io->watch = (const volatile int32_t *)ring_word(c->ring, R_TAIL);
+                io->seen = (int32_t)w;
+            }
+        }
+    }
     if (n) return KOIBL_CONTINUE;
     return io->final ? KOIBL_DONE : KOIBL_BLOCKED;
 }
