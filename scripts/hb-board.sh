@@ -23,7 +23,7 @@ source "$REPO/scripts/hb-bench.sh" >/dev/null
 export IGNORE_CADENV=1
 
 BOARD="${HB_BOARD:-kv260}"
-APP=hammerblade
+APP="${HB_APP:-hammerblade}"
 HB_TIMEOUT="${HB_TIMEOUT:-120}"
 # 512 MB: bsg_cache_to_axi gives each of the 8 DMA ids a 64 MB window
 # ({cache_id, addr[25:0]} + dram_base, top_zynq.sv:691-695).
