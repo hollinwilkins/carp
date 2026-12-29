@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# koibl's tests on the CPU runtime (koibl.h, x86; bringup.md B27):
-# each test built for x86, run once as written (1-4 workers), then with
+# koibl's tests on the CPU runtime (koibl.h, on this host; bringup.md B27):
+# each test built for the CPU runtime, run once as written (1-4 workers), then with
 # KOIBL_CPU_JITTER for several seeds and 2, 3 and 8 threads.
 #
 #   scripts/koibl-cpu-test.sh [TEST...]   (default: order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum)
@@ -25,10 +25,10 @@ build() {   # build NAME SOURCE ARGS...
     local name="$1" src="$2"; shift 2
     local out="$REPO/build/cpu/$name"
     mkdir -p "$out"
-    if ! "$CC" "$src" --x86 -o "$out" "$@" > "$out/build.log" 2>&1; then
+    if ! "$CC" "$src" --cpu -o "$out" "$@" > "$out/build.log" 2>&1; then
         echo "$name: build failed ($out/build.log)"; return 1
     fi
-    BIN="$(ls "$out"/*.x86)"
+    BIN="$(ls "$out"/*.cpu)"
 }
 
 check() {   # check NAME [ENV...]: runs $BIN, which must print "<x>: PASS" last

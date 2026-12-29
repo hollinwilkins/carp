@@ -2,7 +2,7 @@
 # koiblcc: build one koibl source file into a tile program and a BlackParrot
 # program (docs/planning/milestone2.md, 4.1).
 #
-#   koibl/driver/koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE] [-IDIR] [-fFLAG] [-OLEVEL] [--x86] [--hb]
+#   koibl/driver/koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE] [-IDIR] [-fFLAG] [-OLEVEL] [--cpu] [--hb]
 #   koibl/driver/koiblcc foo.c --emit[=DIR] [-DNAME=VALUE] [-IDIR]
 #
 # OUTDIR (default build/koibl/foo) gets:
@@ -10,8 +10,9 @@
 #   tile/main.riscv                   the tile ELF (manycore GCC, bench.mk)
 #   mbox.h                            the tiles' mailbox address
 #   foo.riscv                         the BlackParrot ELF
-#   foo.x86                           with --x86: the program for x86; koibl_run runs
-#                                     a graph on threads (the CPU runtime, koibl.h)
+#   foo.cpu                           with --cpu: the program for this host (any with
+#                                     threads); koibl_run runs a graph on threads
+#                                     (the CPU runtime, koibl.h)
 #   hb/                               with --hb, instead of the tile and BlackParrot
 #                                     programs: a bsg_replicant example directory for
 #                                     the multi-cell simulator (milestone4.md 4.1);
@@ -27,19 +28,19 @@
 # IEEE everywhere (no -ffast-math, no contraction into fused multiply-adds),
 # so the tiles, BlackParrot and x86 compute the same bits (milestone3.md 4.5).
 # Environment: bsg_tiles_X/Y (default 2 2), KOIBLCC_VERBOSE=1 prints the
-# commands, KOIBLCC_CC (default cc) compiles --x86's program: a cross
+# commands, KOIBLCC_CC (default cc) compiles --cpu's program: a cross
 # compiler builds it for another host (KOIBLCC_CC="aarch64-linux-gnu-gcc
 # -static"; the CPU runtime runs on any hosted platform).
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$REPO/scripts/env.sh" >/dev/null
-SRC="" OUT="" DEFS=() FLAGS=() X86=0 HB=0 EMIT=0
+SRC="" OUT="" DEFS=() FLAGS=() CPU=0 HB=0 EMIT=0
 while (($#)); do
     case "$1" in
         -o) OUT="$2"; shift 2 ;;
         -D*|-I*) DEFS+=("$1"); shift ;;
         -f*|-O*) FLAGS+=("$1"); shift ;;
-        --x86) X86=1; shift ;;
+        --cpu|--x86) CPU=1; shift ;;     # --x86: its old name
         --hb) HB=1; shift ;;
         --emit) EMIT=1; shift ;;
         --emit=*) EMIT=1; OUT="${1#--emit=}"; shift ;;
@@ -48,7 +49,7 @@ while (($#)); do
 done
 FP=(-fno-fast-math -ffp-contract=off -fno-math-errno)
 [[ -f "$SRC" ]] || { echo "usage: koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]" >&2; exit 2; }
-((EMIT && (X86 || HB))) && { echo "koiblcc: --emit builds nothing, so not with --x86 or --hb" >&2; exit 2; }
+((EMIT && (CPU || HB))) && { echo "koiblcc: --emit builds nothing, so not with --cpu or --hb" >&2; exit 2; }
 SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
 # The source's own directory, for its headers (the builds compile copies elsewhere).
 DEFS+=("-I$(dirname "$SRC")")
@@ -196,14 +197,14 @@ run "$BIN/riscv64-unknown-elf-gcc" -O2 -march=rv64gc -mabi=lp64d "${FP[@]}" ${FL
 [[ -f "$OUT/$NAME.riscv" ]] || { echo "koiblcc: BlackParrot build failed" >&2; exit 1; }
 stamp blackparrot
 
-# 5. With --x86, the same host code for x86: koibl_run is the CPU runtime
+# 5. With --cpu, the same host code for this host: koibl_run is the CPU runtime
 # (koibl.h, one thread per worker), koibl_run_host the
 # one-thread scheduler.
-if ((X86)); then
-    rm -f "$OUT/$NAME.x86"
+if ((CPU)); then
+    rm -f "$OUT/$NAME.cpu"
     # shellcheck disable=SC2086
     run ${KOIBLCC_CC:-cc} -O2 -g "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} ${DEFS[@]+"${DEFS[@]}"} -I"$REPO/koibl" \
-        -o "$OUT/$NAME.x86" "$OUT/$NAME.koibl.host.c" "$REPO"/koibl/koibl.c -lm -pthread
-    stamp x86
+        -o "$OUT/$NAME.cpu" "$OUT/$NAME.koibl.host.c" "$REPO"/koibl/koibl.c -lm -pthread
+    stamp cpu
 fi
 echo "$OUT"

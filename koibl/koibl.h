@@ -4459,7 +4459,7 @@ static int koibl_hb_main(int argc, char **argv) {
 
 declare_program_main("koibl", koibl_hb_main);
 #else
-#error "koibl.h: no host platform (KOIBL_PLATFORM_BP, _X86 or _HB)"
+#error "koibl.h: no host platform (KOIBL_PLATFORM_BP, _CPU or _HB)"
 #endif
 
 #endif /* a host */

@@ -12,7 +12,7 @@
 # own: clangd borrows the flags of a source nearby.
 #
 #   koibl programs (tests/X/X.c without a Makefile, examples/, koibl/):
-#       the x86 host build (koiblcc --x86), so __KOIBL_DEVICE__ code shows
+#       the CPU runtime's build (koiblcc --cpu), so __KOIBL_DEVICE__ code shows
 #       as inactive.
 #   tile code (bench/manycore/, tests with a bench.mk Makefile): rv32 for
 #       the vanilla core, the 2x2 machine koiblcc builds for (make

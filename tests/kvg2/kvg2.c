@@ -3,7 +3,7 @@
 // main() on BlackParrot. Built by koiblcc like tests/kvg:
 //
 //   koibl/driver/koiblcc tests/kvg2/kvg2.c -I$PWD/dependencies/koivg -I$PWD/tests/kvg \
-//       -I$PWD/build/kvg/sweep/shapes-16-256 [-DKVG_PNG=0] [-DKVG_CONFIGS=1] [-DKVG2_L=32] [--x86]
+//       -I$PWD/build/kvg/sweep/shapes-16-256 [-DKVG_PNG=0] [-DKVG_CONFIGS=1] [-DKVG2_L=32] [--cpu]
 //
 //   geom[0..G-1] --q[g][b]--> band[0..F-1]
 //

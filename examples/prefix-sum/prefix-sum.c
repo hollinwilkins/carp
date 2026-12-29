@@ -15,7 +15,7 @@
 // waits (koibl_yield_on) until i < h + WINDOW, h being the oldest index the join
 // still needs.
 //
-//   koibl/driver/koiblcc examples/prefix-sum/prefix-sum.c --x86   # x86 too
+//   koibl/driver/koiblcc examples/prefix-sum/prefix-sum.c --cpu   # on this host too
 //   scripts/hb-board.sh run prefix-sum prefix-sum 2 2             # the KV260
 #include "koibl.h"
 
