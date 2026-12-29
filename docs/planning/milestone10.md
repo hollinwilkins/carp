@@ -1,6 +1,6 @@
 # Milestone 10: parallel scans and joins, benchmarked against the join
 
-Status: **planned**, after M13: the order is M12, M13, M10, M11 (*from user*, 2026-12-29: "m12,m10,m11", then "just get m13 done after the current milestone"; planned after M9). *From user* (2026-12-29): "Don't bother with hardware simulation tests anymore, we will use the 2x2x2 FPGA when it is ready": cycle runs are on the board. Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **done** (2026-12-29), third of M12, M13, M10, M11 (*from user*). The board runs are on manycore2c, one cell of 2×2 (*from user*, 2026-12-29: "Once manycore2c is working, we should use it for all of our testing"), not M9's 4×2, so up to 4 producers in a cell. Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -42,13 +42,13 @@ Done when:
 
 | Phase | What | Status |
 |---|---|---|
-| P1 | `tests/pscan`: an exclusive scan, J as the prefix-sum example does it, with the sweep's knobs; passes on the CPU runtime | |
-| P2 | R: block reduce in the producers, the join on block totals, a propagate stage | |
-| P3 | L: `koibl_lookback` in koibl.h (descriptor ring, publish, walk with parking); jittered CPU runs with the watchdog | |
-| P4 | `tests/pcat`: an ordered concatenation, the join against W1 and W2 (length scan by the best of J, R, L) | |
-| P5 | The sweeps on the board (2×2 and M9's machine), one run at a time; R15-Q3 and R15-Q6 answered | |
-| P6 | kvg2 on the winner, if it wins (done-when 3); byte-identical on x86 and the board | |
-| P7 | Docs: bringup.md, R15, overview.md | |
+| P1 | `tests/pscan`: an exclusive scan, J as the prefix-sum example does it, with the sweep's knobs; passes on the CPU runtime | Done (tests/pscan, J) |
+| P2 | R: block reduce in the producers, the join on block totals, a propagate stage | Done (R) |
+| P3 | L: `koibl_lookback` in koibl.h (descriptor ring, publish, walk with parking); jittered CPU runs with the watchdog | Done: one descriptor per ticket, not a ring (§4.3, M10-Q4) |
+| P4 | `tests/pcat`: an ordered concatenation, the join against W1 and W2 (length scan by the best of J, R, L) | Done (tests/pcat; the length scan is L) |
+| P5 | The sweeps on the board (2×2 and M9's machine), one run at a time; R15-Q3 and R15-Q6 answered | Done on manycore2c (§5): 84 pscan and 48 pcat runs, no errors; R15-Q3 and R15-Q6 answered |
+| P6 | kvg2 on the winner, if it wins (done-when 3); byte-identical on x86 and the board | Not done, by done-when 3: W1 doesn't win where kvg2 runs (§5.3) |
+| P7 | Docs: bringup.md, R15, overview.md | Done (bringup B37, R15, overview) |
 
 ## 4. Design
 
@@ -69,18 +69,63 @@ Done when:
 - **W1:** a producer generates into its own scratch in DRAM, publishes the length, waits for its offset, and copies.
 - **Streaming:** each ticket publishes a done word after its last write; a consumer reads up to the oldest ticket not done. The benchmark measures the time to the last record and, for the streaming case, to the first.
 
+### 4.3 What changed from the plan
+
+- **The look-back has one descriptor per ticket**, not a ring of W reused slots. In a ring, a walker can still be reading slot s when ticket s + W rewrites it, and the tiles' remote loads may complete in any order, so a check-after-read doesn't settle it. With one descriptor per ticket every field is written once, before the state word that announces it. The benchmarks know their ticket count; a stream of unknown length needs the ring (M10-Q4).
+- **A value always has its own words**, apart from the state word (no 30-bit packing): one more load per step of a walk.
+- **The sweep runs on one cell of manycore2c** (4 workers, 1–4 producers), not M9's 4×2, *from user*. Scans and length scans stay within a cell (§2).
+- **pcat measures the time to the last record only**; the streaming "done word" and time to the first record are not built.
+
 ## 5. Measurements
 
-To come (P5). The sweep, for each variant:
-- *K*: 1, 16, 256;
-- producers: 1 up to the cell's workers, on the 2×2 and on M9's machine;
-- even and uneven work;
-- the two monoids; for `tests/pcat`, the spread of lengths and the fraction empty.
+Board, ARM host, manycore2c (one cell of 2×2 tiles, 4 workers), 40 MHz, 2026-12-29. Raw rows: `logs/m10-pscan-manycore2c-20261229-125320.tsv` and `logs/m10-pcat-manycore2c-20261229-130523.tsv` (`scripts/m10-sweep.sh`). Every run's output matches the host's sequential reference.
 
-Reported: cycles per element (per record for `pcat`), the owner's share of busy cycles (J, R, the join), the walk's length and its loads (L), memory (W's buffer and scratch against the join's pool) and code size.
+### 5.1 The exclusive scan (tests/pscan, N = 16384, WORK = 8)
+
+Cycles per item; *P* producers.
+
+| K | Work | Monoid | J, P=1 | J, P=4 | R, P=4 | L, P=1 | L, P=4 |
+|---|---|---|---|---|---|---|---|
+| 1 | even | add | 694 | 756 | 834 | 582 | **174** |
+| 16 | even | add | 239 | 98 | 105 | 279 | **81** |
+| 256 | even | add | 231 | 84 | 75 | 255 | **74** |
+| 16 | even | affine | 255 | 117 | 124 | 313 | **94** |
+| 1 | slow 1 in 7 | add | 3,092 | **1,095** | 1,265 | 3,279 | 2,846 |
+| 16 | slow 1 in 7 | add | 2,948 | **770** | 782 | 3,325 | 850 |
+| 256 | slow 1 in 7 | add | 2,940 | 765 | **758** | 3,301 | 841 |
+
+- **J is the owner's at K = 1:** 694–756 cycles per item from 1 to 4 producers. One ticket's pop, insert, release and write cost the owner about 700 cycles, more than a producer's work, so more producers don't help (R15-Q3).
+- **From K = 16 the owner is out of the way:** J, R and L scale about the same, and L is 12–20% faster at P = 4 (it has no owner stage, queue or descriptor hop).
+- **L is worst with uneven work** (2.6× J at K = 1): an L producer waits for its prefix before it takes its next ticket, so one slow item holds every producer behind it. J's producers send their totals and go on.
+- **R never pays at these sizes:** its propagate pass reads and writes every item again. It ties L only at K = 256.
+
+### 5.2 The ordered concatenation (tests/pcat, 1024 segments, mean 16 records, WORK = 8)
+
+Cycles per record at P = 4 (P = 1 in brackets).
+
+| Spread | Empty | Join (C) | W1 | W2 |
+|---|---|---|---|---|
+| 1 | 0% | 156 (351) | **89** (259) | 133 (500) |
+| 1 | 30% | 169 (331) | **111** (271) | 153 (467) |
+| 16 | 0% | 132 (333) | **130** (242) | 174 (483) |
+| 16 | 30% | 144 (309) | **144** (247) | 185 (444) |
+
+Spread *S*: one segment in 16 has *S* × 16 records; the others 1–31. With *S* = 1 lengths are near-even.
+
+- **W1 is the fastest everywhere, by 43% on near-even lengths**, but only 1–2% when one segment in 16 is 16 times the mean: its look-back, like pscan's, holds the producers behind a long segment.
+- **W2's counting pass costs a second generation**, more than the join's copy, at WORK = 8.
+- At P = 1 every variant is serial; W1 is still cheapest (no owner, one copy).
+
+### 5.3 kvg2 (done-when 3)
+
+kvg2's ordered joins are concatenations (R15 step 3): geom tickets write tile records into chunks, and each band's order stage streams them to its band. kvg2 stays on the join:
+- its segments are paths, very uneven (spread 16 and more), where W1 is within 2% of the join, not 10%;
+- its producers per cell are 1–3, where W1's gain is smaller still;
+- its bands consume the join's head as it streams; W would need the streaming done word (§4.3), and a W1 scratch the size of the longest path's tiles (M10-Q2).
 
 ## 6. Open questions
 
-- **M10-Q1** (P3): Does parking on a predecessor's word cost more than spinning, when tickets finish nearly in order? `koibl_yield_on` gives the worker away; a short spin first might pay off.
-- **M10-Q2** (P4): W1's scratch is per producer instance. How large, and what does a segment longer than it do: spill to a second scratch, or fall back to the join?
-- **M10-Q3** (P5): Is there one winner, or does the host pick by block size and producers (an "ordered" queue kind, [R18](../research/r18-queue-library.md#candidate-kinds), for M11 or later)?
+- **M10-Q1** (P3): Does parking on a predecessor's word cost more than spinning, when tickets finish nearly in order? `koibl_yield_on` gives the worker away; a short spin first might pay off. Not measured: L parks only.
+- **M10-Q2** (P4): W1's scratch is per producer instance. How large, and what does a segment longer than it do: spill to a second scratch, or fall back to the join? The benchmark sizes it for the longest segment; open.
+- **M10-Q3** (P5): Is there one winner, or does the host pick by block size and producers (an "ordered" queue kind, [R18](../research/r18-queue-library.md#candidate-kinds), for M11 or later)? **No single winner**: L for even work, J for uneven work and for tickets that make streams; W1 for concatenation with even lengths. A host choice by measured unevenness is possible but not built.
+- **M10-Q4** (P3): A look-back over a ring of reused descriptors, for streams of unknown length: reuse needs every walker past a slot before it is rewritten (an epoch per slot, or a window on the slowest walker).

@@ -1764,3 +1764,16 @@ platform."
 - **The test bed** (*from user*): `scripts/hb-arm.sh` defaults to
   manycore2c. The old 2×2 only checks that the HB backend takes other grid
   shapes. No more hardware simulations (*from user*).
+
+#### B37. Parallel scans and concatenation on the board (M10, 2026-12-29)
+
+- `tests/pscan` (an exclusive scan as the join J, reduce-scan-propagate R
+  and decoupled look-back L) and `tests/pcat` (ordered concatenation: the
+  join, W1, W2), swept with `scripts/m10-sweep.sh` on one manycore2c cell:
+  132 runs, every output right.
+- `koibl_lookback` (koibl.h): one descriptor per ticket; walkers park on a
+  predecessor's state word with `koibl_yield_on`.
+- The join's owner costs about 700 cycles per ticket. L wins for even work
+  (4.3× at one item per ticket, 12–20% from 16), loses for uneven work
+  (2.6×). W1 beats the join by 43% on near-even segment lengths and ties it
+  on very uneven ones, so kvg2 keeps its join (milestone10.md 5.3).
