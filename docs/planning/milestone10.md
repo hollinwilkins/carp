@@ -32,6 +32,7 @@ Done when:
 ## 2. Decisions this milestone starts from
 
 - **After M9.** The cycle runs wait for M9 (*from user*: "Do M9 before you run any long-running tests"), and M9's bigger array gives more producers than the 2×2's three workers, which is where a single owner would show. Code and CPU-runtime checks can start earlier; one simulation or board run at a time.
+- **No new queue kinds.** Every variant runs on today's `koibl_io` and queues. J and R send descriptors and prefixes through ordinary queues; L's descriptors and W's output are structures in DRAM that the stages own, as the joins are ([R18](../research/r18-queue-library.md#what-koibl-has-today): a join "is a structure a stage owns, not a queue"). So M10 doesn't wait for M11. Wrapping a winner as an "ordered" queue kind is M10-Q3.
 - **The look-back and length-scan helpers go in koibl.h**, next to the joins, in the same 32-bit-word layouts so BlackParrot, the ARM, the tiles and x86 agree on them. R needs no new library code beyond a propagate example; J is unchanged.
 - **L parks instead of spinning.** A walk that finds a predecessor not yet published calls `koibl_yield_on` on that word. R15 argues this can't deadlock: the oldest ticket without a total never waits.
 - **L and W work within a cell.** A walk reads its predecessors' words and W's producers write the output, which DRAM addresses allow only inside a cell. Across cells they use R15's per-cell split, as the joins do.
