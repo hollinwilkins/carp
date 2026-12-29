@@ -126,7 +126,7 @@
 
 // Sizes of device structs the host allocates (checked on the device side
 // with _Static_assert in the tiles' main).
-#define CARP_RT_STAGE_BYTES 224u    // carp_rt_stage
+#define CARP_RT_STAGE_BYTES 192u    // carp_rt_stage
 #define CARP_MPMC_HEADER_BYTES 224u // carp_mpmc before slot[]
 #define CARP_MPMC_HWM_OFFSET 160u   // carp_mpmc.hwm
 #define carp_mpmc_bytes_rv32(cap) (CARP_MPMC_HEADER_BYTES + 8u * (uint32_t)(cap))
@@ -591,8 +591,8 @@ typedef carp_status (*carp_step_fn)(void *state, carp_io *io);
 typedef struct carp_rt_stage {
     volatile int claim;  int _p0[7];  // 0 free, 1 a worker has it
     volatile int done;   int _p1[7];
-    volatile int pending;             // the last step left buffered work
-    volatile int closed;              // outputs closed early with carp_close (a bit each)
+    volatile int pending;             // the stage's wait (low 16 bits, signed) and its
+                                      // outputs closed with carp_close (a bit each, above)
     carp_step_fn step;
     void *state;                      // in DRAM; used in place
     int n_in, n_out;
@@ -604,7 +604,6 @@ typedef struct carp_rt_stage {
                                       // scan takes any input, so no work is ever left idle
     const volatile int32_t *watch;    // pending CARP__WAIT_WORD: runs once *watch != seen
     int32_t seen;
-    int _p2[7];                       // to CARP_RT_STAGE_BYTES: whole 32-byte lines
 } carp_rt_stage;
 
 typedef struct {
@@ -1226,9 +1225,15 @@ static local_stage *cur;                // the stage whose step is running (carp
 
 // Can stage l run now? Sets io->final. Plain loads; no claim needed.
 // want: the input count that counts as ready (1, or the stage's batch).
+// The pending word has_work read last, for try_step: in DMEM, so the scan
+// has no address-taken local (an int * out-parameter made carp_worker ~200
+// bytes bigger and a switch ~16 cycles slower, tests/switch).
+static int pend_word;
 static int has_work(carp_rt_graph *g, local_stage *l, carp_io *io, int want) {
     io->final = 0;
-    const int p = l->s->pending;
+    const int w = l->s->pending;
+    const int p = (int16_t)w;                   // the wait; the closed outputs are above it
+    pend_word = w;
     if (p == CARP__WAIT_WORD) return *l->s->watch != l->s->seen;   // carp_yield_on
     if (l->n_in == 0 || p == 1) return 1;           // a source, or buffered work
     if (p >= 2 && !g->bulk) {                       // a blocking stage waits on input p - 2
@@ -1260,7 +1265,8 @@ static int has_room(local_stage *l) {
     return 1;
 }
 
-static void finish_stage(carp_rt_graph *g, local_stage *l) {
+// Once per stage: out of the scan's I-cache sets.
+static void __attribute__((noinline, section(".text.carp_cold"))) finish_stage(carp_rt_graph *g, local_stage *l) {
     carp_fence();                               // commits land before closing
     for (int o = 0; o < l->n_out; o++)
         if (!(l->closed >> o & 1)) carp_amoadd(&l->out[o]->open, -1);
@@ -1285,13 +1291,15 @@ static void __attribute__((noinline, section(".text.carp_cold"))) closed_refresh
 
 static void set_pending(local_stage *l) {
     if (io.pending == CARP__WAIT_WORD) { l->s->watch = io.watch; l->s->seen = io.seen; }
-    l->s->pending = io.pending;                 // others read it after the claim's release fence
+    // others read it after the claim's release fence
+    l->s->pending = (int)((uint32_t)l->closed << 16 | ((uint32_t)io.pending & 0xffffu));
 }
 
 static int try_step(carp_rt_graph *g, local_stage *l) {
     if (!has_work(g, l, &io, 1)) return 0;
-    const int cl = l->s->closed;                // the pending word's line
-    if (cl != l->closed) closed_refresh(l, cl);
+    const int word = pend_word;
+    const int cl = (int)((uint32_t)word >> 16);  // closed outputs, from the pending word
+    if (__builtin_expect(cl != l->closed, 0)) closed_refresh(l, cl);
     io.n_in = l->n_in;
     io.n_out = l->n_out;
     for (int i = 0; i < l->n_in; i++) io.in[i] = l->in[i];
@@ -1320,13 +1328,13 @@ static int try_step(carp_rt_graph *g, local_stage *l) {
         for (o = 0; o < l->n_out; o++)
             if (io.held >> o & 1) carp_mpmc_unreserve(io.out[o], io.bound[o]);
         // a blocking stage's wait; a step's wait on a word (the bridges), or the end of one
-        if (l->coro || io.pending == CARP__WAIT_WORD || l->s->pending == CARP__WAIT_WORD) set_pending(l);
+        if (__builtin_expect(l->coro || io.pending == CARP__WAIT_WORD || (int16_t)word == CARP__WAIT_WORD, 1)) set_pending(l);
         return 0;
     }
     set_pending(l);
     for (o = 0; o < l->n_out; o++)
         if (io.held >> o & 1) carp__commit(o);
-    if (st == CARP_DONE) finish_stage(g, l);
+    if (__builtin_expect(st == CARP_DONE, 0)) finish_stage(g, l);
     return 1;
 }
 
@@ -1568,7 +1576,8 @@ CARP__COLD void carp_close(carp_io *iop, int o) {
     carp_amoadd(&iop->out[o]->open, -1);
     l->closed |= 1 << o;
     l->bound[o] = 0;
-    l->s->closed = l->closed;
+    // in the pending word, above the wait (set_pending keeps it there)
+    l->s->pending = (int)((uint32_t)l->closed << 16 | ((uint32_t)l->s->pending & 0xffffu));
 }
 
 int carp_pop_n(carp_io *iop, int i, int *out, int n) {
@@ -2595,6 +2604,10 @@ static void hr_reserve(carp__ring *R, size_t n) {
     while (cap < R->btail + n) cap *= 2;
     R->buf = realloc(R->buf, 4u * cap);
     R->bcap = cap;
+#ifdef CARP_PLATFORM_BP
+    // BlackParrot's malloc grows toward the carp heap (HEAP_BASE, 0x84000000)
+    if (!R->buf || (uintptr_t)(R->buf + cap) > 0x84000000u) sess_fail("a host input's buffer ran into the carp heap");
+#endif
 }
 
 // Takes what R's ring holds into R's buffer.
@@ -2622,17 +2635,23 @@ static void hr_drain(struct carp__sess *S, carp__ring *R) {
     if (w & 1u) R->closed = 1;       // t was the last tail, and it is all taken
 }
 
-static void sess_service(struct carp__sess *S) {
+// Sends what the host has built, and takes what its rings hold. Outside a
+// wait, an input is drained only once its buffer is empty, so buffers stay
+// near a ring's size when the graph outruns the host (bringup.md B31). In a
+// wait (wait = 1), every input is drained: the graph may be waiting on one
+// the host isn't reading.
+static void sess_service(struct carp__sess *S, int wait) {
     if (S->waited) return;           // the rings are gone
     for (int o = 0; o < S->n_out; o++) hr_flush(S, &S->out[o]);
-    for (int i = 0; i < S->n_in; i++) hr_drain(S, &S->in[i]);
+    for (int i = 0; i < S->n_in; i++)
+        if (wait || S->in[i].bhead == S->in[i].btail) hr_drain(S, &S->in[i]);
 }
 
 static void sess_advance(struct carp__sess *S, int waiting) {
     if (S->ended) return;
     if (S->advance(S, waiting)) {
         S->ended = 1;
-        sess_service(S);             // what the send stages left before they ended
+        sess_service(S, 1);          // what the send stages left before they ended
     }
 }
 
@@ -2646,7 +2665,7 @@ static void hr_flush_wait(struct carp__sess *S, carp__ring *R) {
 
 int carp__h_try_pop(struct carp__sess *S, int i, int *out, int max) {
     if (i < 0 || i >= S->n_in) sess_fail("carp_pop: the host stage has no such input");
-    sess_service(S);
+    sess_service(S, 0);
     carp__ring *R = &S->in[i];
     size_t have = R->btail - R->bhead;
     int n = max < 0 ? 0 : (size_t)max < have ? max : (int)have;
@@ -2659,6 +2678,7 @@ int carp__h_pop(struct carp__sess *S, int i, int *out, int max) {
     for (;;) {
         int n = carp__h_try_pop(S, i, out, max);
         if (n || S->in[i].closed || S->ended) return n;
+        sess_service(S, 1);
         sess_advance(S, 1);
     }
 }
@@ -2672,6 +2692,7 @@ int carp__h_pop_any(struct carp__sess *S, int *in, int *out, int max) {
             if (!S->in[i].closed) open = 1;
         }
         if (!open || S->ended) return 0;
+        sess_service(S, 1);
         sess_advance(S, 1);
     }
 }
@@ -2706,7 +2727,7 @@ void carp__h_close(struct carp__sess *S, int o) {
 int carp_poll(carp_io *io) {
     struct carp__sess *S = io->host;
     if (!S) sess_fail("carp_poll: not the host's carp_io (carp_start)");
-    sess_service(S);
+    sess_service(S, 0);
     sess_advance(S, 0);
     return S->ended;
 }
@@ -2717,7 +2738,7 @@ carp_run_stats carp_wait(carp_io *io) {
     if (S->waited) return S->st;
     for (int o = 0; o < S->n_out; o++) carp__h_close(S, o);
     while (!S->ended) {
-        sess_service(S);
+        sess_service(S, 1);
         sess_advance(S, 1);
     }
     S->st = S->finish(S);
@@ -2731,6 +2752,14 @@ carp_run_stats carp_wait(carp_io *io) {
 // send and recv steps that mirror the tiles' (Tiles: bridges and host
 // queues). The fences are the CPU runtime's atomics; none on BlackParrot.
 typedef struct { volatile int32_t *ring; uint32_t size, pos, other; } carp__hstate;
+
+// A host output's recv takes whole frames, so its bound must hold the host's
+// largest commit; more lets one step move several (up to 64 words).
+static int carp__recv_bound(const carp_stage *h, int j) {
+    const int cap = h->out[j]->cap, b = h->bound[j];
+    const int more = cap < 64 ? cap : 64;
+    return b > more ? b : more;
+}
 
 static inline uint32_t hm_load(const volatile int32_t *p) { uint32_t v = (uint32_t)*p; carp_mem_fence(); return v; }
 static inline void hm_store(volatile int32_t *p, uint32_t v) { carp_mem_fence(); *p = (int32_t)v; }
@@ -2836,7 +2865,7 @@ void carp__hm_setup(struct carp__sess *S) {
                            .init = (uint32_t *)st };
         if (fed) {
             s->ifn = carp__hrecv; s->iname = "recv (host)";
-            s->n_out = 1; s->out[0] = h->out[j]; s->bound[0] = h->bound[j];
+            s->n_out = 1; s->out[0] = h->out[j]; s->bound[0] = carp__recv_bound(h, j);
         } else {
             s->ifn = carp__hsend; s->iname = "send (host)";
             s->n_in = 1; s->in[0] = h->in[j];
@@ -2854,6 +2883,55 @@ void carp__hm_teardown(struct carp__sess *S) {
         free(s->init);
         free(s->host_state);
     }
+    g->n_stages = g->n_user;
+}
+
+/* ------------------------------------------------------------ rings on the tiles */
+
+// The board and cuda-lite: the tiles' send and recv steps (CARP_KIND_SEND,
+// CARP_KIND_RECV) carry the host queues, with rings in device memory.
+// ring_new lays out a ring of `words` data words for queue q (fed: the host
+// feeds q) with its header zeroed, and returns its device address and the
+// cell it is in.
+void carp__dev_setup(struct carp__sess *S, uint32_t (*ring_new)(carp_queue *q, int fed, uint32_t words, int *cell)) {
+    carp_graph *g = S->g;
+    carp_stage *h = &g->host;
+    const uint32_t size = CARP_HOST_RING_WORDS;
+    g->n_user = g->n_stages;
+    if (g->n_stages + S->n_out + S->n_in > CARP_MAX_STAGES)
+        sess_fail("carp_start: too many stages with the host queues' send and recv stages added");
+    for (int o = 0; o < S->n_out; o++)
+        if ((uint32_t)S->out[o].bound + 1u > size) sess_fail("carp_start: a host output's bound doesn't fit its ring (CARP_HOST_RING_WORDS)");
+    for (int k = 0; k < S->n_out + S->n_in; k++) {
+        const int fed = k < S->n_out, j = fed ? k : k - S->n_out;
+        carp_queue *q = fed ? h->out[j] : h->in[j];
+        int cell = 0;
+        const uint32_t ring = ring_new(q, fed, size, &cell);
+        carp__ring *R = fed ? &S->out[j] : &S->in[j];
+        R->ring = ring;
+        R->size = size;
+        if (!fed) R->tmp = malloc(4u * size);
+        carp_stage *s = &g->stages[g->n_stages];
+        *s = (carp_stage){ .g = g, .idx = g->n_stages++, .cell = cell };
+        if (fed) {
+            carp_recv_state *st = calloc(1, sizeof *st);
+            *st = (carp_recv_state){ ring, size, 0, 0 };
+            s->kind = CARP_KIND_RECV; s->iname = "recv (host)";
+            s->init = (uint32_t *)st; s->state_bytes = sizeof *st;
+            s->n_out = 1; s->out[0] = q; s->bound[0] = carp__recv_bound(h, j);
+        } else {
+            carp_send_state *st = calloc(1, sizeof *st);
+            *st = (carp_send_state){ ring, size, 0, 0, 1 };
+            s->kind = CARP_KIND_SEND; s->iname = "send (host)";
+            s->init = (uint32_t *)st; s->state_bytes = sizeof *st;
+            s->n_in = 1; s->in[0] = q;
+        }
+    }
+}
+
+void carp__dev_teardown(struct carp__sess *S) {
+    carp_graph *g = S->g;
+    for (int k = g->n_user; k < g->n_stages; k++) free(g->stages[k].init);
     g->n_stages = g->n_user;
 }
 
@@ -3185,13 +3263,14 @@ static void window_write(uint32_t eva, const void *src, uint32_t bytes) {
     carp_bp_dram_write(eva, (const uint32_t *)src, (bytes + 3) / 4);
 }
 
-carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
-    carp_run_stats st = { 0 };
+// Lays out g (and the host queues' stages, if carp_start added them) from
+// `heap` on. Returns the descriptor's address, or 0 with st->error set.
+static uint32_t bp_layout(carp_graph *g, carp_run_opts opts, carp_run_stats *st) {
     int order[CARP_MAX_STAGES];
     if (!carp__check(g) || !carp__order_stages(g, order)) {
         if (!g->error) fail(g, "the graph has a cycle (R4: no progress guarantee)");
-        st.error = (uint32_t)-1;
-        return st;
+        st->error = (uint32_t)-1;
+        return 0;
     }
     if (opts.workers < 1 || opts.workers > CARP_TILES) opts.workers = CARP_TILES;
     g->ran_on_host = 0;
@@ -3200,7 +3279,6 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
     // Layout: descriptor, worker stage table, done counter, queues, States.
     static carp_desc d;
     memset(&d, 0, sizeof d);
-    heap = HEAP_BASE;
     uint32_t desc_eva = alloc(sizeof d, 128);
     d.magic = CARP_DESC_MAGIC;
     d.n_stages = g->n_stages;
@@ -3218,7 +3296,7 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
         carp_stage *s = &g->stages[order[i]];
         s->state_eva = alloc(s->state_bytes ? s->state_bytes : 4, 128);
         carp_desc_stage *ds = &d.s[i];
-        ds->kind = s->kind;
+        ds->kind = (uint32_t)s->kind;
         ds->state = s->state_eva;
         ds->n_in = s->n_in;
         ds->n_out = s->n_out;
@@ -3234,29 +3312,102 @@ carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
             window_write(ds->coro, &c, sizeof c);
         }
     }
-    if (heap > HEAP_END) { fail(g, "the graph doesn't fit in the carp heap (64 MB)"); st.error = (uint32_t)-1; return st; }
+    if (heap > HEAP_END) { fail(g, "the graph doesn't fit in the carp heap (64 MB)"); st->error = (uint32_t)-1; return 0; }
     window_write(desc_eva, &d, sizeof d);
     carp_bp_fence();
+    return desc_eva;
+}
 
-    // Launch: descriptor address to every tile, then the sequence number.
+// Launch: descriptor address to every tile, then the sequence number.
+static uint32_t bp_launch(uint32_t desc_eva) {
     uint32_t seq = ++run_seq;
-    uint64_t c0 = carp_bp_cycles();
     for (int t = 0; t < CARP_TILES; t++) carp_bp_store(t & 1, t >> 1, MB(CARP_MB_DESC), desc_eva);
     for (int t = 0; t < CARP_TILES; t++) carp_bp_store(t & 1, t >> 1, MB(CARP_MB_GO), seq);
-    while (carp_bp_load(0, 0, MB(CARP_MB_DONE)) != seq) {
+    return seq;
+}
+
+static int bp_ended(uint32_t seq) { return carp_bp_load(0, 0, MB(CARP_MB_DONE)) == seq; }
+
+static void bp_collect(uint32_t desc_eva, carp_run_stats *st) {
+    st->error = carp_bp_load(0, 0, MB(CARP_MB_ERROR));
+    st->steps = *carp_bp_dram_ptr(desc_eva + __builtin_offsetof(carp_desc, steps));
+}
+
+carp_run_stats carp_run(carp_graph *g, carp_run_opts opts) {
+    if (g->has_host) return carp_wait(carp_start(g, opts));
+    carp_run_stats st = { 0 };
+    heap = HEAP_BASE;
+    uint32_t desc_eva = bp_layout(g, opts, &st);
+    if (!desc_eva) return st;
+    uint64_t c0 = carp_bp_cycles();
+    uint32_t seq = bp_launch(desc_eva);
+    while (!bp_ended(seq)) {
         uint64_t t = carp_bp_cycles();
         while (carp_bp_cycles() - t < 256) { }
     }
     st.cycles = carp_bp_cycles() - c0;
-    st.error = carp_bp_load(0, 0, MB(CARP_MB_ERROR));
-    st.steps = *carp_bp_dram_ptr(desc_eva + __builtin_offsetof(carp_desc, steps));
+    bp_collect(desc_eva, &st);
+    return st;
+}
+
+/* ------------------------------------------------------------ the host stage */
+
+// Host queues' rings in the carp heap, through the vcache window (coherent
+// with the tiles: carp_bp_dram_ptr).
+static uint32_t bp_op_load(void *rt, uintptr_t a) { (void)rt; return *carp_bp_dram_ptr((uint32_t)a); }
+static void bp_op_store(void *rt, uintptr_t a, uint32_t v) { (void)rt; *carp_bp_dram_ptr((uint32_t)a) = v; }
+static void bp_op_write(void *rt, uintptr_t a, const uint32_t *src, uint32_t n) { (void)rt; carp_bp_dram_write((uint32_t)a, src, n); }
+static void bp_op_read(void *rt, uintptr_t a, uint32_t *dst, uint32_t n) { (void)rt; carp_bp_dram_read((uint32_t)a, dst, n); }
+static void bp_op_fence(void *rt) { (void)rt; carp_bp_fence(); }
+static const carp__ring_ops bp_ops = { bp_op_load, bp_op_store, bp_op_write, bp_op_read, bp_op_fence };
+
+static uint32_t bp_ring_new(carp_queue *q, int fed, uint32_t words, int *cell) {
+    (void)q; (void)fed;
+    *cell = 0;
+    uint32_t r = alloc(4u * (8u + words), 128);
+    static const uint32_t zero[8];
+    window_write(r, zero, sizeof zero);
+    return r;
+}
+
+typedef struct { uint32_t desc_eva, seq; uint64_t c0; } bp_run;
+
+static int bp_advance(struct carp__sess *S, int waiting) {
+    bp_run *r = S->rt;
+    if (bp_ended(r->seq)) return 1;
+    if (waiting) {
+        uint64_t t = carp_bp_cycles();
+        while (carp_bp_cycles() - t < 64) { }
+    }
+    return 0;
+}
+
+static carp_run_stats bp_sess_finish(struct carp__sess *S) {
+    bp_run *r = S->rt;
+    carp_run_stats st = { 0 };
+    st.cycles = carp_bp_cycles() - r->c0;
+    bp_collect(r->desc_eva, &st);
+    free(r);
+    carp__dev_teardown(S);
     return st;
 }
 
 carp_io *carp_start(carp_graph *g, carp_run_opts opts) {
-    (void)g; (void)opts;
-    carp__puts("carp_start: not on the board yet (milestone7.md P2)\n");
-    carp__abort();
+    struct carp__sess *S = carp__sess_new(g);
+    if (!carp__check(g)) carp__abort();
+    heap = HEAP_BASE;
+    carp__dev_setup(S, bp_ring_new);
+    S->ops = &bp_ops;
+    carp_run_stats st = { 0 };
+    bp_run *r = calloc(1, sizeof *r);
+    r->desc_eva = bp_layout(g, opts, &st);
+    if (!r->desc_eva) carp__abort();
+    r->c0 = carp_bp_cycles();
+    r->seq = bp_launch(r->desc_eva);
+    S->rt = r;
+    S->advance = bp_advance;
+    S->finish = bp_sess_finish;
+    return &S->io;
 }
 
 void carp_state_read(carp_stage *s, void *dst, uint32_t bytes) {

@@ -51,7 +51,7 @@ Done when:
 | Phase | Status | Result |
 |---|---|---|
 | P1 API, x86 and `carp_close` | done | `tests/hostq` passes on the CPU runtime (1-4 workers, 12 jitter seeds with 2, 3 and 8 threads) and on `carp_run_host`, with 1024- and 24-word host rings; every other program still passes `carp-cpu-test.sh` |
-| P2 board | planned | |
+| P2 board | done | `tests/hostq` passes on the KV260 at 1-4 workers, with 1024- and 24-word rings, with the same counts as x86; `tests/hostq_bench` moves 1M items each way and ends cleanly. M6's programs pass; `tests/switch` is 4% slower and g1_carp's streaming phase 2-4% (I-cache layout, section 5) |
 | P3 cuda-lite (replicant patch, several cells) | planned | |
 | P4 idle cost and the bridges | planned | |
 | P5 write-up | planned | |
@@ -107,7 +107,8 @@ The ring format changes, for the bridges too:
 - The worker reserves nothing on a closed output, `has_room` ignores it, and `finish_stage` skips it.
 - An emit on a closed output is an error.
 - A tile reads the closed mask from DRAM after it claims a stage, into its local copy, so the scan reads no extra word. A tile whose copy is stale may skip the stage while a closed queue is full. Only a delay: the tile that closed the output has the fresh mask and still runs the stage.
-- On the tiles the mask needs a word in `carp_rt_stage`, which is exactly 192 bytes now. `CARP_RT_STAGE_BYTES` grows to 224 (seven 32-byte lines, so the claim and done lines stay aligned).
+- On the tiles the mask lives in the stage's `pending` word, bits 16 and up; the low 16 bits are the wait, read signed. `CARP_RT_STAGE_BYTES` stays 192. (P1 gave the mask its own word and the descriptor 224 bytes; P2 folded it in, so `has_work` reads the mask with the wait it already loads.)
+- `has_work` leaves the word it read in a DMEM static (`pend_word`) for `try_step`. An `int *` out-parameter made `carp_worker` about 200 bytes bigger and a switch 16 cycles slower (section 5).
 
 ### 4.6 Per platform
 
@@ -123,7 +124,41 @@ The ring format changes, for the bridges too:
 
 ## 5. Measurements
 
-(P2–P4.)
+### 5.1 The board (P2)
+
+KV260, 2x2 tiles, 2026-12-28. Logs `logs/hb-board-{hostq,hostq_bench,switch,g1_carp,order,yield}.*-20261228-1[5-9]*`.
+
+`tests/hostq_bench`, cycles per item (round trip for latency):
+
+| Phase | w=1 | w=4 |
+|---|---|---|
+| latency (one record there and back) | 4438 | 3818 |
+| stream (host → tiles → host, 1M items) | 228.3 | 155.7 |
+| in (host → sink) | 128.4 | 76.7 |
+| out (generator → host) | 93.3 | 67.6 |
+
+- Traffic from the tiles to the host is bounded by BlackParrot's uncached DRAM loads through the vcache window: each word it reads is a round trip.
+- **The host's buffers must not grow without bound** (fixed in P2). The first `out` run wrote thousands of "Errant request packet" lines and BlackParrot exited with 128: the host kept draining output rings into a buffer nobody popped, and malloc ran into the carp heap. Now an input is drained only while its buffer is empty, except inside `carp_wait`, which drains everything so a full ring can't deadlock the run; and BlackParrot fails loudly if a buffer reaches 0x84000000.
+- A recv stage's bound is `max(host bound, min(64, queue capacity))` (`carp__recv_bound`): with the host's bound alone (often 1) `in` ran at 236 cycles per item at w=1.
+
+M6's programs, against a worktree at edf7583 run the same day (kvg and kvg2: M6's B30 logs, `-20261228-1506*`):
+
+| Program | M7 | M6 |
+|---|---|---|
+| switch, cycles per switch | 423 | 405 |
+| g1_carp stream w=1..4 | 371.44 / 179.14 / 121.15 / 91.83 | 355.77 / 172.65 / 118.86 / 89.09 |
+| g1_carp bulk w=1..4 | 437.23 / 300.11 / 299.56 / 281.70 | 438.28 / 298.63 / 299.51 / 281.54 |
+| g1_carp on BlackParrot (`carp_run_host`) | 472.71 | 449.89 |
+| order scan w=1 | 871,010 | ~900,000 (B30) |
+| yield w=1 | 1,492,137 | 1.50M (B30) |
+| kvg stream D=1 F=1 w=1 / D=2 F=2 w=4 | 86,961,875 / 42,890,756 | 86,943,493 / 42,897,522 |
+| kvg2 stream G=1 F=1 w=1 / G=2 F=2 w=4 | 46,648,716 / 24,226,711 | 46,751,881 / 24,110,446 |
+
+- **switch** went 405 → 448 over P1 and P2 before any tuning. Bisecting on the board: M6's `has_work`/`try_step` in the P2 tree ran at 406; adding only the decode of the pending word and the closed check cost 28 cycles, of which 16 came from passing the word back through an `int *` (gcc then grew `carp_worker` by ~200 bytes). With the word in a DMEM static, branch hints on the new branches and `finish_stage` in the cold section: 423.
+- **g1_carp's streaming phase** depends on placement, not instruction counts: its hot set (~5 KB with the stages) is bigger than the 4 KB I-cache, so the stages share sets with `carp__commit`, `carp__coro_step` and `has_work`. One intermediate P2 build ran stream w=1 at 348.25 (faster than M6) and the final one at 371.44, with only the worker loop changed. Same lesson as B18 and B30; no attempt here to pin the layout.
+- **On BlackParrot** `carp_run_host` became start, scan and finish (so a host stage can advance it); its state moved into `struct carp__rh`, and each scan checks `s->closed` per output. 5%, on the path where BlackParrot runs the graph itself.
+
+(P3–P4 below.)
 
 ## 6. Open questions
 

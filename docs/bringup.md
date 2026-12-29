@@ -1599,3 +1599,32 @@ for input and returns 0 at end of stream, `carp_emit` waits for room.
   in the simulator, so no number). Bulk mode is left out: it refuses
   queues between cells by design (`carp_run: bulk mode can't run queues
   between cells`).
+
+#### B31. The host as a stage, on the board (M7 P1–P2)
+
+(2026-12-28, [milestone7.md](planning/milestone7.md) section 5.1; board
+logs `logs/hb-board-{hostq,hostq_bench,switch,g1_carp,order,yield,kvg,kvg2}.*-20261228-1[6-9]*`.)
+A graph runs until the host closes its outputs: `carp_host_stage(g)`,
+`carp_start` returns the host's `carp_io`, and the host uses `carp_emit`,
+`carp_pop` and `carp_close` on it like any stage; `carp_wait` ends the run.
+- **`tests/hostq` passes on the KV260 at 1–4 workers**, with 1024- and
+  24-word host rings, and with the same job, echo and tick counts as x86.
+  `tests/hostq_bench` moves 1M items each way and ends cleanly.
+- **Tiles to host is BlackParrot's uncached loads**: stream 228 cycles per
+  item at w=1 against 128 host to tiles; round trip ~4,400 cycles.
+- **Bug: the host buffered without bound.** BlackParrot exited with 128
+  and thousands of "Errant request packet" lines: the host drained output
+  rings into a buffer nobody popped until malloc ran into the carp heap.
+  Now inputs are drained only while their buffer is empty (everything
+  inside `carp_wait`, so a full ring can't deadlock the run), and
+  BlackParrot fails loudly if a buffer reaches 0x84000000.
+- **The closed mask is in the pending word** (bits 16 and up), so
+  `carp_rt_stage` stays 192 bytes and the scan loads nothing more.
+- **tests/switch: 4% slower than M6 (423 against 405 cycles).** Bisected on
+  the board: an `int *` out-parameter from `has_work` alone grew
+  `carp_worker` by ~200 bytes and cost 16 cycles per switch; a DMEM static
+  instead, branch hints and a cold `finish_stage` brought 448 down to 423.
+- **g1_carp streaming is 2–4% slower, from placement only**: one P2 build
+  ran stream w=1 at 348 (faster than M6), the last at 371, with only the
+  worker loop changed. The hot set is ~5 KB against the 4 KB I-cache (B18,
+  B30). Bulk, order, yield, kvg and kvg2 are within 1% of M6 or faster.
