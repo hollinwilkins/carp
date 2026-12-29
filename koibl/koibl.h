@@ -600,18 +600,22 @@ static inline int koibl_count_claim(volatile int *next, int k, int n, int *begin
 #define KOIBL_LOCAL_IO 4             // inputs or outputs per stage it caches
 
 
+// Queue kinds (milestone11.md): what the host chose for each input and
+// output. Every output block starts with koibl_out_head, so koibl_emit is the
+// same inline code on every kind: buf is where the next item goes.
+enum { KOIBL_KIND_MPMC = 0 };
+typedef struct { int *buf; int count, bound; } koibl_out_head;   // buf: bound words; count emitted this step
+typedef struct { koibl_out_head h; koibl_mpmc *q; int cap; } koibl_mpmc_out;   // buf: a DMEM buffer, copied at commit
+typedef struct { koibl_mpmc *q; } koibl_mpmc_in;
+
 typedef struct koibl_io {
     int n_in, n_out;
-    koibl_mpmc *in[KOIBL_MAX_IO];
     int final;                       // every input is closed and empty: flush
     int pending;                     // set by the step: it holds buffered work and
                                      // can run again without new input
-    koibl_mpmc *out[KOIBL_MAX_IO];
-    int bound[KOIBL_MAX_IO];          // reserved slots per output this step
-    int count[KOIBL_MAX_IO];          // emitted so far this step
-    int *buf[KOIBL_MAX_IO];           // local buffers, bound[o] words each
-    int cap[KOIBL_MAX_IO];            // output capacities (cached)
-    int in_cap[KOIBL_MAX_IO];
+    uint8_t in_kind[KOIBL_MAX_IO], out_kind[KOIBL_MAX_IO];
+    union { koibl_mpmc_in mpmc; } in[KOIBL_MAX_IO];
+    union { koibl_out_head h; koibl_mpmc_out mpmc; } out[KOIBL_MAX_IO];
     int coro;                        // a blocking stage: koibl_pop and koibl_emit wait
     int popped;                      // items popped this step
     int emitted;                     // items committed during this step (a blocking stage)
@@ -659,7 +663,7 @@ extern void *koibl__state;            // the running blocking stage's State
 
 // Pops up to max items from input i without waiting. Returns how many.
 static inline int koibl_try_pop(koibl_io *io, int i, int *out, int max) {
-    int n = koibl__try_pop(io->in[i], out, max);
+    int n = koibl__try_pop(io->in[i].mpmc.q, out, max);
     io->popped += n;
     return n;
 }
@@ -673,19 +677,21 @@ static inline int koibl_pop(koibl_io *io, int i, int *out, int max) {
 // Emits one item on output o, waiting for room. (A koibl_step_fn must stay
 // within bound[o].)
 static inline void koibl_emit(koibl_io *io, int o, int v) {
-    if (io->count[o] == io->bound[o]) koibl__emit_wait(io, o, 1);
-    io->buf[o][io->count[o]++] = v;
+    koibl_out_head *h = &io->out[o].h;
+    if (h->count == h->bound) koibl__emit_wait(io, o, 1);
+    h->buf[h->count++] = v;
 }
 // Emits n items on output o together: no other producer's items come
 // between them (a record). n must be at most the output's bound.
 static inline void koibl_emit_n(koibl_io *io, int o, const int *v, int n) {
-    if (io->bound[o] - io->count[o] < n) koibl__emit_wait(io, o, n);
-    int *b = io->buf[o] + io->count[o];
+    koibl_out_head *h = &io->out[o].h;
+    if (h->bound - h->count < n) koibl__emit_wait(io, o, n);
+    int *b = h->buf + h->count;
     for (int k = 0; k < n; k++) b[k] = v[k];
-    io->count[o] += n;
+    h->count += n;
 }
 // Items the stage can emit on output o before the next koibl_emit may wait.
-static inline int koibl_room(const koibl_io *io, int o) { return io->bound[o] - io->count[o]; }
+static inline int koibl_room(const koibl_io *io, int o) { return io->out[o].h.bound - io->out[o].h.count; }
 // Closes output o now (milestone7.md 4.5): what the stage emitted there is
 // committed, and its consumers see end of stream once they have it all.
 // Returning closes the outputs still open. Emitting on o afterwards is an error.
@@ -1463,7 +1469,8 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) finish_stage(
 // progress; a KOIBL_BLOCKED step counts as not run, so the scan goes on.
 // One copy of the commit, for try_step and koibl__emit_wait (I-cache).
 static void __attribute__((noinline)) koibl__commit(int o) {
-    koibl_mpmc_commit(io.out[o], io.buf[o], io.count[o], io.bound[o], io.cap[o]);
+    koibl_mpmc_out *m = &io.out[o].mpmc;
+    koibl_mpmc_commit(m->q, m->h.buf, m->h.count, m->h.bound, m->cap);
 }
 
 // Another tile closed outputs of l (koibl_close): no room is reserved on them.
@@ -1486,19 +1493,20 @@ static int try_step(koibl_rt_graph *g, local_stage *l) {
     if (__builtin_expect(cl != l->closed, 0)) closed_refresh(l, cl);
     io.n_in = l->n_in;
     io.n_out = l->n_out;
-    for (int i = 0; i < l->n_in; i++) io.in[i] = l->in[i];
+    for (int i = 0; i < l->n_in; i++) io.in[i].mpmc.q = l->in[i];
     int o, used = 0;
     for (o = 0; o < l->n_out; o++) {
-        io.out[o] = l->out[o];
-        io.bound[o] = l->bound[o];
-        io.count[o] = 0;
-        io.buf[o] = pool + used;
-        io.cap[o] = l->cap[o];
+        koibl_mpmc_out *m = &io.out[o].mpmc;
+        m->q = l->out[o];
+        m->h.bound = l->bound[o];
+        m->h.count = 0;
+        m->h.buf = pool + used;
+        m->cap = l->cap[o];
         used += l->bound[o];
-        if (!koibl_mpmc_reserve(io.out[o], io.bound[o])) break;
+        if (!koibl_mpmc_reserve(m->q, m->h.bound)) break;
     }
     if (o < l->n_out) {                         // not enough room: undo, skip
-        while (o-- > 0) koibl_mpmc_unreserve(io.out[o], io.bound[o]);
+        while (o-- > 0) koibl_mpmc_unreserve(io.out[o].mpmc.q, io.out[o].h.bound);
         return 0;
     }
     io.pending = 0;
@@ -1510,7 +1518,7 @@ static int try_step(koibl_rt_graph *g, local_stage *l) {
     koibl_status st = l->step(l->state, &io);
     if (st == KOIBL_BLOCKED) {                   // no progress: give the room back
         for (o = 0; o < l->n_out; o++)
-            if (io.held >> o & 1) koibl_mpmc_unreserve(io.out[o], io.bound[o]);
+            if (io.held >> o & 1) koibl_mpmc_unreserve(io.out[o].mpmc.q, io.out[o].h.bound);
         // a blocking stage's wait; a step's wait on a word (the bridges), or the end of one
         if (__builtin_expect(l->coro || io.pending == KOIBL__WAIT_WORD || (int16_t)word == KOIBL__WAIT_WORD, 1)) set_pending(l);
         return 0;
@@ -1699,7 +1707,7 @@ koibl_status koibl__coro_step(void *p, koibl_io *iop) {
     c->sp = sp;
     io.pending = io.wait;
     int progress = io.popped | io.emitted;
-    for (int o = 0; o < io.n_out; o++) progress |= io.count[o];
+    for (int o = 0; o < io.n_out; o++) progress |= io.out[o].h.count;
     return progress ? KOIBL_CONTINUE : KOIBL_BLOCKED;
 }
 
@@ -1712,7 +1720,7 @@ koibl_status koibl__coro_step(void *p, koibl_io *iop) {
 int __attribute__((noinline)) koibl__try_pop(koibl_mpmc *q, int *out, int max) { return koibl_mpmc_try_pop(q, out, max); }
 
 static KOIBL__COLD int closed_pop(koibl_io *iop, int i, int *out, int max) {
-    koibl_mpmc *q = iop->in[i];
+    koibl_mpmc *q = iop->in[i].mpmc.q;
     for (;;) {
         int n = koibl_try_pop(iop, i, out, max);
         if (n || q->head == q->tail) return n;
@@ -1721,7 +1729,7 @@ static KOIBL__COLD int closed_pop(koibl_io *iop, int i, int *out, int max) {
 
 KOIBL__COLD int koibl__pop_wait(koibl_io *iop, int i, int *out, int max) {
     for (;;) {
-        if (!iop->in[i]->open) return closed_pop(iop, i, out, max);   // open before ready
+        if (!iop->in[i].mpmc.q->open) return closed_pop(iop, i, out, max);   // open before ready
         iop->wait = 2 + i;
         koibl__yield();
         int n = koibl_try_pop(iop, i, out, max);
@@ -1733,11 +1741,11 @@ KOIBL__COLD int koibl__pop_wait(koibl_io *iop, int i, int *out, int max) {
 // the next bound[o] at once, so the stage goes on without a switch; only a
 // full queue makes it wait (and the next step reserves room again).
 void koibl__emit_wait(koibl_io *iop, int o, int n) {
-    if (!iop->coro || n > iop->bound[o]) bsg_fail();   // past a step's bound, or a record bigger than it
+    if (!iop->coro || n > iop->out[o].h.bound) bsg_fail();   // past a step's bound, or a record bigger than it
     koibl__commit(o);
-    iop->emitted += iop->count[o];
-    iop->count[o] = 0;
-    if (koibl_mpmc_reserve(iop->out[o], iop->bound[o])) return;
+    iop->emitted += iop->out[o].h.count;
+    iop->out[o].h.count = 0;
+    if (koibl_mpmc_reserve(iop->out[o].mpmc.q, iop->out[o].h.bound)) return;
     iop->held &= ~(1 << o);
     iop->wait = 1;
     koibl__yield();                              // the next step has bound[o] free
@@ -1751,13 +1759,13 @@ KOIBL__COLD void koibl_close(koibl_io *iop, int o) {
     if (l->closed >> o & 1) return;
     if (iop->held >> o & 1) {
         koibl__commit(o);
-        iop->emitted += iop->count[o];
+        iop->emitted += iop->out[o].h.count;
         iop->held &= ~(1 << o);
     }
-    iop->count[o] = 0;
-    iop->bound[o] = 0;
+    iop->out[o].h.count = 0;
+    iop->out[o].h.bound = 0;
     koibl_fence();                               // the commit lands before the close
-    koibl_amoadd(&iop->out[o]->open, -1);
+    koibl_amoadd(&iop->out[o].mpmc.q->open, -1);
     l->closed |= 1 << o;
     l->bound[o] = 0;
     // in the pending word, above the wait (set_pending keeps it there)
@@ -1778,7 +1786,7 @@ int koibl_pop_any(koibl_io *iop, int *in, int *out, int max) {
     for (;;) {
         int open = 0, left = 0;
         for (int i = 0; i < iop->n_in; i++) {
-            koibl_mpmc *q = iop->in[i];
+            koibl_mpmc *q = iop->in[i].mpmc.q;
             const int o = q->open;              // open before ready
             int n = koibl_try_pop(iop, i, out, max);
             if (n) { *in = i; return n; }
@@ -1844,7 +1852,7 @@ static inline uint32_t ring_used(uint32_t t, uint32_t h, uint32_t size) { return
 static inline uint32_t ring_slot(uint32_t p, uint32_t size) { return R_DATA + (p >= size ? p - size : p); }
 
 KOIBL__BRIDGE koibl_status koibl__send(koibl_send_state *s, koibl_io *io) {
-    koibl_mpmc *in = io->in[0];
+    koibl_mpmc *in = io->in[0].mpmc.q;
     int r = in->ready;
     if (r == 0) {
         if (!io->final) return KOIBL_BLOCKED;
