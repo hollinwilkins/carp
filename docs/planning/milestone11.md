@@ -132,9 +132,9 @@ The host rings needed no change. They already had the spsc layout: the same head
 - **A host queue's send and recv are `koibl__copy`**, like a bridge's. Tile 0's setup gives a `KOIBL_KIND_RECV` stage its State, a `koibl_spsc` on the ring in DRAM, as its one `spsc` input, and a `KOIBL_KIND_SEND` stage the same as its one `spsc` output. `koibl__dev_setup` writes that `koibl_spsc`. Nothing else on the ARM or BlackParrot side changed: `koibl__ring` and `koibl__ring_ops` remain the host's end of the same rings.
 - **The split goes.** M7's send to the host cut a commit to fit the room left. A copy's frames are whole, of at most `KOIBL_BUF_WORDS` (128) items (its step buffer, for a frame that wraps). The host still sees items, not commits.
 - **`host_spsc` is not needed**: one layout serves both, and `koibl__ring_ops` is only where the ring is and how the host reaches it.
-- **Not done**: a single-instance producer or consumer on a host queue could use the host's ring directly, as P3 does for bridges. Its send or recv stays. The ring is in DRAM, so it would need `hb_layout` to give host rings queue-table entries.
+- **Not done in P4**: a single-instance producer or consumer on a host queue could use the host's ring directly, as P3 does for bridges. Its send or recv stays. Done after P8 ([4.13](#413-host-queues-after-p8)).
 - **The cost**: hostq_bench's round trip at w=1 is 9,564 cycles against M13's 9,102 (+5%, two runs), and the same at w=4 (9,100 against 9,108). With one worker, an idle scan now reads the send's and recv's `koibl_spsc` sides (DRAM), where recv had no input and send no output to test. Streams and the host's bulk transfers (stream, in, out) are within 1.5%.
-- BlackParrot's backend runs the same tile code and descriptors. It was not run on the board here, because the BlackParrot bitstream is the old 2×2, kept for grid checks (*from user*, 2026-12-29).
+- BlackParrot's backend runs the same tile code and descriptors. It was not run on the board in P4, because the BlackParrot bitstream is the old 2×2, kept for grid checks (*from user*, 2026-12-29). When it was, after P8, its round trip had regressed by 44% ([4.13](#413-host-queues-after-p8)).
 
 ### 4.6 The debug check (P6)
 
@@ -183,6 +183,40 @@ The saving is the copy, 13-16 cycles an item. But an `mpmc` slot is `{seq, value
   - Check freeness once per reservation, with one remote load of `head` instead of per-slot sequence words.
   - Let consumers pop contiguous runs of an `spmc` queue without the per-slot sequence check (the producer is one writer, so `ready` alone orders them).
 - **Tests.** `tests/spmc` passes on hb and cpu with and without the macro, with `SPMC_MIX=1` (both emits inside and across records) and at L = 1, 16 and 64. With `-DKOIBL_SPMC`, switch, yield, g1, prefix-sum, hostq, g1/kvg/kvg2 across cells, pscan L and pcat W2 all pass. spmc and spmc-on are in the x86 suite.
+
+### 4.13 Host queues after P8
+
+*From user* (2026-12-29): "finish up the items that are marked not done." The items were BlackParrot on the board, direct host-queue ports, and the spill (4.14).
+- **BlackParrot on the board** (`scripts/hb-board.sh run PROG PROG 2 2`, the hammerblade bitstream). g1_koibl, yield, hostq, hostq_idle, hostq_bench, prefix-sum, handles, backends and switch all pass.
+- **It found a regression.** hostq_bench's round trip at w=1 was 6,538 cycles, against 4,756 with M10's header and 4,537 with P3's (+44% from P4). With P3's send and recv step functions put back on P4's runtime it was 4,494, so the copy stages' paths were the cost. Two causes, both in the scan:
+  - The scan tested room before work. A send's room is its `koibl_spsc` side, remote loads, so an idle send paid them on every scan. The scan now tests `has_work` first, which leaves switch, yield and g1 within noise (645 to 648).
+  - An empty recv went through `has_work_k` on every scan. A recv whose ring is in DRAM (a host ring) and empty now waits on the ring's tail word, which `has_work` tests inline, as P3's recv did.
+  - Together: BlackParrot 5,732; the ARM 9,119, back to M13's 9,102. On the ARM a cheaper test inside `has_room_k` alone made the round trip 14,000, which shows how much the cold code's placement costs there.
+- **Direct ports** (`KOIBL_HOST_DIRECT`, default 3, as `KOIBL_BRIDGE_DIRECT`). A host queue whose only other end is one stage instance gets no send or recv: the stage gets the ring as its `spsc` port. The tiles' `koibl_spsc` sits after the ring (`KOIBL__RING_STATE`, written by `ring_new`), and `koibl_queue.spsc_eva` marks the queue for both backends' queue tables. As in P3, a consumer reads the ring directly only if the ring (1,024 words) holds the queue's capacity, and a producer writes it only if its bound fits a frame.
+- **hostq_bench with BlackParrot as host, against M10:**
+
+| Phase (cycles) | M10 w=1 / w=4 | now w=1 / w=4 |
+|---|---|---|
+| round trip | 4,756 / 4,080 | 2,979 / 2,932 |
+| stream, an item | 228.1 / 158.8 | 150.7 / 153.4 |
+| in, an item | 128.9 / 77.3 | 60.6 / 60.6 |
+| out, an item | 95.2 / 67.6 | 65.7 / 65.9 |
+
+  On the ARM the round trip stays at 9,120 (the ARM's side sets it), with 60% fewer steps.
+
+### 4.14 The spill (4.5), as built
+
+- **When it applies.** A direct producer (P3: the only instance in its cell, writing another cell's ring) gets an overflow ring of `KOIBL_BRIDGE_SPILL_WORDS` (1,024, at least two frames) in its own cell's DRAM, and a drain stage there (`koibl__copy`) from the overflow into the ring. This is `KOIBL_BRIDGE_SPILL`, default 1.
+- **The producer's side** is a `koibl_spill`: the ring's `koibl_spsc` first, then its side of the overflow, then `count`, the items in the overflow not yet moved.
+- **Who writes the ring.** The producer's port has kind `KOIBL_KIND_SPILL`. It writes the ring only while `count` is 0 and the ring has room. Otherwise it writes the overflow and adds to `count` after the frame. The drain's port has kind `KOIBL_KIND_DRAIN` and gets room only while `count` is above 0, so the two never write the ring together. It takes off what it moved after each frame lands, so frames stay in order.
+- **Closing.** The producer's close closes the overflow. The drain closes the ring once the overflow is closed and empty.
+- **The other half of 4.5 doesn't apply between cells.** It would put a ring in DRAM at setup when the arena has no room, but a cell's DRAM addresses reach only that cell. The ring has to be in tile memory, which both cells reach. A full arena still fails the run.
+- **Results, two runs each, on manycore2c across cells** (`logs/m11-spill-ab.txt`):
+  - kvg2: 21.82M against 23.42-23.65M cycles (−7.3%).
+  - kvg: 41.75M against 42.07M (−0.8%).
+  - g1_koibl and ordered kvg2: unchanged.
+  - This answers M11-Q3. Producers did stop on full rings: P3 lost nothing against `q_p`, which had 64 items of room, but 1,024 words of overflow gains.
+- **Tests.** `tests/spill` puts a slow sink in cell 1, so the ring fills (the drain's steps show the spill). It passes with bounds 1, 16 and 64, with sinks from fast to 200 iterations an item, and with a 130-word overflow. It is in the x86 suite.
 
 ## 5. Measurements
 
@@ -236,5 +270,5 @@ The plan's other comparisons were made in their phases: bridges as `spsc` stages
 
 - **M11-Q1** (P5), *answered*: Is the in-place gain worth having (R18-Q1)? A stage switch is about 423 cycles and the copy about 2 cycles a word, so it likely matters only for long records. If not, `spmc` is dropped. Answer: 13-16 cycles an item, only through a typed, strided emit; `spmc` is dropped ([4.10](#410-p5-spmc-is-dropped)).
 - **M11-Q2** (P1): Does a union of blocks fit DMEM with `KOIBL_MAX_IO` outputs, or does `koibl_io` need blocks sized per stage (a table of offsets the worker uses)?
-- **M11-Q3** (P3): Does a producer that writes straight into another cell's ring stop more often than it does with send between them? With send, the producer emits into `q_p`, in its own cell's DRAM, and only send waits when the ring (`KOIBL_RING_WORDS`, 112 words) is full; `q_p` absorbs up to 64 more items meanwhile. Without send, a full ring stops the producer itself. Measure on g1_koibl and kvg2 across cells; if it does, the fix is the spill below (overflow into the producer's own DRAM, drained by a send stage), or a larger ring.
+- **M11-Q3** (P3), *answered* ([4.14](#414-the-spill-45-as-built)): Does a producer that writes straight into another cell's ring stop more often than it does with send between them? With send, the producer emits into `q_p`, in its own cell's DRAM, and only send waits when the ring (`KOIBL_RING_WORDS`, 112 words) is full; `q_p` absorbs up to 64 more items meanwhile. Without send, a full ring stops the producer itself. Measure on g1_koibl and kvg2 across cells; if it does, the fix is the spill below (overflow into the producer's own DRAM, drained by a send stage), or a larger ring.
 - **M11-Q4** (P2), *answered by user* (2026-12-29): "tile's memory if it fits, spill to DRAM." See [4.5](#45-where-an-spsc-ring-lives).

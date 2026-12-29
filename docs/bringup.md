@@ -1799,3 +1799,12 @@ platform."
   one-worker round trip +5%. Everything else is within ±1% or faster. x86
   suite, board set and the 4×2 and BlackParrot 2×2 grid checks pass
   (milestone11.md 5).
+- **After M11** (milestone11.md 4.12–4.14):
+  - `spmc` is back behind `-DKOIBL_SPMC`, still no faster than the copy.
+  - BlackParrot ran as host on the board. Its host-queue round trip had
+    regressed 44% in P4. The scan now tests work before room, and an
+    empty recv on a DRAM ring waits on the tail word.
+  - A host queue with one stage on the other end uses the ring directly.
+    BlackParrot's round trip is 2,979 cycles (M10: 4,756).
+  - A direct producer spills to an overflow ring in its own DRAM when the
+    ring between cells is full (kvg2 across cells −7.3%).
