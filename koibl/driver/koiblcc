@@ -37,6 +37,8 @@ done
 FP=(-fno-fast-math -ffp-contract=off -fno-math-errno)
 [[ -f "$SRC" ]] || { echo "usage: koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]" >&2; exit 2; }
 SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
+# The source's own directory, for its headers (the builds compile copies elsewhere).
+DEFS+=("-I$(dirname "$SRC")")
 NAME="$(basename "$SRC" .c)"
 OUT="${OUT:-$REPO/build/koibl/$NAME}"
 mkdir -p "$OUT/tile"

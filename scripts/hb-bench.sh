@@ -9,13 +9,17 @@
 #   N_ITERS=200) come from $HB_BENCH_ARGS.
 hb_prebuild_mc() {
     local prog="$1" tx="$2" ty="$3" dest="$4"
-    # A koibl program: tests/PROG/PROG.c with no Makefile, built by koiblcc
-    # (both sides; hb_prebuild_bp then picks up the BlackParrot ELF).
-    if [[ -f "$HB_REPO/tests/$prog/$prog.c" && ! -f "$HB_REPO/tests/$prog/Makefile" ]]; then
+    # A koibl program: tests/PROG/PROG.c (no Makefile) or examples/PROG/PROG.c,
+    # built by koiblcc (both sides; hb_prebuild_bp then picks up the
+    # BlackParrot ELF).
+    local kdir=""
+    if [[ -f "$HB_REPO/tests/$prog/$prog.c" && ! -f "$HB_REPO/tests/$prog/Makefile" ]]; then kdir=tests
+    elif [[ -f "$HB_REPO/examples/$prog/$prog.c" ]]; then kdir=examples; fi
+    if [[ -n "$kdir" ]]; then
         bsg_tiles_X="$tx" bsg_tiles_Y="$ty" "$HB_REPO/koibl/driver/koiblcc" \
-            "$HB_REPO/tests/$prog/$prog.c" ${HB_BENCH_ARGS:-} >/dev/null || { echo "koiblcc failed: $prog" >&2; return 1; }
+            "$HB_REPO/$kdir/$prog/$prog.c" ${HB_BENCH_ARGS:-} >/dev/null || { echo "koiblcc failed: $prog" >&2; return 1; }
         cp "$HB_REPO/build/koibl/$prog/tile/main.riscv" "$dest/$prog.riscv32"
-        echo "== built tests/$prog with koiblcc (${tx}x${ty})"
+        echo "== built $kdir/$prog with koiblcc (${tx}x${ty})"
         return 0
     fi
     local dir="$HB_REPO/bench/manycore/$prog"

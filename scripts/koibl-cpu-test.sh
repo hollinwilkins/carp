@@ -3,7 +3,7 @@
 # each test built for x86, run once as written (1-4 workers), then with
 # KOIBL_CPU_JITTER for several seeds and 2, 3 and 8 threads.
 #
-#   scripts/koibl-cpu-test.sh [TEST...]   (default: order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle)
+#   scripts/koibl-cpu-test.sh [TEST...]   (default: order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum)
 #
 # hostq also runs once on koibl_run_host (KOIBL_X86_SERIAL=1); hostq-small is
 # hostq with 24-word host rings, so they wrap and fill often.
@@ -14,7 +14,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTS=("$@")
-[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle)
+[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum)
 SEEDS="${SEEDS:-4}" SCENE="${SCENE:-shapes-16-256}"
 SD="$REPO/build/kvg/sweep/$SCENE"
 CC="$REPO/koibl/driver/koiblcc"
@@ -51,7 +51,8 @@ for t in "${TESTS[@]}"; do
                 kvg2-order) build kvg2-order "$REPO/tests/kvg2/kvg2.c" "${KVG[@]}" -DKVG2_ORDER=1 ;;
             esac || { fails=$((fails + 1)); continue; } ;;
         hostq-small) build hostq-small "$REPO/tests/hostq/hostq.c" -DKOIBL_HOST_RING_WORDS=24 || { fails=$((fails + 1)); continue; } ;;
-        *)          build "$t" "$REPO/tests/$t/$t.c" || { fails=$((fails + 1)); continue; } ;;
+        *)          src="$REPO/tests/$t/$t.c"; [[ -f "$src" ]] || src="$REPO/examples/$t/$t.c"
+                    build "$t" "$src" || { fails=$((fails + 1)); continue; } ;;
     esac
     n0=$fails
     check "$t"
