@@ -1,6 +1,6 @@
 # Milestone 10: parallel scans and joins, benchmarked against the join
 
-Status: **planned**, after M9 (2026-12-29). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **planned**, after M12 (*from user*, 2026-12-29: "m12,m10,m11"; planned after M9). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 

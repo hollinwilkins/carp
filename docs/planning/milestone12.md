@@ -1,6 +1,6 @@
 # Milestone 12: one program, several backends (koibl_api)
 
-Status: **planned**, after M11 (2026-12-29). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **planned**, after M9; first of M12, M10, M11 (*from user*, 2026-12-29: "Reorder them to this though: m12,m10,m11"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
