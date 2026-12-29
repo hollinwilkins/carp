@@ -16,6 +16,7 @@ abstraction must keep, and the choices it leaves open.
 - [What every kind must provide](#what-every-kind-must-provide)
 - [Who chooses](#who-chooses)
 - [Dispatch on the tiles](#dispatch-on-the-tiles)
+- [Typed handles](#typed-handles)
 - [Measuring](#measuring)
 - [Open questions](#open-questions)
 
@@ -118,6 +119,50 @@ at run time. Ways to reach the right code:
   output kinds. Too many combinations, and the graph is built after
   compiling.
 
+## Typed handles
+
+*From user* (2026-12-29): "I wonder if the cost could be mitigated by some
+functions like `koibl_c2c_io *koibl_io_get_c2c(koibl_io *io, int port)`,
+`koibl_t2t_io *koibl_io_get_t2t(...)`, `koibl_t2tdirect_io
+*koibl_io_get_t2tdirect(...)`. Then inner loops would execute quickly over
+the actual type."
+
+The dispatch design this note adopts. A stage asks once, outside its loop,
+for a typed handle to one of its inputs or outputs, then runs its loop on
+inline functions specialized to that kind:
+
+```c
+koibl_t2tdirect_io *d = koibl_io_get_out_t2tdirect(io, 0);
+if (d) {
+    // the fast loop, on d's own emit
+} else {
+    // the generic loop, on koibl_emit(io, 0, v)
+}
+```
+
+- **Why it helps.** The kind is resolved once per loop, not once per item.
+  Only the kinds a stage uses add code, and that code lives in the stage.
+  The worker loop and the generic `koibl_emit`/`koibl_pop` keep one queue
+  kind on their hot path, which matters: about 200 bytes more in
+  `koibl_worker` cost 16 cycles a switch in M7 (bringup.md B31).
+- **What it can remove.** A cell-to-cell handle can write straight into the
+  bridge ring, so the inserted send stage, its scheduling slot and its copy
+  go away for stages that use it.
+- **The host still chooses.** A getter returns NULL when the port isn't of
+  that kind, and the stage falls back to the generic calls. Declaring a
+  required kind, which `koibl__check` would enforce, would take the choice
+  from the host (see [Who chooses](#who-chooses)), so it isn't the default;
+  a stage might give a preference the host weighs instead.
+- **Inputs and outputs are numbered apart** (`koibl_consume` and
+  `koibl_produce` order), so getters need a direction:
+  `koibl_io_get_out_t2t(io, o)`, `koibl_io_get_in_t2t(io, i)`. Final names
+  are open; koibl's terms are input and output, not port.
+- **Every typed path keeps the contract** above: reserve before the step,
+  commit without waiting, records contiguous, end of stream and
+  `koibl_close`, statistics. The slow parts (waits, refills, closing) stay
+  out of line.
+- **Handle validity is the open question** (R18-Q5).
+
 ## Measuring
 
 Each kind gets a microbenchmark in `bench/manycore/` (as q_ring, q_lanes
@@ -138,3 +183,23 @@ each way.
   spill to DRAM ([R5](r5-queues.md#spilling-a-queue-to-dram))?
 - **R18-Q4.** Should the kind be visible to the stage at all (for example
   a pop that returns a pointer into the queue), or only to the host?
+  [Typed handles](#typed-handles) answer this for stages that opt in: the
+  host chooses, and a stage may look.
+- **R18-Q5. When does a typed handle stop being valid?** A blocking stage
+  that waits may go on on another tile, with another `koibl_io`: its output
+  buffers are in that tile's DMEM, and `koibl_stage_io()` exists because
+  `io` changes across a wait (koibl.h, "The running blocking stage's State
+  and koibl_io"). A handle taken before a wait may point into the old
+  tile's memory after it. Options:
+  - valid until the next wait: typed operations never wait (they report
+    "would wait" instead, as a `try_` form does), and the stage takes the
+    handle again after anything that can wait;
+  - waits go through the handle, which refreshes itself from
+    `koibl_stage_io()` when the stage goes on;
+  - a handle holds only what survives a move (the queue's DRAM address, its
+    kind) and finds the tile-local parts through the current `koibl_io` on
+    each slow path.
+
+  The choice decides the API's shape, so it comes before the first typed
+  kind. A debug build could catch a stale handle by checking a
+  generation counter that every wait bumps.
