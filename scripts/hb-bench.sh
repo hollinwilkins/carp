@@ -17,7 +17,7 @@ hb_prebuild_mc() {
     elif [[ -f "$HB_REPO/examples/$prog/$prog.c" ]]; then kdir=examples; fi
     if [[ -n "$kdir" ]]; then
         bsg_tiles_X="$tx" bsg_tiles_Y="$ty" "$HB_REPO/koibl/driver/koiblcc" \
-            "$HB_REPO/$kdir/$prog/$prog.c" ${HB_BENCH_ARGS:-} >/dev/null || { echo "koiblcc failed: $prog" >&2; return 1; }
+            "$HB_REPO/$kdir/$prog/$prog.c" --no-cpu ${HB_BENCH_ARGS:-} >/dev/null || { echo "koiblcc failed: $prog" >&2; return 1; }
         cp "$HB_REPO/build/koibl/$prog/tile/main.riscv" "$dest/$prog.riscv32"
         echo "== built $kdir/$prog with koiblcc (${tx}x${ty})"
         return 0
