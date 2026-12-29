@@ -1648,3 +1648,37 @@ A graph runs until the host closes its outputs: `koibl_host_stage(g)`,
 - **An idle host queue** (M7 P4, `tests/hostq_idle`, board) costs a busy
   graph ~2% at one worker (its recv's tail word is loaded on every scan),
   and nothing measurable at four workers.
+
+#### B32. Host coroutines on minicoro; the CPU runtime on any host (2026-12-29)
+
+*From user:* "Use minicoro.h for coroutines so it will work on any
+platform."
+
+- **minicoro** (`dependencies/minicoro`, edubart/minicoro 02dad0f, verbatim)
+  replaces ucontext on x86 and the hand-written `koibl__swap` on BlackParrot
+  for blocking stages on a host (`koibl_run_host`, the CPU runtime). Its
+  functions are static (`MCO_API static`), so a program can bring its own
+  copy. BlackParrot keeps its static pool of 16 stacks (32 KB each, now plus
+  4 KB for minicoro's context) through minicoro's allocator hooks, with
+  `MCO_NO_MULTITHREAD`. minicoro keeps no thread-local state across a switch
+  (`_mco_prepare_jumpin`/`_mco_prepare_jumpout` set `mco_current_co` before
+  the switch, `minicoro.h:567-612`), so a stage resumed on another thread
+  goes on correctly. The tiles' coroutines (RV32) are unchanged.
+- **Platforms:** `KOIBL_PLATFORM_X86` is now `KOIBL_PLATFORM_CPU`, chosen for
+  any target that isn't the tiles or bare-metal RV64 (RV64 Linux is a CPU
+  host now). `KOIBL__HOSTED` (not the tiles, not BlackParrot) replaces the
+  `__x86_64__ || __aarch64__` tests for `__device__` as `_Thread_local`, the
+  atomics and the running stage's per-thread pointers.
+- **koiblcc:** `KOIBLCC_CC` (default `cc`) compiles `--x86`'s program, so a
+  cross compiler builds it for another host. `--emit[=DIR]` (like koicc's
+  `--koi-emit`) runs only the plugin and writes `NAME.koibl.dev.c` and
+  `NAME.koibl.host.c`; any C compiler then builds the CPU program from
+  `NAME.koibl.host.c` and `koibl/koibl.c`.
+- **Tests:** `koibl-cpu-test.sh` passes on x86 (SEEDS=2). The same ten
+  programs, cross-built with `KOIBLCC_CC="aarch64-linux-gnu-gcc -static"`,
+  pass on the KV260's Cortex-A53 cores (Ubuntu, aarch64): each as written,
+  with KOIBL_X86_SERIAL=1 for hostq*, and jittered with seeds 1-2 on 2, 3 and
+  8 threads, 74 runs. On BlackParrot, `tests/yield` passes, with its
+  `koibl_run_host` run on minicoro's RV64 switch; tile cycles are M7's
+  (w=1 1,492,150).
+

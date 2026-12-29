@@ -3,6 +3,7 @@
 # program (docs/planning/milestone2.md, 4.1).
 #
 #   koibl/driver/koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE] [-IDIR] [-fFLAG] [-OLEVEL] [--x86] [--hb]
+#   koibl/driver/koiblcc foo.c --emit[=DIR] [-DNAME=VALUE] [-IDIR]
 #
 # OUTDIR (default build/koibl/foo) gets:
 #   foo.koibl.dev.c, foo.koibl.host.c   the plugin's output
@@ -15,15 +16,24 @@
 #                                     programs: a bsg_replicant example directory for
 #                                     the multi-cell simulator (milestone4.md 4.1);
 #                                     run it with scripts/hb-multicell.sh run OUTDIR/hb
+# --emit (like koicc's --koi-emit) only runs the plugin: it writes
+# foo.koibl.dev.c and foo.koibl.host.c to DIR (default OUTDIR) and builds
+# nothing, for builds of their own. foo.koibl.dev.c is the device code (what
+# the tiles compile, with bench.mk's flags and koibl.c's worker); the host
+# side is foo.koibl.host.c, which includes foo.c by its absolute path, with
+# koibl/koibl.c. For the CPU runtime, on any host:
+#   cc -Ikoibl foo.koibl.host.c koibl/koibl.c -lm -pthread
 # -D and -I options go to every build, -f and -O to the compiles. Floats are
 # IEEE everywhere (no -ffast-math, no contraction into fused multiply-adds),
 # so the tiles, BlackParrot and x86 compute the same bits (milestone3.md 4.5).
 # Environment: bsg_tiles_X/Y (default 2 2), KOIBLCC_VERBOSE=1 prints the
-# commands.
+# commands, KOIBLCC_CC (default cc) compiles --x86's program: a cross
+# compiler builds it for another host (KOIBLCC_CC="aarch64-linux-gnu-gcc
+# -static"; the CPU runtime runs on any hosted platform).
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$REPO/scripts/env.sh" >/dev/null
-SRC="" OUT="" DEFS=() FLAGS=() X86=0 HB=0
+SRC="" OUT="" DEFS=() FLAGS=() X86=0 HB=0 EMIT=0
 while (($#)); do
     case "$1" in
         -o) OUT="$2"; shift 2 ;;
@@ -31,18 +41,30 @@ while (($#)); do
         -f*|-O*) FLAGS+=("$1"); shift ;;
         --x86) X86=1; shift ;;
         --hb) HB=1; shift ;;
+        --emit) EMIT=1; shift ;;
+        --emit=*) EMIT=1; OUT="${1#--emit=}"; shift ;;
         *) SRC="$1"; shift ;;
     esac
 done
 FP=(-fno-fast-math -ffp-contract=off -fno-math-errno)
 [[ -f "$SRC" ]] || { echo "usage: koiblcc foo.c [-o OUTDIR] [-DNAME=VALUE ...]" >&2; exit 2; }
+((EMIT && (X86 || HB))) && { echo "koiblcc: --emit builds nothing, so not with --x86 or --hb" >&2; exit 2; }
 SRC="$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")"
 # The source's own directory, for its headers (the builds compile copies elsewhere).
 DEFS+=("-I$(dirname "$SRC")")
 NAME="$(basename "$SRC" .c)"
 OUT="${OUT:-$REPO/build/koibl/$NAME}"
-mkdir -p "$OUT/tile"
+mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
+# The tile build's directory; with --emit a scratch one (only its print-opts
+# is used), so DIR gets the plugin's output and nothing else.
+if ((EMIT)); then
+    TILE="$(mktemp -d)"; trap 'rm -rf "$TILE"' EXIT
+    CALLGRAPH="$TILE/$NAME.callgraph"
+else
+    TILE="$OUT/tile"; mkdir -p "$TILE"
+    CALLGRAPH="$OUT/$NAME.callgraph"
+fi
 LLVM="${LLVM:-$HOME/.cache/koi-deps/llvm-21.1.8}"
 TX="${bsg_tiles_X:-2}" TY="${bsg_tiles_Y:-2}"
 MACHINE=pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel
@@ -58,7 +80,7 @@ make -s -C "$REPO/koibl/plugin" OUT="$REPO/build/plugin" >&2
 # The tile build's Makefile. Link order: the worker loop and the stage code
 # first, cold code last, so the hot code shares the 4 KB I-cache without
 # overlapping itself (M2 P1).
-cat > "$OUT/tile/Makefile" <<MK
+cat > "$TILE/Makefile" <<MK
 BENCH_DEFS = -DKOIBL_STATS -D__KOIBL_DEVICE__ -fstack-usage ${FP[*]} ${DEFS[*]:-} ${FLAGS[*]:-}
 OBJECT_FILES = koibl_worker.o $NAME.koibl.dev.o koibl_main.o koibl_bridge.o
 include $REPO/bench/manycore/common/bench.mk
@@ -71,7 +93,7 @@ MAKEVARS=(IGNORE_CADENV=1 RISCV_BIN_DIR="$BIN" BSG_MANYCORE_DIR="$IMP/bsg_manyco
           bsg_tiles_X="$TX" bsg_tiles_Y="$TY")
 
 # 1. The plugin pass, with the tile build's own flags (minus GCC-only ones).
-OPTS="$(make -s -C "$OUT/tile" print-opts "${MAKEVARS[@]}" 2>/dev/null | grep -v '^CAD\|^Dimensions\|^Machine' | tail -1)"
+OPTS="$(make -s -C "$TILE" print-opts "${MAKEVARS[@]}" 2>/dev/null | grep -v '^CAD\|^Dimensions\|^Machine' | tail -1)"
 CLANG_OPTS=()
 for o in $OPTS; do
     case "$o" in
@@ -86,8 +108,9 @@ run "$LLVM/bin/clang" --target=riscv32-unknown-elf -march=rv32imaf -mabi=ilp32f 
     -fplugin="$REPO/build/plugin/koibl-plugin.so" -Xclang -plugin -Xclang koibl \
     -Xclang -plugin-arg-koibl -Xclang dev="$OUT/$NAME.koibl.dev.c" \
     -Xclang -plugin-arg-koibl -Xclang host="$OUT/$NAME.koibl.host.c" \
-    -Xclang -plugin-arg-koibl -Xclang callgraph="$OUT/$NAME.callgraph" "$SRC"
+    -Xclang -plugin-arg-koibl -Xclang callgraph="$CALLGRAPH" "$SRC"
 stamp plugin
+if ((EMIT)); then echo "$OUT"; exit 0; fi
 
 # --hb: a bsg_replicant example directory (milestone4.md 4.1). Host: the
 # program's main becomes koibl__user_main, and koibl.h's cuda-lite platform
@@ -178,7 +201,8 @@ stamp blackparrot
 # one-thread scheduler.
 if ((X86)); then
     rm -f "$OUT/$NAME.x86"
-    run cc -O2 -g "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} ${DEFS[@]+"${DEFS[@]}"} -I"$REPO/koibl" \
+    # shellcheck disable=SC2086
+    run ${KOIBLCC_CC:-cc} -O2 -g "${FP[@]}" ${FLAGS[@]+"${FLAGS[@]}"} ${DEFS[@]+"${DEFS[@]}"} -I"$REPO/koibl" \
         -o "$OUT/$NAME.x86" "$OUT/$NAME.koibl.host.c" "$REPO"/koibl/koibl.c -lm -pthread
     stamp x86
 fi

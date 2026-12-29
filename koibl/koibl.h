@@ -31,8 +31,8 @@
  * Platforms (chosen from the target; koiblcc defines KOIBL_PLATFORM_HB):
  *   tiles                RV32 (__riscv_xlen == 32): the worker loop, the
  *                        blocking stages' coroutines, the tiles' main
- *   KOIBL_PLATFORM_BP     RV64: BlackParrot drives the board's tiles
- *   KOIBL_PLATFORM_X86    x86-64 or AArch64: koibl_run is the CPU runtime
+ *   KOIBL_PLATFORM_BP     RV64, bare metal: BlackParrot drives the board's tiles
+ *   KOIBL_PLATFORM_CPU    any other host (x86-64, AArch64, ...): koibl_run is the CPU runtime
  *                        (the tiles' worker loop and queues on threads),
  *                        koibl_run_host one thread
  *   KOIBL_PLATFORM_HB     x86 over cuda-lite: several cells in simulation
@@ -65,18 +65,23 @@
 #if defined(__riscv_xlen) && __riscv_xlen == 32
 #  define KOIBL__TILE 1
 #elif defined(KOIBL_PLATFORM_HB)
-#elif defined(__riscv_xlen) && __riscv_xlen == 64
+#elif defined(__riscv_xlen) && __riscv_xlen == 64 && !defined(__linux__)
 #  ifndef KOIBL_PLATFORM_BP
-#    define KOIBL_PLATFORM_BP 1
+#    define KOIBL_PLATFORM_BP 1    // BlackParrot, bare metal
 #  endif
-#elif defined(__x86_64__) || defined(__aarch64__)
-#  ifndef KOIBL_PLATFORM_X86
-#    define KOIBL_PLATFORM_X86 1
+#else
+#  ifndef KOIBL_PLATFORM_CPU
+#    define KOIBL_PLATFORM_CPU 1   // any other host: x86-64, aarch64, macOS, RISC-V Linux, ...
 #  endif
 #endif
-// x86's runtime runs the tiles' queues on threads (the CPU runtime): their
-// primitives become compiler atomics (KOIBL_CPU, below)
-#if defined(KOIBL_IMPLEMENTATION) && defined(KOIBL_PLATFORM_X86)
+// A hosted platform (an OS with threads): the CPU runtime, and cuda-lite's
+// x86 host (KOIBL_PLATFORM_HB).
+#if !defined(KOIBL__TILE) && !defined(KOIBL_PLATFORM_BP)
+#  define KOIBL__HOSTED 1
+#endif
+// The CPU runtime runs the tiles' queues on threads: their primitives
+// become compiler atomics (KOIBL_CPU, below)
+#if defined(KOIBL_IMPLEMENTATION) && defined(KOIBL_PLATFORM_CPU)
 #  ifndef _GNU_SOURCE
 #    define _GNU_SOURCE 1          // pthread_timedjoin_np
 #  endif
@@ -97,8 +102,8 @@
 #define __stage__  __attribute__((annotate("koibl_stage")))
 #define __host__   __attribute__((annotate("koibl_host")))
 #define __device__ __attribute__((annotate("koibl_device")))
-#elif defined(__x86_64__) || defined(__aarch64__)
-// x86: koibl_run's CPU runtime runs each worker on its own thread, so a
+#elif defined(KOIBL__HOSTED)
+// A host: koibl_run's CPU runtime runs each worker on its own thread, so a
 // __device__ global (one copy per tile on the board) is one per thread.
 #define __stage__
 #define __host__
@@ -750,7 +755,7 @@ void koibl_yield_on(const volatile int32_t *word, int32_t seen);
 #if defined(KOIBL__TILE)
 static inline int32_t koibl_atomic_add(volatile int32_t *p, int32_t v) { return koibl_amoadd((volatile int *)p, v); }
 static inline void koibl_mem_fence(void) { koibl_fence(); }
-#elif defined(__x86_64__) || defined(__aarch64__)
+#elif defined(KOIBL__HOSTED)
 static inline int32_t koibl_atomic_add(volatile int32_t *p, int32_t v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
 static inline void koibl_mem_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 #else
@@ -2317,7 +2322,7 @@ void koibl_close(koibl_io *io, int o) {
 // The running blocking stage's State and koibl_io, per thread (the CPU
 // runtime). Read through a call: a stage that waited may go on on another
 // thread.
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(KOIBL__HOSTED)
 static _Thread_local void *cur_state;
 static _Thread_local koibl_io *cur_io;
 __attribute__((noinline)) void *koibl_state(void) { return cur_state; }
@@ -2991,91 +2996,102 @@ koibl_io *koibl__start_host(koibl_graph *g, int bulk) {
  * Host: coroutines for blocking stages (milestone6.md)
  * ================================================================ */
 // A blocking stage run on a host (koibl_run_host, the CPU runtime) is a
-// coroutine on a host stack of its own. x86 uses ucontext; BlackParrot
-// (RV64, lp64d) saves the callee-saved registers itself, as the tiles do.
+// coroutine on a host stack of its own, switched by minicoro
+// (dependencies/minicoro): its own assembly on x86-64, aarch64, ARM,
+// RISC-V (BlackParrot, RV64 lp64d) and others, ucontext or fibers
+// elsewhere. Its functions are static here (MCO_API), so a program can use
+// its own copy of minicoro. minicoro keeps no thread-local state across a
+// switch, so a coroutine resumed on another thread (the CPU runtime) goes
+// on correctly; koibl's own code reads the current coroutine through
+// co_current(), a call, for the same reason.
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__x86_64__)
-#define HOST_STACK (1u << 20)
-#else
+#if defined(KOIBL_PLATFORM_BP)
 #define HOST_STACK (32u << 10)      // BlackParrot: from a static pool (its malloc heap is small)
 #define POOL_STACKS 16
-static char pool[POOL_STACKS][HOST_STACK] __attribute__((aligned(16)));
+#define POOL_BYTES (HOST_STACK + (4u << 10))    // the stack, and minicoro's context and storage
+#define MCO_NO_MULTITHREAD          // one thread, and no thread pointer set up
+#else
+#define HOST_STACK (1u << 20)
 #endif
 
-#if defined(__x86_64__)
-#include <ucontext.h>
-typedef struct { ucontext_t co, caller; } deep_ctx;
-#elif defined(__riscv) && __riscv_xlen == 64
-// ra, sp, s0-s11 (14 x 8 bytes), then fs0-fs11 (12 x 8 bytes)
-typedef struct { uint64_t co[26], caller[26]; } deep_ctx;
-#else
-#error "koibl.h: blocking stages have no context switch for this host"
-#endif
+#define MCO_API static
+#define MINICORO_IMPL
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../dependencies/minicoro/minicoro.h"
+#pragma GCC diagnostic pop
 
 #ifdef POOL_STACKS
+static char pool[POOL_STACKS][POOL_BYTES] __attribute__((aligned(16)));
 static char pool_used[POOL_STACKS];
-static char *pool_get(void) {
+static void *pool_alloc(size_t size, void *data) {
+    (void)data;
+    if (size > POOL_BYTES) return NULL;
     for (int i = 0; i < POOL_STACKS; i++)
-        if (!pool_used[i]) { pool_used[i] = 1; return pool[i]; }
+        if (!pool_used[i]) { pool_used[i] = 1; memset(pool[i], 0, size); return pool[i]; }
     return NULL;
 }
-static void pool_put(char *p) { pool_used[(p - pool[0]) / HOST_STACK] = 0; }
+static void pool_free(void *p, size_t size, void *data) {
+    (void)size; (void)data;
+    pool_used[((char *)p - pool[0]) / POOL_BYTES] = 0;
+}
 #endif
 
 // Host coroutines: a blocking stage's life in a host run. koibl__co_resume
 // runs it until koibl__co_suspend or its end; the next koibl__co_resume goes
 // on from there, on whichever thread calls it (the CPU runtime).
 struct koibl__co {
-    deep_ctx ctx;
-    char *stack;
+    mco_coro *m;
     void (*fn)(void *);
     void *arg;                  // a blocking stage: its koibl_stage
-    int finished;
 };
 
-#if defined(__x86_64__)
-static __thread struct koibl__co *co_cur;
-static __attribute__((noinline)) struct koibl__co *co_current(void) { return co_cur; }
+static __attribute__((noinline)) struct koibl__co *co_current(void) {
+    mco_coro *m = mco_running();
+    return m ? (struct koibl__co *)mco_get_user_data(m) : NULL;
+}
 
-static void co_trampoline(void) {
-    struct koibl__co *c = co_current();
+static void co_entry(mco_coro *m) {
+    struct koibl__co *c = (struct koibl__co *)mco_get_user_data(m);
     c->fn(c->arg);
-    c = co_current();           // it may have gone on on another thread
-    c->finished = 1;
-    swapcontext(&c->ctx.co, &c->ctx.caller);
+}
+
+static void co_fail(const char *what) {
+    koibl__puts("koibl: ");
+    koibl__puts(what);
+    koibl__puts("\n");
+    koibl__abort();
 }
 
 struct koibl__co *koibl__co_new(void (*fn)(void *), void *arg) {
     struct koibl__co *c = calloc(1, sizeof *c);
-    if (c) c->stack = malloc(HOST_STACK);
-    if (!c || !c->stack) { koibl__puts("koibl: no memory for a stage's stack\n"); koibl__abort(); }
+    if (!c) co_fail("no memory for a stage's coroutine");
     c->fn = fn;
     c->arg = arg;
-    getcontext(&c->ctx.co);
-    c->ctx.co.uc_stack.ss_sp = c->stack;
-    c->ctx.co.uc_stack.ss_size = HOST_STACK;
-    c->ctx.co.uc_link = NULL;
-    makecontext(&c->ctx.co, co_trampoline, 0);
+    mco_desc desc = mco_desc_init(co_entry, HOST_STACK);
+    desc.user_data = c;
+#ifdef POOL_STACKS
+    desc.alloc_cb = pool_alloc;
+    desc.dealloc_cb = pool_free;
+#endif
+    if (mco_create(&c->m, &desc) != MCO_SUCCESS) co_fail("no memory for a stage's stack");
     return c;
 }
 
 int koibl__co_resume(struct koibl__co *c) {
-    struct koibl__co *prev = co_cur;
-    co_cur = c;
-    swapcontext(&c->ctx.caller, &c->ctx.co);
-    co_cur = prev;
-    return !c->finished;
+    if (mco_resume(c->m) != MCO_SUCCESS) co_fail("a stage's coroutine could not be resumed");
+    return mco_status(c->m) != MCO_DEAD;
 }
 
 void koibl__co_suspend(void) {
     struct koibl__co *c = co_current();
-    swapcontext(&c->ctx.co, &c->ctx.caller);
+    if (mco_yield(c->m) != MCO_SUCCESS) co_fail("a stage's coroutine could not suspend (stack overflow?)");
 }
 
 void koibl__co_free(struct koibl__co *c) {
-    free(c->stack);
+    mco_destroy(c->m);
     free(c);
 }
 
@@ -3096,83 +3112,6 @@ void koibl_yield(void) {
     if (!co_current()) { koibl__puts("koibl_yield: not in a blocking stage\n"); koibl__abort(); }
     co_yield();                                 // run me again later
 }
-
-#else  // RV64
-
-// koibl__swap(save, load): saves the callee-saved state into save, loads it
-// from load, and returns into load's ra (with a0 = the a1 it was given there
-// is not needed: both sides return through their own calls).
-void koibl__swap(uint64_t *save, const uint64_t *load);
-__asm__(".text\n.globl koibl__swap\n.type koibl__swap, @function\nkoibl__swap:\n"
-        "    sd ra, 0(a0)\n    sd sp, 8(a0)\n"
-        "    sd s0, 16(a0)\n  sd s1, 24(a0)\n  sd s2, 32(a0)\n  sd s3, 40(a0)\n"
-        "    sd s4, 48(a0)\n  sd s5, 56(a0)\n  sd s6, 64(a0)\n  sd s7, 72(a0)\n"
-        "    sd s8, 80(a0)\n  sd s9, 88(a0)\n  sd s10, 96(a0)\n sd s11, 104(a0)\n"
-        "    fsd fs0, 112(a0)\n fsd fs1, 120(a0)\n fsd fs2, 128(a0)\n fsd fs3, 136(a0)\n"
-        "    fsd fs4, 144(a0)\n fsd fs5, 152(a0)\n fsd fs6, 160(a0)\n fsd fs7, 168(a0)\n"
-        "    fsd fs8, 176(a0)\n fsd fs9, 184(a0)\n fsd fs10, 192(a0)\n fsd fs11, 200(a0)\n"
-        "    ld ra, 0(a1)\n    ld sp, 8(a1)\n"
-        "    ld s0, 16(a1)\n  ld s1, 24(a1)\n  ld s2, 32(a1)\n  ld s3, 40(a1)\n"
-        "    ld s4, 48(a1)\n  ld s5, 56(a1)\n  ld s6, 64(a1)\n  ld s7, 72(a1)\n"
-        "    ld s8, 80(a1)\n  ld s9, 88(a1)\n  ld s10, 96(a1)\n ld s11, 104(a1)\n"
-        "    fld fs0, 112(a1)\n fld fs1, 120(a1)\n fld fs2, 128(a1)\n fld fs3, 136(a1)\n"
-        "    fld fs4, 144(a1)\n fld fs5, 152(a1)\n fld fs6, 160(a1)\n fld fs7, 168(a1)\n"
-        "    fld fs8, 176(a1)\n fld fs9, 184(a1)\n fld fs10, 192(a1)\n fld fs11, 200(a1)\n"
-        "    ret\n.size koibl__swap, .-koibl__swap\n");
-
-static struct koibl__co *co_cur;
-static struct koibl__co *co_current(void) { return co_cur; }
-
-static void co_trampoline(void) {
-    co_cur->fn(co_cur->arg);
-    co_cur->finished = 1;
-    koibl__swap(co_cur->ctx.co, co_cur->ctx.caller);
-}
-
-struct koibl__co *koibl__co_new(void (*fn)(void *), void *arg) {
-    struct koibl__co *c = calloc(1, sizeof *c);
-    if (c) c->stack = pool_get();
-    if (!c || !c->stack) { koibl__puts("koibl: no memory for a stage's stack\n"); koibl__abort(); }
-    c->fn = fn;
-    c->arg = arg;
-    c->ctx.co[0] = (uint64_t)(uintptr_t)co_trampoline;                       // ra
-    c->ctx.co[1] = ((uint64_t)(uintptr_t)(c->stack + HOST_STACK)) & ~15ull;   // sp
-    return c;
-}
-
-int koibl__co_resume(struct koibl__co *c) {
-    struct koibl__co *prev = co_cur;
-    co_cur = c;
-    koibl__swap(c->ctx.caller, c->ctx.co);
-    co_cur = prev;
-    return !c->finished;
-}
-
-void koibl__co_suspend(void) { koibl__swap(co_cur->ctx.co, co_cur->ctx.caller); }
-
-void koibl__co_free(struct koibl__co *c) {
-    pool_put(c->stack);
-    free(c);
-}
-
-static void co_yield_why(int why) {
-    ((koibl_stage *)co_cur->arg)->co_io.wait = why;
-    koibl__co_suspend();
-}
-static void co_yield(void) { co_yield_why(1); }
-
-void koibl_yield_on(const volatile int32_t *word, int32_t seen) {
-    if (!co_cur) { koibl__puts("koibl_yield_on: not in a blocking stage\n"); koibl__abort(); }
-    koibl_io *io = &((koibl_stage *)co_cur->arg)->co_io;
-    io->watch = word; io->seen = seen;
-    co_yield_why(KOIBL__WAIT_WORD);
-}
-
-void koibl_yield(void) {
-    if (!co_cur) { koibl__puts("koibl_yield: not in a blocking stage\n"); koibl__abort(); }
-    co_yield();                                 // run me again later
-}
-#endif
 
 #if defined(KOIBL_PLATFORM_BP)
 /* ================================================================
@@ -3458,9 +3397,9 @@ void koibl_exit(int code) {
     bp_finish(code ? 1 : 0);
 }
 
-#elif defined(KOIBL_PLATFORM_X86)
+#elif defined(KOIBL_PLATFORM_CPU)
 /* ================================================================
- * x86: buffers, printing, and koibl_run (milestone3.md 3.2)
+ * The CPU runtime's platform: buffers, printing, and koibl_run (milestone3.md 3.2)
  * ================================================================ */
 // koibl's host runtime on x86 (docs/planning/milestone3.md 3.2): a koibl
 // program built natively runs on the workstation, so stage code can be
