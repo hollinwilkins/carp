@@ -784,8 +784,18 @@ __host__ koibl_queue *koibl_queue_new(koibl_graph *g, int cap);
 __host__ koibl_stage *koibl_stage_new_(koibl_graph *g, koibl_any_fn fn, const void *state, uint32_t bytes);
 // variadic so a compound literal State, (T){ a, b }, can be passed directly
 #define koibl_stage_new(g, fn, ...) koibl_stage_new_((g), (koibl_any_fn)(fn), __VA_ARGS__)
-__host__ void koibl_input(koibl_stage *s, koibl_queue *q);
-__host__ void koibl_output(koibl_stage *s, koibl_queue *q, int bound);
+// Wiring, before the run: koibl_consume makes s a consumer of q (its next
+// input, numbered from 0 for koibl_pop*), koibl_produce a producer (its next
+// output, for koibl_emit*). `bound` sizes the stage's buffer for that
+// output: emits go to it (bound words, in tile memory), and before a step
+// the worker reserves bound slots on q for them, so the commit that copies
+// them to q can't find it full. A full buffer commits and reserves again
+// (koibl__emit_wait), so a stage may emit any number of words, but one
+// record (koibl_emit_n) must fit in bound. A stage's bounds add up to at
+// most KOIBL_BUF_WORDS (128). Consumers of one queue split its records; it
+// ends when every producer has closed it or returned.
+__host__ void koibl_consume(koibl_stage *s, koibl_queue *q);
+__host__ void koibl_produce(koibl_stage *s, koibl_queue *q, int bound);
 __host__ void koibl_batch(koibl_stage *s, int n);
 // Cells (milestone4.md 4.2): 1 on the board and x86, where placement is ignored.
 __host__ int koibl_cells(void);
@@ -794,7 +804,7 @@ __host__ koibl_dptr koibl_alloc_in(int cell, uint32_t bytes);     // in that cel
 __host__ koibl_run_stats koibl_run(koibl_graph *g, koibl_run_opts opts);
 __host__ koibl_run_stats koibl_run_host(koibl_graph *g);
 // The host as a stage (milestone7.md): koibl_host_stage gives the host its
-// place in g; koibl_output and koibl_input connect it to the queues it feeds
+// place in g; koibl_produce and koibl_consume connect it to the queues it feeds
 // and reads. koibl_start launches g and returns the host's koibl_io, on which
 // the host calls koibl_emit, koibl_emit_n, koibl_pop, koibl_try_pop, koibl_pop_n,
 // koibl_pop_any, koibl_room and koibl_close as a stage would. Each host emit
@@ -2049,13 +2059,13 @@ koibl_coro koibl__coro_plan(int kind) {
     return (koibl_coro){ .mode = KOIBL_CORO_DRAM_MODE, .bytes = need };
 }
 
-void koibl_input(koibl_stage *s, koibl_queue *q) {
+void koibl_consume(koibl_stage *s, koibl_queue *q) {
     if (s->n_in == KOIBL_STAGE_IO) { koibl__fail(s->g, "too many inputs"); return; }
     s->in[s->n_in++] = q;
     q->consumers++;
 }
 
-void koibl_output(koibl_stage *s, koibl_queue *q, int bound) {
+void koibl_produce(koibl_stage *s, koibl_queue *q, int bound) {
     if (s->n_out == KOIBL_STAGE_IO) { koibl__fail(s->g, "too many outputs"); return; }
     s->out[s->n_out] = q;
     s->bound[s->n_out++] = bound;

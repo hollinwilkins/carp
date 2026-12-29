@@ -42,23 +42,23 @@ int main(int argc, char **argv) {
         koibl_queue *q_bin[G1_SINKS];
         for (int k = 0; k < G1_SINKS; k++) q_bin[k] = koibl_queue_new(g, bulk ? 32768 : 64);
         koibl_stage *src = koibl_stage_new(g, k_src, &(g1_src){ 0, N_IDS }, sizeof(g1_src));
-        koibl_output(src, q_src, 16);
+        koibl_produce(src, q_src, 16);
         for (int e = 0; e < 2; e++) {
             koibl_stage *ex = koibl_stage_new(g, k_exp, &(g1_exp){ .npend = 0 }, sizeof(g1_exp));
-            koibl_input(ex, q_src);
-            koibl_output(ex, q_exp, 16);
+            koibl_consume(ex, q_src);
+            koibl_produce(ex, q_exp, 16);
             koibl_batch(ex, 4);
         }
         for (int b = 0; b < 2; b++) {
             koibl_stage *bin = koibl_stage_new(g, k_bin, NULL, 0);
-            koibl_input(bin, q_exp);
-            for (int k = 0; k < G1_SINKS; k++) koibl_output(bin, q_bin[k], G1_BIN_POP);
+            koibl_consume(bin, q_exp);
+            for (int k = 0; k < G1_SINKS; k++) koibl_produce(bin, q_bin[k], G1_BIN_POP);
             koibl_batch(bin, G1_BIN_POP);
         }
         koibl_stage *acc[G1_SINKS];
         for (int k = 0; k < G1_SINKS; k++) {
             acc[k] = koibl_stage_new(g, k_acc, &(g1_acc){ 0 }, sizeof(g1_acc));
-            koibl_input(acc[k], q_bin[k]);
+            koibl_consume(acc[k], q_bin[k]);
             koibl_batch(acc[k], 16);
         }
         koibl_run_stats st = koibl_run(g, (koibl_run_opts){ .workers = w, .bulk = bulk });

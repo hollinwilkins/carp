@@ -22,8 +22,8 @@ Until M6 a run is a batch. The host writes every input to device memory, `koibl_
 
 ```c
 koibl_stage *host = koibl_host_stage(g);
-koibl_output(host, jobs, 16);           // the host feeds jobs
-koibl_input(host, results);             // and reads results
+koibl_produce(host, jobs, 16);          // the host feeds jobs
+koibl_consume(host, results);           // and reads results
 ...
 koibl_io *io = koibl_start(g, opts);
 koibl_emit_n(io, 0, job, n);
@@ -60,7 +60,7 @@ Done when:
 
 ### 4.1 The host stage
 
-- `koibl_host_stage(g)` returns a stage kept *outside* the graph's stage array, in `g->host`. `koibl_input` and `koibl_output` work on it as on any stage. Its queues count it as their producer or consumer, so `koibl__check`'s "every queue has a producer and a consumer" holds.
+- `koibl_host_stage(g)` returns a stage kept *outside* the graph's stage array, in `g->host`. `koibl_consume` and `koibl_produce` work on it as on any stage. Its queues count it as their producer or consumer, so `koibl__check`'s "every queue has a producer and a consumer" holds.
 - Because it isn't in the array:
   - the cycle check never sees it: host → A → host is allowed (R17, forward progress);
   - no runtime schedules it;

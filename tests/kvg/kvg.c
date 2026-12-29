@@ -369,7 +369,7 @@ static int run(const config *c, int print_png) {
                       .temp_cap = TEMP_BYTES, .alphas_cap = ALPHA_WORDS, .strips_cap = STRIPS_N,
                       .k = (uint32_t)k, .F = (uint32_t)F, .bound = (uint32_t)bound, .lines_path = ~0u };
         ds[k] = koibl_stage_new(g, kvg_draw, &st, sizeof st);
-        for (int f = 0; f < F; f++) koibl_output(ds[k], q[k][f], bound);
+        for (int f = 0; f < F; f++) koibl_produce(ds[k], q[k][f], bound);
     }
     for (int f = 0; f < F; f++) {
         const int c = fine_cell(f);
@@ -377,7 +377,7 @@ static int run(const config *c, int print_png) {
                       .f = (uint32_t)f, .F = (uint32_t)F };
         fs[f] = koibl_stage_new(g, kvg_fine, &st, sizeof st);
         koibl_place(fs[f], c);
-        for (int k = 0; k < D; k++) koibl_input(fs[f], q[k][f]);
+        for (int k = 0; k < D; k++) koibl_consume(fs[f], q[k][f]);
     }
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = c->workers, .bulk = c->bulk });
 

@@ -213,13 +213,13 @@ static int run_scan(int workers) {
     koibl_queue *qv = koibl_queue_new(g, 64), *qp = koibl_queue_new(g, 64);
     for (int k = 0; k < NP; k++) {
         koibl_stage *s = koibl_stage_new(g, s_prod, &(prod_t){ .counter = counter, .join = join, .n = N_TICKETS }, sizeof(prod_t));
-        koibl_output(s, qv, 3);
+        koibl_produce(s, qv, 3);
     }
     koibl_stage *sc = koibl_stage_new(g, s_scan, &(scan_t){ .join = join, .n = N_TICKETS }, sizeof(scan_t));
-    koibl_input(sc, qv);
-    koibl_output(sc, qp, 24);
+    koibl_consume(sc, qv);
+    koibl_produce(sc, qp, 24);
     koibl_stage *ck = koibl_stage_new(g, s_check, &(check_t){ .n = N_TICKETS, .acc_a = 1u }, sizeof(check_t));
-    koibl_input(ck, qp);
+    koibl_consume(ck, qp);
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = workers });
     scan_t s; check_t c;
     koibl_state_read(sc, &s, sizeof s);
@@ -248,13 +248,13 @@ static int run_concat(int workers) {
     for (int k = 0; k < NP; k++) {
         koibl_stage *s = cps[k] = koibl_stage_new(g, c_prod, &(cprod_t){ .counter = counter, .pool = pool, .join = join, .n = N_TICKETS },
                                        sizeof(cprod_t));
-        koibl_output(s, qd, 4);
+        koibl_produce(s, qd, 4);
     }
     koibl_stage *ro = koibl_stage_new(g, c_reorder, &(reorder_t){ .pool = pool, .join = join, .n = N_TICKETS }, sizeof(reorder_t));
-    koibl_input(ro, qd);
-    koibl_output(ro, qw, 32);
+    koibl_consume(ro, qd);
+    koibl_produce(ro, qw, 32);
     koibl_stage *ck = koibl_stage_new(g, c_check, &(ccheck_t){ .n = N_TICKETS }, sizeof(ccheck_t));
-    koibl_input(ck, qw);
+    koibl_consume(ck, qw);
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = workers });
     reorder_t r; ccheck_t c;
     koibl_state_read(ro, &r, sizeof r);

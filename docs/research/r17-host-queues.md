@@ -8,7 +8,7 @@
 - On the API: "Can we reuse koibl_io, koibl_emit, koibl_pop, koibl_close for the queue operations, and just define them differently on host/device?" Yes: the host is a stage, `koibl_close` works in stages too, and host coroutines, if needed, use minicoro.h (*from user*).
 
 **Answer:**
-- **The host is a stage of the graph.** `koibl_host_stage(g)` gives the host a place in the graph. The usual `koibl_output` and `koibl_input` connect it to the queues it feeds and the queues it reads, up to `KOIBL_MAX_IO` of each, in any cells. To the other stages these are ordinary queues.
+- **The host is a stage of the graph.** `koibl_host_stage(g)` gives the host a place in the graph. The usual `koibl_produce` and `koibl_consume` connect it to the queues it feeds and the queues it reads, up to `KOIBL_MAX_IO` of each, in any cells. To the other stages these are ordinary queues.
 - **The host uses the stage API.** `koibl_start` launches the graph and returns the host's `koibl_io`. The host then calls `koibl_emit`, `koibl_emit_n`, `koibl_pop`, `koibl_try_pop`, `koibl_room` and `koibl_close` on it, the calls a stage makes, defined differently on the host. `koibl_wait` closes what is still open, drains and waits. `koibl_run` stays as start then wait.
 - **`koibl_close(io, o)` is new on both sides.** It closes one output early. A stage still closes the rest by returning.
 - **Stopping is end of stream.** The host closes its outputs. End of stream then flows down the graph as it does today: each stage's `koibl_pop` reports an exhausted input, the stage returns, and its outputs close. The host pops until its inputs are exhausted, and `koibl_wait` returns. A graph runs until the host closes, and the tiles need no new stop mechanism.
@@ -75,9 +75,9 @@ Example:
 
 ```c
 koibl_stage *host = koibl_host_stage(g);
-koibl_output(host, in_q, 64);             // host output 0: the host feeds in_q
-koibl_input(host, out_q);                 // host input 0: the host reads out_q
-koibl_input(work, in_q); koibl_output(work, out_q, 64);
+koibl_produce(host, in_q, 64);            // host output 0: the host feeds in_q
+koibl_consume(host, out_q);               // host input 0: the host reads out_q
+koibl_consume(work, in_q); koibl_produce(work, out_q, 64);
 
 koibl_io *io = koibl_start(g, opts);
 koibl_emit_n(io, 0, rec, n);              // one record into in_q

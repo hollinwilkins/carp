@@ -17,7 +17,7 @@
 #   tile code (bench/manycore/, tests with a bench.mk Makefile): rv32 for
 #       the vanilla core, the 2x2 machine koiblcc builds for (make
 #       print-opts, minus GCC-only options).
-#   BlackParrot code (tests/X/bp/main.c): rv64, with the mbox.h that
+#   BlackParrot code (tests/X/bp/main.c): rv64, plus bp/flags, with the mbox.h that
 #       hb-bench.sh last wrote to build/bp/X/.
 #   koibl/plugin: the pinned LLVM (LLVM, default ~/.cache/koi-deps/llvm-21.1.8).
 #   tools/kvg: host C with koivg's include paths.
@@ -70,7 +70,14 @@ foreach(d ${DIRS})
     file(GLOB SRCS CONFIGURE_DEPENDS ${d}/*.c)
     file(GLOB BP_SRCS CONFIGURE_DEPENDS ${d}/bp/*.c)
     if(BP_SRCS)
-        koibl_view(bp_${n} SOURCES ${BP_SRCS} OPTIONS ${BP_OPTIONS} SYSTEM ${BP_SYSTEM}
+        set(bp_flags)                       # bp/flags: hb-bench.sh's extra flags
+        if(EXISTS ${d}/bp/flags)
+            file(READ ${d}/bp/flags bp_flags)
+            string(STRIP "${bp_flags}" bp_flags)
+            string(REPLACE "$HB_REPO" "${R}" bp_flags "${bp_flags}")
+            separate_arguments(bp_flags)
+        endif()
+        koibl_view(bp_${n} SOURCES ${BP_SRCS} OPTIONS ${BP_OPTIONS} ${bp_flags} SYSTEM ${BP_SYSTEM}
                    INCLUDES ${d}/bp ${R}/koibl ${R}/build/bp/${n})
     endif()
     if(NOT SRCS)

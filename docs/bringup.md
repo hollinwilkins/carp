@@ -86,6 +86,10 @@ Other notes:
   the same day (user renames); the runtime's prefix went from `carp_` to
   `koibl_` with it (`koibl/koibl.h`, `koiblcc`). Log files from before the
   rename keep their `carp` names.
+- `koibl_input`/`koibl_output` became `koibl_consume`/`koibl_produce`
+  (2026-12-28, user's pick). Pub/sub names were turned down, because they
+  suggest a broadcast, but the consumers of a queue split its records. The
+  docs use the new names throughout.
 - Working copy: `~/.t3/projects/koi-blade`. The old paths
   `~/.t3/projects/carp` and `~/.t3/projects/hammerblade-bringup` are
   symlinks to it, and the second must stay:

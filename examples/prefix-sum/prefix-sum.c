@@ -67,16 +67,16 @@ int main(void) {
     koibl_graph *g = koibl_graph_new();
     koibl_queue *items = koibl_queue_new(g, 128), *tagged = koibl_queue_new(g, 128), *sums = koibl_queue_new(g, 128);
     koibl_stage *host = koibl_host_stage(g);
-    koibl_output(host, items, 2 * CHUNK);
-    koibl_input(host, sums);
+    koibl_produce(host, items, 2 * CHUNK);
+    koibl_consume(host, sums);
     for (int k = 0; k < 2; k++) {
         koibl_stage *s = koibl_stage_new(g, ps_spread, &(spread_t){ join }, sizeof(spread_t));
-        koibl_input(s, items);
-        koibl_output(s, tagged, 16);
+        koibl_consume(s, items);
+        koibl_produce(s, tagged, 16);
     }
     koibl_stage *scan = koibl_stage_new(g, ps_scan, &(scan_t){ join, 0 }, sizeof(scan_t));
-    koibl_input(scan, tagged);
-    koibl_output(scan, sums, 16);
+    koibl_consume(scan, tagged);
+    koibl_produce(scan, sums, 16);
 
     koibl_io *io = koibl_start(g, (koibl_run_opts){ .workers = 4 });
     static uint32_t v[N];

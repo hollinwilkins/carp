@@ -872,10 +872,10 @@ static int run(const config *c, int print_png) {
             oq[f] = koibl_queue_new(g, STREAM_CAP);
             order_t st = { .pool = d_pool[f], .join = d_join[f], .units = d_groups, .n_groups = n_groups };
             os[f] = koibl_stage_new(g, kvg_order, &st, sizeof st);
-            koibl_input(os[f], q[0][f]);
+            koibl_consume(os[f], q[0][f]);
             // whole records; a queue that crosses cells carries at most
             // KOIBL_BRIDGE_MAX_BATCH words a step
-            koibl_output(os[f], oq[f], band_cell(f) != 0 ? 9 * REC : 18 * REC);
+            koibl_produce(os[f], oq[f], band_cell(f) != 0 ? 9 * REC : 18 * REC);
         }
     } else {
         for (int k = 0; k < G; k++)
@@ -888,7 +888,7 @@ static int run(const config *c, int print_png) {
                       .counter = d_counter, .group_start = d_groups, .n_groups = n_groups };
         for (int f = 0; f < F; f++) { st.pool[f] = d_pool[f]; st.join[f] = d_join[f]; st.chunk[f] = -1; }
         gs[k] = koibl_stage_new(g, kvg_geom, &st, sizeof st);
-        for (int f = 0; f < F; f++) koibl_output(gs[k], q[KVG2_ORDER ? 0 : k][f], bound);
+        for (int f = 0; f < F; f++) koibl_produce(gs[k], q[KVG2_ORDER ? 0 : k][f], bound);
     }
     for (int f = 0; f < F; f++) {
         const int c = band_cell(f);
@@ -898,8 +898,8 @@ static int run(const config *c, int print_png) {
                       .f = (uint32_t)f, .F = (uint32_t)F };
         bs[f] = koibl_stage_new(g, kvg_band, &st, sizeof st);
         koibl_place(bs[f], c);
-        if (KVG2_ORDER) koibl_input(bs[f], oq[f]);
-        else for (int k = 0; k < G; k++) koibl_input(bs[f], q[k][f]);
+        if (KVG2_ORDER) koibl_consume(bs[f], oq[f]);
+        else for (int k = 0; k < G; k++) koibl_consume(bs[f], q[k][f]);
     }
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = c->workers, .bulk = c->bulk });
 

@@ -122,8 +122,8 @@ int main(void) {                                         // BlackParrot
     koibl_graph *g = koibl_graph_new();
     koibl_queue *q = koibl_queue_new(g, 64);               // capacity in items
     koibl_stage *src = koibl_stage_new(g, src_step, &(src_t){0, 4096}, sizeof(src_t));
-    koibl_output(src, q, 16);                             // at most 16 items per step
-    ...                                                  // more stages, koibl_input(...)
+    koibl_produce(src, q, 16);                            // at most 16 items per step
+    ...                                                // more stages, koibl_consume(...)
     koibl_run_stats st = koibl_run(g, (koibl_run_opts){ .workers = 4 });
     koibl_state_read(acc, &result, sizeof result);        // final State back from DRAM
 }
@@ -134,7 +134,7 @@ int main(void) {                                         // BlackParrot
 | `koibl_graph_new()` | An empty graph in BlackParrot's memory |
 | `koibl_queue_new(g, cap)` | A bounded queue of `cap` 32-bit items. Producer count is filled in from the connections. |
 | `koibl_stage_new(g, fn, state, bytes)` | A stage running `fn` with a copy of `state` as its State |
-| `koibl_input(s, q)`, `koibl_output(s, q, bound)` | Connect; `bound` is the most items one step may emit (R4's reserve rule) |
+| `koibl_consume(s, q)`, `koibl_produce(s, q, bound)` | Connect; `bound` is the most items one step may emit (R4's reserve rule) |
 | `koibl_batch(s, n)` | Prefer running `s` when `n` input items are ready ([milestone1.md 4.4](milestone1.md#44-which-stage-a-worker-picks)) |
 | `koibl_run(g, opts)` | Run to completion on `opts.workers` tiles (1–4), streaming or `opts.bulk`; returns cycles and queue high-water marks |
 | `koibl_run_host(g)` | The same graph on BlackParrot alone (P4) |
@@ -163,7 +163,7 @@ The overview lists queues, reserve/commit, yield, spill and resident tiles as pa
 
 | Item | In M2 | Why |
 |---|---|---|
-| Queues, reserve/commit | Yes: `koibl_output`'s bound is the reserve, and commit is M1's | — |
+| Queues, reserve/commit | Yes: `koibl_produce`'s bound is the reserve, and commit is M1's | — |
 | Resident tiles | Yes: `opts.workers`; with 1 worker G1 has 9 stages on 1 tile | Required (*from user*) |
 | Yield | As M1: a step returns `KOIBL_CONTINUE` and keeps its place in its State. No `koibl_yield()` inside a step. | `koibl_yield()` lowering is M4 (*from user*) |
 | Spill | Not in M2. All queues are in DRAM, so a queue never needs to spill. Queues small enough to stay in the vcaches (G1 streaming: under 1 KB each) never reach DRAM, which is "on chip when possible" at vcache level. | Tile-memory queues with DRAM spill come with M3's sort/join stages, which need them (M1-Q2) |
