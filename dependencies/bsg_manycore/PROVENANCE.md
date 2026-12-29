@@ -17,6 +17,13 @@ zynq-parrot checkout (docs/planning/milestone8.md).
   dependency output lists for every koiblcc tile compile (koibl.c's three
   parts, a program's dev.c, the library, crt.S); `bsg_printf.c` isn't
   linked, since nothing in koibl calls it.
+- Added for cuda-lite kernels (koiblcc --cuda, docs/planning/milestone9.md),
+  same commit, also verbatim: `software/spmd/bsg_cuda_lite_runtime/main/main.c`
+  and from `software/bsg_manycore_lib/`: `bsg_cuda_lite_barrier.c`,
+  `bsg_cuda_lite_barrier.h`, `bsg_cuda_lite_runtime.h`,
+  `bsg_barrier_amoadd.S`, `bsg_barrier_amoadd.h`, `bsg_hw_barrier.h`,
+  `bsg_tile_group_barrier.h` (the files bsg_replicant's
+  `examples/cuda/riscv.mk` builds into a kernel, but for `bsg_printf.c`).
 - The first commit of this folder is the verbatim copy. Changes since: none.
 - Not copied: the linker-script generator
   (`software/py/bsg_manycore_link_gen.py`). koiblcc's script,
