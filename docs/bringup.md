@@ -1725,3 +1725,24 @@ platform."
   vcaches on one wormhole link shared an id, and with it a DRAM window
   ({cache_id, addr} + dram_base). On 2×2 each link has one vcache, so it
   never shows. Patch 0006 uses `$clog2`.
+
+#### B35. One program, two backends (M12, 2026-12-29)
+
+- **koibl_api.** A hosted build with `KOIBL_PLATFORM_HB` has the CPU and
+  HammerBlade backends; the public calls go through the current api's ops
+  table. `KOIBL_BACKEND=cpu|hb` picks one with no fallback. The default is
+  hb if the device opens, else cpu. On the board the dispatch costs nothing
+  measurable: yield 1,540,303 → 1,540,089 cycles, g1 and switch identical
+  (milestone12.md 5).
+- **One binary, both ways.** `scripts/hb-arm.sh compare PROG` runs the
+  ARM binary with `KOIBL_BACKEND=hb`, then `=cpu`; `HB_ENV` passes other
+  variables. All ten programs pass both ways on both bitstreams. The A53's
+  four threads beat the tiles at 40 MHz by 8–48× in time per unit of work.
+- **koiblcc builds `NAME.cpu` by default** (`--no-cpu` skips it). hb-arm
+  and hb-bench pass `--no-cpu`.
+- **One hb api per process.** bsg_replicant's device maps the PL and the
+  u-dma-buf once; a second hb api fails at init.
+- The 4×2 Vivado products were moved to `build/kv260/vivado-manycore-4x2/`
+  (firmware `build/kv260/fw/manycore-4x2.*`) for M13's build in the same
+  directory: manycore-example's generated collateral has no prerequisites, so
+  a machine change is ignored unless it is deleted.

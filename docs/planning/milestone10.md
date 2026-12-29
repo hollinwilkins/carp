@@ -1,6 +1,6 @@
 # Milestone 10: parallel scans and joins, benchmarked against the join
 
-Status: **planned**, after M12 (*from user*, 2026-12-29: "m12,m10,m11"; planned after M9). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **planned**, after M13: the order is M12, M13, M10, M11 (*from user*, 2026-12-29: "m12,m10,m11", then "just get m13 done after the current milestone"; planned after M9). *From user* (2026-12-29): "Don't bother with hardware simulation tests anymore, we will use the 2x2x2 FPGA when it is ready": cycle runs are on the board. Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 

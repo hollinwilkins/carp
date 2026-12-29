@@ -1,6 +1,6 @@
 # Milestone 12: one program, several backends (koibl_api)
 
-Status: **planned**, after M9; first of M12, M10, M11 (*from user*, 2026-12-29: "Reorder them to this though: m12,m10,m11"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **done** (2026-12-29). First of M12, M13, M10, M11 (*from user*, 2026-12-29: "Reorder them to this though: m12,m10,m11", then "just get m13 done after the current milestone"). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -23,7 +23,7 @@ Done when:
 - koiblcc builds the CPU program by default. With `--cuda` it also builds the kernel and a host that has both backends.
 - On the KV260, one aarch64 binary per program runs all ten board programs both ways, `KOIBL_BACKEND=cpu` (the A53's threads) and `KOIBL_BACKEND=hb` (the tiles), with matching results. This is checked on the 4×2 manycore bitstream and on the hammerblade bitstream.
 - `tests/backends` builds a graph and runs it on the CPU, then on HammerBlade, in one process, and compares the two results.
-- The x86 suite passes unchanged, and one multi-cell simulation runs through the HammerBlade backend.
+- The x86 suite passes unchanged. ~~One multi-cell simulation runs through the HammerBlade backend.~~ Dropped, *from user* (2026-12-29): "Don't bother with hardware simulation tests anymore, we will use the 2x2x2 FPGA when it is ready." Multi-cell runs move to M13's board.
 
 ## 2. Decisions this milestone starts from
 
@@ -44,11 +44,11 @@ Done when:
 
 | Phase | What | Status |
 |---|---|---|
-| P1 | `koibl_api`: options, backend enum, init/deinit (buffer and alloc), the thread-local current api, a default api made on first use; existing entry points dispatch through an ops table; the CPU backend alone | |
-| P2 | The HammerBlade backend beside the CPU one in one hosted build (`KOIBL_WITH_HB`): platform sections become backend sections; tile group and kernel path become run-time options | |
-| P3 | koiblcc: the CPU program by default (`--no-cpu` to skip); `--cuda` adds the kernel and both-backend host objects; `hb-arm.sh` builds one binary | |
-| P4 | Tests: x86; the board, each program with both backends from one binary, on both bitstreams; `tests/backends`; one multi-cell simulation | |
-| P5 | Docs: koibl.h's header, README, examples/README, overview, bringup | |
+| P1 | `koibl_api`: options, backend enum, init/deinit (buffer and alloc), the thread-local current api, a default api made on first use; existing entry points dispatch through an ops table; the CPU backend alone | Done (c8f9823) |
+| P2 | The HammerBlade backend beside the CPU one in one hosted build (`KOIBL_WITH_HB`): platform sections become backend sections; tile group and kernel path become run-time options | Done (c8f9823); one HB api at a time (§4.6) |
+| P3 | koiblcc: the CPU program by default (`--no-cpu` to skip); `--cuda` adds the kernel and both-backend host objects; `hb-arm.sh` builds one binary | Done (3c13dfa); hb-arm builds the host objects, not koiblcc (§4.6) |
+| P4 | Tests: x86; the board, each program with both backends from one binary, on both bitstreams; `tests/backends`; ~~one multi-cell simulation~~ (dropped, *from user*) | Done: x86 passes; 40 of 40 board runs (10 programs × 2 backends × 2 bitstreams); the BlackParrot flow unchanged (§5) |
+| P5 | Docs: koibl.h's header, README, examples/README, overview, bringup | Done, except README.md, which has the user's uncommitted edits (§4.6) |
 
 ## 4. Design
 
@@ -138,19 +138,47 @@ If the program chose a backend, or `KOIBL_BACKEND` named one, a failure is repor
 - `hb-board.sh` (BlackParrot) is unchanged.
 - `koibl-cpu-test.sh` builds through the default koiblcc output.
 
+### 4.6 What changed from the plan, and why
+
+- **One HB api at a time.** The HB section's globals stay static instead of moving into `impl`. bsg_replicant's device is one per process in practice: `hb_mc_device_init` maps the PL and the u-dma-buf. A second `koibl_api_init` for hb while one is open fails with `KOIBL_API_NO_BACKEND`. CPU apis are unlimited. This also answers M12-Q4: a CPU run beside an HB run is possible, but two HB runs at once are not.
+- **No separate `KOIBL_WITH_HB` switch to remember.** `KOIBL_PLATFORM_HB` now means the CPU backend plus the HB one. `KOIBL_WITH_HB` is what the sections test.
+- **koiblcc `--cuda` does not build host objects.** The ARM host needs the board's replicant headers and the cross compiler. hb-arm.sh already compiles them, and they already carry both backends. koiblcc builds `foo.cpu` by default; `--cpu` makes a failure an error.
+- **`hb-arm.sh compare PROG`** (and `HB_ENV`, e.g. `HB_ENV=KOIBL_BACKEND=cpu`) instead of `run --backend`.
+- **The HB main** takes `argv[1]` as the kernel and `argv[2]` as the test name, both optional. The kernel comes from `options.hb_kernel`, then `KOIBL_HB_KERNEL`, then `argv[1]`. `koibl_exit` in an HB program goes back to that main (setjmp), which closes the device.
+- **README.md is not updated.** It has the user's uncommitted edits; koibl.h's header and examples/README carry the new API.
+
 ## 5. Measurements
 
-To come (P4). The plan:
+All on 2026-12-29. The board logs are `logs/hb-arm-*-20261229-12*`.
 
-| What | Why |
-|---|---|
-| Cycles per program on hb, against M9 | dispatch through the ops table must cost nothing measurable (within 1%) |
-| Wall time per program, cpu (A53, 4 threads) against hb (4×2 tiles) | the first like-for-like comparison of the two backends in one binary |
-| Host binary size with and without the HB backend | the cost of carrying both |
+**Dispatch costs nothing measurable.** The same programs on the 2×2 hammerblade bitstream, with koibl.h before M12 (e795aa7) and after:
+
+| Program | Before | After |
+|---|---|---|
+| yield w=1, cycles | 1,540,303 | 1,540,089 |
+| g1_koibl stream w=4, cycles/item | 90.67 | 90.67 |
+| switch, cycles per switch | 425 | 425 |
+
+The BlackParrot flow (hammerblade bitstream, BlackParrot as host) against M8: switch 421 (421), g1 stream w=4 91.42 (91.88), prefix-sum 5,652,703 (5,667,780).
+
+**Both backends from one binary.** Every program passes on both, on both bitstreams. These are the A53's 4 threads (cpu) against the tiles (hb), in ns per unit of work. HB cycles are at 40 MHz on the 4×2, 25 ns each; CPU "cycles" are nanoseconds.
+
+| Program (4×2 manycore bitstream) | hb | cpu | hb / cpu |
+|---|---|---|---|
+| switch, per switch | 617 cycles = 15.4 µs | 677 ns | 23× |
+| g1_koibl stream w=4, per item | 133.06 cycles = 3.33 µs | 425 ns | 7.8× |
+| yield w=1 | 2,314,956 cycles = 57.9 ms | 2.98 ms | 19× |
+| prefix-sum n=10000 | 9,477,497 cycles = 237 ms | 4.93 ms | 48× |
+
+Wall time per run, including the PL load and the device's start (hb), is 1.7–12 s on hb and 0.5–1.2 s on cpu. hostq_bench takes 53 s on the 4×2 and 93 s on the 2×2. At 40 MHz the tiles lose to the A53 on these programs. The FPGA's clock and every remote access crossing the PS–PL boundary (M9-Q1) dominate.
+
+**Size.** The ARM `koibl.o` with both backends has 50,947 bytes of text, against 34,125 with HB alone (+16.8 KB, the CPU backend).
+
+**One graph on two backends** (M12-Q1): yes. `tests/backends` runs one graph on hb, then cpu, and the other way round. Each run allocates its own device memory and starts from the stages' initial states, and `ran_on_host` tells `koibl_state_read` where the last run left them.
 
 ## 6. Open questions
 
-- **M12-Q1** (P1): Can one `koibl_graph` run on two backends one after the other? A run writes the device side into the graph's objects (`state_eva`, `ran_on_host`, the queues' `eva`). Those must be reset per run or kept per api. `tests/backends` decides this.
+- **M12-Q1** (P1): Can one `koibl_graph` run on two backends one after the other? A run writes the device side into the graph's objects (`state_eva`, `ran_on_host`, the queues' `eva`). Those must be reset per run or kept per api. `tests/backends` decides this. **Answered: yes** (§5). Each run writes them afresh.
 - **M12-Q2**: Should BlackParrot get a second backend, `koibl_run_host` on its own core (one thread, minicoro), chosen at run time like the others?
 - **M12-Q3**: A hybrid backend, where a graph's host-heavy stages run on CPU threads and the rest on the tiles. M7's host stage is a narrow case of this. It is out of scope until someone asks.
-- **M12-Q4** (P2): Can two apis on two threads run at once (a CPU run beside an HB run)? The thread-local current api allows it, but bsg_replicant's device and koibl's host stage may not.
+- **M12-Q4** (P2): Can two apis on two threads run at once (a CPU run beside an HB run)? The thread-local current api allows it, but bsg_replicant's device and koibl's host stage may not. **Partly answered:** one HB api per process (§4.6); a CPU run beside it is allowed but not tested.

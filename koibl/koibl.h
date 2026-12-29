@@ -39,6 +39,17 @@
  *                        cuda-lite, on the ARM or in simulation); koibl_api
  *                        picks the backend when the program runs
  *
+ * Backends (milestone12.md): koibl_api, after koivg's kvg_api. A host
+ * program runs its graphs on the current api's backend: cpu (threads), hb
+ * (the tiles through cuda-lite) or bp (BlackParrot's tiles, its only one).
+ * A program that never names an api gets a default one on first use:
+ * options.backend, else KOIBL_BACKEND=cpu|hb|bp (no fallback), else hb if
+ * it starts, else cpu. koibl_api_init/_alloc make others, koibl_set_api
+ * makes one current on this thread, koibl_get_backend says which ran. One
+ * hb api at a time per process. Also: KOIBL_DEBUG=1 says why a backend was
+ * passed over; KOIBL_HB_KERNEL is the kernel when options.hb_kernel is 0
+ * (else the program's argv[1]).
+ *
  * Other macros:
  *   KOIBL_CUDA            tiles: the run is a cuda-lite kernel (koibl_kernel),
  *                        with bridges between cells

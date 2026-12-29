@@ -1,6 +1,6 @@
 # Milestone 13: two cells on the FPGA
 
-Status: **planned**, after M11 (the order M12, M10, M11, M13 is *from Claude*; the user may move it). The bitstream (P1) is being built early, *from user* (2026-12-29): "While you are working on M10-12, can you get the bitstream compiling for the 2 x 2 x 2 HammerBlade grid that milestone 13 will need? Run it in the background." Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **in progress**, second of M12, M13, M10, M11 (*from user*, 2026-12-29: "just get m13 done after the current milestone"). The bitstream (P1) is being built early, *from user* (2026-12-29): "While you are working on M10-12, can you get the bitstream compiling for the 2 x 2 x 2 HammerBlade grid that milestone 13 will need? Run it in the background." Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 

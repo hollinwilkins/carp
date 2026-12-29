@@ -1,6 +1,6 @@
 # koibl plan: overview
 
-Status: M1–M7 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on koibl, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one koibl graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `koibl_yield`, byte-identical on x86, on the board and across four cells. After M5, ordered queues ([R15](../research/r15-ordered-queues.md), *from user*): tickets, a chunk pool and monoid/concatenation joins in koibl.h; kvg2 on them is byte-identical and up to 25% faster when paths are uneven, and splitting long paths into blocks of curves (step 4) takes another 10% off. A CPU runtime for testing ([bringup.md](../bringup.md) B27, *from user*): x86 `koibl_run` runs the worker loop and the tiles' queues on threads, with a deadlock watchdog and random interleavings (`scripts/koibl-cpu-test.sh`). M6 ([milestone6.md](milestone6.md), *from user*): every stage is written in blocking style, a loop whose `koibl_pop` and `koibl_emit` wait, run as a coroutine over the same scheduler; step functions and `koibl_deep_call` are gone from the API. M7 ([milestone7.md](milestone7.md), *from user*): the host is a stage; `koibl_start` returns the host's `koibl_io`, and the host feeds and reads queues with `koibl_emit`/`koibl_pop`/`koibl_close` while the graph runs, until it closes them (`koibl_wait`). On x86, the board and across cells in simulation (replicant patch 0004). Next: larger scenes across cells on a cloud instance (*from user*, R12).
+Status: M1–M7 complete (2026-12-28). M3 ([milestone3.md](milestone3.md)): koivg on koibl, byte-identical on the board, with 4 KB of streaming queues on every scene, against 53 KB–5.7 MB on the GPU. M4 ([milestone4.md](milestone4.md)): one koibl graph across four cells in simulation, through send/recv bridges. M5 ([milestone5.md](milestone5.md)): koivg's draw step split into geom → band with `koibl_yield`, byte-identical on x86, on the board and across four cells. After M5, ordered queues ([R15](../research/r15-ordered-queues.md), *from user*): tickets, a chunk pool and monoid/concatenation joins in koibl.h; kvg2 on them is byte-identical and up to 25% faster when paths are uneven, and splitting long paths into blocks of curves (step 4) takes another 10% off. A CPU runtime for testing ([bringup.md](../bringup.md) B27, *from user*): x86 `koibl_run` runs the worker loop and the tiles' queues on threads, with a deadlock watchdog and random interleavings (`scripts/koibl-cpu-test.sh`). M6 ([milestone6.md](milestone6.md), *from user*): every stage is written in blocking style, a loop whose `koibl_pop` and `koibl_emit` wait, run as a coroutine over the same scheduler; step functions and `koibl_deep_call` are gone from the API. M7 ([milestone7.md](milestone7.md), *from user*): the host is a stage; `koibl_start` returns the host's `koibl_io`, and the host feeds and reads queues with `koibl_emit`/`koibl_pop`/`koibl_close` while the graph runs, until it closes them (`koibl_wait`). On x86, the board and across cells in simulation (replicant patch 0004). M8, M9 and M12 complete (2026-12-29): koiblcc builds the tile program itself; the ARM is the host of a 4×2 mesh; one program carries the CPU and HammerBlade backends (`koibl_api`). Next: M13, two cells on the FPGA, then M10 and M11.
 
 **Provenance and status labels used in this plan**
 
@@ -110,6 +110,26 @@ Left for later, from the earlier outline (*from user:* hardware changes are opti
 ### 3.7 M7: the host as a stage
 
 *From user* (2026-12-28): "There should be input and output queues that are driven by the host. A graph can have multiple host-managed input and output queues," and "Can we reuse koibl_io, koibl_emit, koibl_pop, koibl_close for the queue operations, and just define them differently on host/device?" `koibl_host_stage(g)` gives the host a stage outside the scheduler; its queues reach the graph through rings and the tiles' send and recv steps (or directly, under `koibl_run_host`). `koibl_close` also ends one output of a device stage early. Design: [R17](../research/r17-host-queues.md); plan and measurements: [milestone7.md](milestone7.md).
+
+### 3.8 M8: koiblcc builds the tile program on its own
+
+koiblcc compiles and links the tiles' program with HammerBlade's GCC and bsg_manycore's tile pieces, vendored in `dependencies/bsg_manycore`, instead of bsg_manycore's spmd makefiles. Design and measurements: [milestone8.md](milestone8.md).
+
+### 3.9 M9: the ARM as host, and a bigger mesh
+
+The KV260's A53 drives the tiles through bsg_replicant's cuda-lite runtime (`board/zynq-replicant`), so a bitstream without BlackParrot fits a 4×2 mesh at 40 MHz. Design and measurements: [milestone9.md](milestone9.md).
+
+### 3.10 M12: one program, several backends
+
+*From user* (2026-12-29): "Build a similar koibl_api struct that manages a CPU or HammerBlade runtime, that is configurable." `koibl_api` follows koivg's `kvg_api`. One host binary has the CPU and HammerBlade backends and picks one when it runs: the options, then `KOIBL_BACKEND`, then hb if it starts, then cpu. koiblcc builds the CPU program by default. Design and measurements: [milestone12.md](milestone12.md).
+
+### 3.11 M13: two cells on the FPGA
+
+*From user* (2026-12-29): "configure the HammerBlade grid to be 2 cells of 2x2 tiles, so we can run multi-cell tests on the FPGA." It replaces the multi-cell simulator, which is no longer run (*from user*: "Don't bother with hardware simulation tests anymore"). Plan: [milestone13.md](milestone13.md).
+
+### 3.12 M10 and M11: parallel scans, and a library of queue kinds
+
+M10 benchmarks alternatives to the single-owner ordered join ([milestone10.md](milestone10.md)). M11 gives `koibl_io` typed handles over queue kinds (`mpmc`, `spsc`, `spmc`) that the host chooses ([milestone11.md](milestone11.md)). The order is M12, M13, M10, M11 (*from user*).
 
 ## 4. Decisions this plan starts from
 
