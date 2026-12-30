@@ -324,7 +324,8 @@ each way.
   **Answered** (M11 P5, `tests/emitbench`): in place saves 13-16 cycles an
   item, 3% at one-item records and 15% at 64. An `mpmc` slot is
   `{seq, value}`, so only a typed, strided emit gets it, and the linear
-  layout the generic emit could use costs every queue 5-8%. `spmc` is
+  layout the generic emit could use seemed to cost every queue 5-8% (it was
+  code placement and a register spill, not the layout: milestone11.md 4.15). `spmc` is
   dropped as a default ([milestone11.md 4.10](../planning/milestone11.md#410-p5-spmc-is-dropped)), and
   kept behind `-DKOIBL_SPMC` to make faster (4.12: not yet faster in a graph).
 - **R18-Q2.** Does pinning (for tile-memory kinds) fit the worker loop's

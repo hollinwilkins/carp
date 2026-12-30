@@ -1799,8 +1799,14 @@ platform."
   one-worker round trip +5%. Everything else is within ±1% or faster. x86
   suite, board set and the 4×2 and BlackParrot 2×2 grid checks pass
   (milestone11.md 5).
-- **After M11** (milestone11.md 4.12–4.14):
+- **After M11** (milestone11.md 4.12–4.15):
   - `spmc` is back behind `-DKOIBL_SPMC`, still no faster than the copy.
+  - Why the macro slows other queues 3–12%: not the slot layout
+    (`tests/slotbench`: every layout within 0.2% on the same instructions).
+    It's I-cache placement. The extra kind test in `koibl__commit` reorders
+    the hot code (5.7 KB against a 4 KB direct-mapped I-cache), and that
+    alone is yield +7%, g1 +5%. P5's emitbench +8% was a register spill to
+    a DRAM stack.
   - BlackParrot ran as host on the board. Its host-queue round trip had
     regressed 44% in P4. The scan now tests work before room, and an
     empty recv on a DRAM ring waits on the tail word.

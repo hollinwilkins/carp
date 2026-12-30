@@ -15,6 +15,9 @@
 #ifndef SPMC_MIX
 #define SPMC_MIX 0
 #endif
+#ifndef SPMC_GENERIC
+#define SPMC_GENERIC 0                  // 1: koibl_emit on the spmc port (its generic mode)
+#endif
 #ifndef SPMC_BOUND
 #define SPMC_BOUND 64
 #endif
@@ -24,7 +27,7 @@ typedef struct { uint32_t n, sum, bad; } sink_t;
 
 __stage__ void sp_gen(gen_t *s, koibl_io *io) {
 #ifdef KOIBL_SPMC
-    koibl_spmc_out *x = koibl_io_get_out_spmc(io, 0);
+    koibl_spmc_out *x = SPMC_GENERIC ? 0 : koibl_io_get_out_spmc(io, 0);
 #endif
     while (s->next < SPMC_N) {
         const uint32_t base = s->next;

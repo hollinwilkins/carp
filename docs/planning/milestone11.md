@@ -151,7 +151,7 @@ Under `KOIBL_DEBUG_HANDLES`, every block has a generation word that every wait i
 | 16 | 125.3 | 109.3 | 12.8% |
 | 64 | 106.9 | 90.5 | 15.3% |
 
-The saving is the copy, 13-16 cycles an item. But an `mpmc` slot is `{seq, value}`, so the slots are strided: the generic `koibl_emit`, whose buffer is a plain array of items (and `koibl_out_span`'s `at`), can't be the slots. Splitting the slots into a sequence array and a value array would make them linear, and that was tried. It cost every queue: yield +8%, g1 +5%, and the benchmark's own copy path +8% (523.6 / 206.3 / 134.0 / 115.3), with in place only back where the interleaved copy was. So in place pays only through a typed `koibl_spmc_emit` that knows the stride, for stages written against it, and only for records of 16 items or more. That is not worth a kind. A single-instance producer across cells already writes the ring in place (P3), which is where long records went in the programs measured. `spmc` is dropped, and the kinds stay `mpmc` and `spsc`.
+The saving is the copy, 13-16 cycles an item. But an `mpmc` slot is `{seq, value}`, so the slots are strided: the generic `koibl_emit`, whose buffer is a plain array of items (and `koibl_out_span`'s `at`), can't be the slots. Splitting the slots into a sequence array and a value array would make them linear, and that was tried. It cost every queue: yield +8%, g1 +5%, and the benchmark's own copy path +8% (523.6 / 206.3 / 134.0 / 115.3), with in place only back where the interleaved copy was. (Not the layout itself, it turned out: [4.15](#415-why-spmc-slowed-the-other-queues-after-p8).) So in place pays only through a typed `koibl_spmc_emit` that knows the stride, for stages written against it, and only for records of 16 items or more. That is not worth a kind. A single-instance producer across cells already writes the ring in place (P3), which is where long records went in the programs measured. `spmc` is dropped, and the kinds stay `mpmc` and `spsc`.
 
 ### 4.11 P6 as built
 
@@ -217,6 +217,49 @@ The saving is the copy, 13-16 cycles an item. But an `mpmc` slot is `{seq, value
   - g1_koibl and ordered kvg2: unchanged.
   - This answers M11-Q3. Producers did stop on full rings: P3 lost nothing against `q_p`, which had 64 items of room, but 1,024 words of overflow gains.
 - **Tests.** `tests/spill` puts a slow sink in cell 1, so the ring fills (the drain's steps show the spill). It passes with bounds 1, 16 and 64, with sinks from fast to 200 iterations an item, and with a 130-word overflow. It is in the x86 suite.
+
+### 4.15 Why `spmc` slowed the other queues (after P8)
+
+*From user* (2026-12-29): "Look into why the SPMC queue slowed all queues down. Is it because of the additional switch case?" and "does it only slow down the generic koibl_io? Does it slow down the explicit koibl_spmc_output/input?" Short answers: it is not the layout and not the cost of the extra kind test. The test costs two instructions a commit, but it changes where the hot code lands in the I-cache, and that is the slowdown. The explicit `koibl_spmc_emit` is slower again, for its own reasons. All numbers are from manycore2c, one run each unless stated; repeated runs agree to about 0.1% (`logs/spmc-why-*.txt`).
+
+- **The layout costs nothing.** `tests/slotbench` runs koibl_mpmc's protocol with the slot addressing chosen at run time. Every layout runs the same instructions from the same binary: interleaved `{seq, value}`, P5's split (values `cap` words on), the values one or two DRAM banks over, or 4 KB away. At L = 1, 16 and 64, copy and in place, every layout is within 0.2% of interleaved.
+- **P5's numbers had two other causes.**
+  - *emitbench's +8%.* In the split build gcc kept `cap` in a register for the pop, and spilled the bench's running `sum` to the stack: one load and one store an item. The stage's stack is in DRAM (its frame is too big for DMEM), so each is a remote access. The interleaved build keeps `sum` in a register. This is the bench's code, not the queue's.
+  - *yield's +8%, g1's +5%.* Most likely I-cache placement, like the macro's cost below. The same build moved switch from 645 to 598 cycles, and that build didn't change the switch code at all.
+- **The macro's cost on other queues.** With `-DKOIBL_SPMC`, cycles an item, against the release build:
+
+| | release | macro, no queue `spmc` (`KOIBL_SPMC_AUTO=0`) | macro (g1's source queue is `spmc`) |
+|---|---|---|---|
+| yield w=1 (cycles) | 2,055,700 | 2,125,200 (+3.4%) | 2,125,500 (+3.4%) |
+| g1 stream w=1 | 486.7 | 507.8 (+4.3%) | 514.8 (+5.8%) |
+| g1 bulk w=1 | 600.3 | 619.0 (+3.1%) | 616.3 (+2.7%) |
+| switch (per switch) | 601 | | 605 (+0.7%) |
+| emitbench (all L) | | | ±0.05% |
+| `tests/spmc` L=1, `koibl_emit` | 65.8 | 73.4 (+11.6%) | |
+
+  Most of the cost is there with no `spmc` port at all, so it comes from the macro's code. emitbench's loop never enters the worker, and it doesn't move.
+- **The bisect.** Each part of the macro's change, added alone to the release build (a temporary `KOIBL_EXP` mask, not kept):
+
+| Change | yield w=1 | g1 stream w=1 | `tests/spmc` L=1 |
+|---|---|---|---|
+| `koibl_io`'s port blocks 32 bytes, as `koibl_spmc_out` makes them | −1.2% | +0.8% | +0.6% |
+| the extra kind test in `koibl__commit` and `give_back` | **+7.0%** | **+5.2%** | −1.8% |
+| `koibl_emit` tests `>=` | +0.3% | −0.4% | −1.2% |
+| 1.5 KB more cold code, where spmc's is | 0.0% | +0.3% | +1.0% |
+| all four | +5.0% | +5.8% | +7.7% |
+
+  The kind test is the trigger. Its cost can't be the instructions: two more a commit, against 25 cycles an item lost in g1. And it makes `tests/spmc` faster. What it does change is gcc's function order: `koibl__commit` moves from 0x338 to 0x488, and the worker and everything after it move too. The hot code (worker, commit, emit_wait, pops, the coroutine switch and the stages) is about 5.7 KB. The vanilla core's I-cache is 4 KB and direct-mapped (`icache.sv:68`: index from the PC, one tag a block), so which pieces evict each other depends on the layout. Shifting all the code at once moves nothing (pads of 8-96 nops before it: yield and g1 within 0.6%), because that keeps the distances between functions. This is the same effect as M11's switch +9.7% ([bringup.md](../bringup.md) B38).
+- **The explicit `koibl_spmc_emit` is slower again.** Cycles an item in `tests/spmc`:
+
+| L | release (`koibl_emit`, mpmc) | macro: the `spmc` port, `koibl_emit` (`SPMC_GENERIC=1`) | macro: `koibl_spmc_emit` |
+|---|---|---|---|
+| 1 | 65.8 | 68.4 | 87.3 |
+| 16 | 65.6 | 65.3 | 71.3 |
+| 64 | 66.0 | **61.6** | 69.6 |
+
+  On the same `spmc` port, the typed emit is 9-28% slower than `koibl_emit`. Each one goes out of line every `KOIBL_SPMC_CHECK` items to read sequence words. It also stores to DRAM once per item, where the copy batches its stores after a fence, and it loads its block's fields from DMEM. There is no `spmc` input: consumers read the queue as an `mpmc`, so their pops are unchanged.
+- **The lead worth taking.** The `spmc` port in its generic mode beats the release `mpmc` at L = 64 by 6.6%, with the macro's placement cost included. Its producer owns the tail, so its commit stores `tail` instead of claiming it with an `amoadd`. A single-producer commit could get that for every one-producer queue, with `koibl_emit` and no typed API.
+- **To make the macro free.** Test the `spmc` kind inside the `spsc` branch that is already there (`kind != 0`), so an `mpmc` commit runs exactly the release code. Then check the function order with `nm` against the release build: yield and g1 should match it.
 
 ## 5. Measurements
 

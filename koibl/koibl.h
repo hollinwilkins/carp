@@ -167,6 +167,9 @@ typedef struct {
 #define KOIBL_DESC_SPMC 2u         // -DKOIBL_SPMC: a koibl_mpmc with one producer instance,
                                    // whose output writes in place (milestone11.md 4.12); its
                                    // consumers read it as an mpmc
+#ifndef KOIBL_SPMC_AUTO             // 0: the host makes no queue spmc (for measuring the macro's code alone)
+#define KOIBL_SPMC_AUTO 1
+#endif
 
 typedef struct {
     uint32_t kind;         // index into the tiles' koibl__kinds[]
@@ -5291,8 +5294,9 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
             else
                 dc->q[q] = (koibl_desc_queue){ vq[q].eva, vq[q].cap, vq[q].producers, (uint32_t)(vq[q].cell == c) };
 #ifdef KOIBL_SPMC
-            // one producer instance, in this cell: its output writes in place (4.12)
-            if (vq[q].cell2 < 0 && !vq[q].role && vq[q].cell == c && vq[q].producers == 1) dc->q[q].init |= KOIBL_DESC_SPMC << 8;
+            // one producer instance, in this cell: its output writes in place (4.12);
+            // -DKOIBL_SPMC_AUTO=0 keeps every such queue mpmc (the macro's code alone)
+            if (KOIBL_SPMC_AUTO && vq[q].cell2 < 0 && !vq[q].role && vq[q].cell == c && vq[q].producers == 1) dc->q[q].init |= KOIBL_DESC_SPMC << 8;
 #endif
             // a host ring that its one stage uses directly (4.13), in the ring's cell
             if (q < g->n_queues && g->queues[q].spsc_eva && vq[q].cell == c)
