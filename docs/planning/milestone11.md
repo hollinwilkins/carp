@@ -258,8 +258,40 @@ The saving is the copy, 13-16 cycles an item. But an `mpmc` slot is `{seq, value
 | 64 | 66.0 | **61.6** | 69.6 |
 
   On the same `spmc` port, the typed emit is 9-28% slower than `koibl_emit`. Each one goes out of line every `KOIBL_SPMC_CHECK` items to read sequence words. It also stores to DRAM once per item, where the copy batches its stores after a fence, and it loads its block's fields from DMEM. There is no `spmc` input: consumers read the queue as an `mpmc`, so their pops are unchanged.
-- **The lead worth taking.** The `spmc` port in its generic mode beats the release `mpmc` at L = 64 by 6.6%, with the macro's placement cost included. Its producer owns the tail, so its commit stores `tail` instead of claiming it with an `amoadd`. A single-producer commit could get that for every one-producer queue, with `koibl_emit` and no typed API.
-- **To make the macro free.** Test the `spmc` kind inside the `spsc` branch that is already there (`kind != 0`), so an `mpmc` commit runs exactly the release code. Then check the function order with `nm` against the release build: yield and g1 should match it.
+- **The lead worth taking** (tried in 4.16: it was placement too). The `spmc` port in its generic mode beats the release `mpmc` at L = 64 by 6.6%, with the macro's placement cost included. Its producer owns the tail, so its commit stores `tail` instead of claiming it with an `amoadd`. A single-producer commit could get that for every one-producer queue, with `koibl_emit` and no typed API.
+- **To make the macro free** (done in 4.16, with the hot code's order pinned; what is left is size). Test the `spmc` kind inside the `spsc` branch that is already there (`kind != 0`), so an `mpmc` commit runs exactly the release code. Then check the function order with `nm` against the release build: yield and g1 should match it.
+
+### 4.16 The two leads of 4.15 (after P8)
+
+*From user* (2026-12-29): "Follow your two leads." One failed and one half worked. Numbers are from manycore2c; repeated runs agree to 0.1-0.9% (`logs/lead-ab-*.txt`, `logs/pin-ab-*.txt`, `logs/pin2-ab-*.txt`).
+
+- **Lead 1, a single-producer commit for the release build: dropped.** It made `spmc` a release kind. Every queue with one producer instance got it, with `koibl_emit` and no typed API: the reservation reads `tail` and `cap`, and the commit stores `tail` instead of claiming it with an `amoadd`. Built with its reserve and commit out of line, it is slower. In the same binary, an `spmc` queue against the same queue left `mpmc` (`-DKOIBL_SPMC_AUTO=0`), `tests/spmc` cycles an item:
+
+| L | `mpmc` | `spmc` |
+|---|---|---|
+| 1 | 61.5 | 64.0 |
+| 16 | 61.4 | 68.3 |
+| 64 | 62.3 | 67.2 |
+
+  The `amoadd` it saves is one round trip a commit. It costs more than that: the reservation waits on the `tail` load, the commit goes two calls deep, and a stage with a non-`mpmc` output tests its room out of line (`has_room_k`) on every scan. The code change also moved the hot code: g1 +13%, yield +2.5% against HEAD. 4.15's "generic mode is 6.6% faster" was placement too.
+- **Lead 2, take the macro's kind tests off `mpmc`'s path: done, and the hot code pinned.**
+  - *The tests.* `spmc`'s reserve and commit now branch from inside `spsc_reserve` and `spsc_commit`. Those already branch out of line for spill and drain. `koibl__commit`, `out_reserve` and `try_step`'s reservation are the release code with the macro on. `koibl_spmc_out` is now `{h, q, t, cap, lim, end}`: `try_step` stores an `spsc`'s pool at offset 16, which is now `t`, and the reservation sets `t` and `cap` again (both loads in one round trip).
+  - *That wasn't enough.* gcc emits functions in an order that follows the call graph. Any reachable `spmc` function swapped `koibl__commit` and `has_work` (0x338 and 0x540 became 0x488 and 0x338). It did so with forward declarations moved, definitions moved, and even with indirect calls.
+  - *The hot code's order is now fixed.* `KOIBL__HOT(NN)` puts each of `koibl__coro_switch`, `koibl__coro_step`, `koibl__commit`, `has_work`, `koibl_worker`, `koibl__yield`, `koibl_yield`, `koibl_stage_io`, `koibl_yield_on`, `koibl__try_pop`, `koibl__emit_wait`, `koibl_pop_n` and `koibl_pop_any` in its own `.text.koibl_hot.NN`. `koibl-tile.ld` links them in that order, after cuda-lite's `cuda_main.o`, ahead of the rest of `.text`. That is the order gcc gave HEAD. The release tile code is identical to HEAD's, instruction for instruction and at the same addresses, in yield, g1, switch, kvg2, spmc, prefix-sum, hostq, handles and order. The board agrees: yield w=1 2,056,330 against 2,056,460 cycles, g1 486.66 against 486.63.
+  - *The macro's cost now.* With `-DKOIBL_SPMC` and no `spmc` queue (`KOIBL_SPMC_AUTO=0`), against the release build:
+
+| | before (4.15) | now |
+|---|---|---|
+| g1 stream w=1 | +4.3% | −1.3% |
+| g1 bulk w=1 | +3.1% | −2.0% |
+| yield w=1 | +3.4% | +2.9% |
+| switch | | −0.3% |
+| prefix-sum | | +0.1% |
+| kvg2 across cells | | +0.3% |
+| `tests/spmc` L = 1 / 16 / 64 | +11.6% / / | +9.2% / +5.6% / +3.7% |
+
+  - *What is left is size.* The macro build's hot runtime is 124 bytes bigger. Its port blocks are 32 bytes instead of 20, which changes the worker's addressing. It adds the `end` store, `give_back`'s test, and `emit_wait`'s choice of bound. So the stage code after it starts 124 bytes later, and each program moves by where its stages land. Making that free would mean holding the stage code at a fixed address, which moves the release layout. Not done.
+- **The typed `koibl_spmc_emit`** is still slower than `koibl_emit`, against the release build: +34.7%, +10.8% and +7.9% at L = 1, 16 and 64. The ways to make it faster are in 4.12.
 
 ## 5. Measurements
 

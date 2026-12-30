@@ -1799,7 +1799,7 @@ platform."
   one-worker round trip +5%. Everything else is within ±1% or faster. x86
   suite, board set and the 4×2 and BlackParrot 2×2 grid checks pass
   (milestone11.md 5).
-- **After M11** (milestone11.md 4.12–4.15):
+- **After M11** (milestone11.md 4.12–4.16):
   - `spmc` is back behind `-DKOIBL_SPMC`, still no faster than the copy.
   - Why the macro slows other queues 3–12%: not the slot layout
     (`tests/slotbench`: every layout within 0.2% on the same instructions).
@@ -1807,6 +1807,12 @@ platform."
     the hot code (5.7 KB against a 4 KB direct-mapped I-cache), and that
     alone is yield +7%, g1 +5%. P5's emitbench +8% was a register spill to
     a DRAM stack.
+  - The hot runtime's order is pinned: each function has its own
+    `.text.koibl_hot.NN` section, and `koibl-tile.ld` links them in HEAD's
+    order. The release tile code is unchanged, and gcc can no longer
+    reorder these functions. With the pin and its tests moved, the macro
+    costs g1 nothing and yield +2.9%. A single-producer commit for the
+    release build was slower and was dropped.
   - BlackParrot ran as host on the board. Its host-queue round trip had
     regressed 44% in P4. The scan now tests work before room, and an
     empty recv on a DRAM ring waits on the tail word.

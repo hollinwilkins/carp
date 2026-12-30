@@ -687,7 +687,9 @@ typedef struct { koibl_spsc *c; } koibl_spsc_in;
 // below it. 0 means generic mode (koibl_emit into buf, as mpmc). Once an
 // in-place emit has run, h.bound is 0, so a koibl_emit after it commits
 // first (koibl__emit_wait) and the items stay in order.
-typedef struct { koibl_out_head h; koibl_mpmc *q; int cap; int t, lim, end; } koibl_spmc_out;
+// t is where spsc's pool is, which try_step stores: the reservation sets t
+// and cap again.
+typedef struct { koibl_out_head h; koibl_mpmc *q; int t, cap, lim, end; } koibl_spmc_out;
 #define KOIBL__SPMC_OUT ; koibl_spmc_out spmc
 #else
 #define KOIBL__SPMC_OUT
@@ -1598,6 +1600,11 @@ static volatile uint32_t *run_error;    // the descriptor's error word
 // mpmc never runs this code. The ring's format is in the bridges' comment;
 // koibl_spsc says which side keeps what.
 #define KOIBL__COLD __attribute__((noinline, section(".text.koibl_cold")))   // after libc (bringup.md B18)
+// The hot runtime, in a fixed order (koibl-tile.ld sorts .text.koibl_hot.NN
+// first). gcc's own order follows the call graph, so a change anywhere could
+// swap these and move the hot code in the 4 KB direct-mapped I-cache
+// (milestone11.md 4.15-4.16).
+#define KOIBL__HOT(n) __attribute__((section(".text.koibl_hot." #n)))
 
 // An input's state for a scan: ready items * 2 + open. spsc: items from the
 // tail word (a remote load), which carries the close too; ready counts the
@@ -1629,11 +1636,18 @@ static KOIBL__COLD int spsc_room(koibl_spsc *c, int bound, int claimed) {
 // Output o of the running step: room for a frame, and buf at its first item:
 // in the ring when a frame of `bound` items can't reach its end, else pool
 // (a global address has bit 30 set; pool's doesn't).
+#ifdef KOIBL_SPMC
+static KOIBL__COLD int spmc_reserve(int o);
+static KOIBL__COLD void spmc_commit(int o);
+#endif
 static KOIBL__COLD int spsc_reserve(int o) {
     koibl_spsc_out *x = &io.out[o].spsc;
     koibl_spsc *c = x->c;
     const int k = KOIBL_OUT_KIND(io.kinds, o);
     if (__builtin_expect(k != KOIBL_KIND_SPSC, 0)) {
+#ifdef KOIBL_SPMC
+        if (k == KOIBL_KIND_SPMC) return spmc_reserve(o);   // not an spsc: here, so mpmc's path is the release code (4.15)
+#endif
         koibl_spill *sp = (koibl_spill *)c;      // x->c is the koibl_spill outside a reservation
         if (k == KOIBL_KIND_DRAIN) {
             // only while the overflow holds items: then the producer leaves the ring alone
@@ -1659,7 +1673,13 @@ static KOIBL__COLD void spsc_frame(koibl_spsc_out *x, int n);
 static KOIBL__COLD void spsc_commit(int o) {
     koibl_spsc_out *x = &io.out[o].spsc;
     const int n = x->h.count;
-    if (__builtin_expect(KOIBL_OUT_KIND(io.kinds, o) != KOIBL_KIND_SPSC, 0)) { spill_commit(o, n); return; }
+    if (__builtin_expect(KOIBL_OUT_KIND(io.kinds, o) != KOIBL_KIND_SPSC, 0)) {
+#ifdef KOIBL_SPMC
+        if (KOIBL_OUT_KIND(io.kinds, o) == KOIBL_KIND_SPMC) { spmc_commit(o); return; }
+#endif
+        spill_commit(o, n);
+        return;
+    }
     if (n) spsc_frame(x, n);
 }
 static KOIBL__COLD void spsc_frame(koibl_spsc_out *x, int n) {
@@ -1712,7 +1732,9 @@ static KOIBL__COLD void spill_commit(int o, int n) {
 static KOIBL__COLD int spmc_reserve(int o) {
     koibl_spmc_out *x = &io.out[o].spmc;
     if (!koibl_mpmc_reserve(x->q, x->end)) return 0;
-    x->t = x->q->tail;
+    const int t = x->q->tail, cap = x->q->cap;   // one round trip
+    x->t = t;
+    x->cap = cap;
     x->lim = 0;
     x->h.bound = x->end;
     return 1;
@@ -1765,10 +1787,7 @@ void KOIBL__COLD koibl__spmc_more(koibl_spmc_out *x) {
 #endif
 
 // Reserves output o's bound again (koibl__emit_wait), whatever its kind.
-static inline int out_reserve(koibl_io *iop, int o) {
-#ifdef KOIBL_SPMC
-    if (KOIBL_OUT_KIND(iop->kinds, o) == KOIBL_KIND_SPMC) return spmc_reserve(o);
-#endif
+static inline int out_reserve(koibl_io *iop, int o) {   // spmc: through spsc_reserve
     return KOIBL_OUT_KIND(iop->kinds, o) ? spsc_reserve(o) : koibl_mpmc_reserve(iop->out[o].mpmc.q, iop->out[o].h.bound);
 }
 
@@ -1864,7 +1883,7 @@ static KOIBL__COLD int has_room_k(local_stage *l) {
 // has no address-taken local (an int * out-parameter made koibl_worker ~200
 // bytes bigger and a switch ~16 cycles slower, tests/switch).
 static int pend_word;
-static int has_work(koibl_rt_graph *g, local_stage *l, koibl_io *io, int want) {
+static int KOIBL__HOT(03) has_work(koibl_rt_graph *g, local_stage *l, koibl_io *io, int want) {
     io->final = 0;
     const int w = l->s->pending;
     const int p = (int16_t)w;                   // the wait; the closed outputs are above it
@@ -1918,11 +1937,8 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) finish_stage(
 // Tries one step of l (already claimed). Returns 1 if a step ran and made
 // progress; a KOIBL_BLOCKED step counts as not run, so the scan goes on.
 // One copy of the commit, for try_step and koibl__emit_wait (I-cache).
-static void __attribute__((noinline)) koibl__commit(int o) {
-#ifdef KOIBL_SPMC
-    if (__builtin_expect(KOIBL_OUT_KIND(io.kinds, o) == KOIBL_KIND_SPMC, 0)) { spmc_commit(o); return; }
-#endif
-    if (__builtin_expect(KOIBL_OUT_KIND(io.kinds, o) != 0, 0)) { spsc_commit(o); return; }
+static void __attribute__((noinline)) KOIBL__HOT(02) koibl__commit(int o) {
+    if (__builtin_expect(KOIBL_OUT_KIND(io.kinds, o) != 0, 0)) { spsc_commit(o); return; }   // spsc, spmc
     koibl_mpmc_out *m = &io.out[o].mpmc;
     koibl_mpmc_commit(m->q, m->h.buf, m->h.count, m->h.bound, m->cap);
 }
@@ -1973,13 +1989,9 @@ static int try_step(koibl_rt_graph *g, local_stage *l) {
         used += l->bound[o];
         if (__builtin_expect(KOIBL_OUT_KIND(kinds, o) != 0, 0)) {
 #ifdef KOIBL_SPMC
-            if (KOIBL_OUT_KIND(kinds, o) == KOIBL_KIND_SPMC) {
-                io.out[o].spmc.end = m->h.bound;
-                if (!spmc_reserve(o)) break;
-                continue;
-            }
+            io.out[o].spmc.end = m->h.bound;    // spmc's reservation (an spsc's block ignores it)
 #endif
-            io.out[o].spsc.pool = m->h.buf;     // over cap: its buffer, for a frame that wraps
+            io.out[o].spsc.pool = m->h.buf;     // spsc over cap: its buffer, for a frame that wraps (spmc: t, set again)
             if (!spsc_reserve(o)) break;
             continue;
         }
@@ -2035,7 +2047,7 @@ static inline __attribute__((always_inline)) void worker_init(koibl_rt_graph *g)
     }
 }
 
-int koibl_worker(koibl_rt_graph *g) {
+int KOIBL__HOT(04) koibl_worker(koibl_rt_graph *g) {
     worker_init(g);
 #ifdef KOIBL_DEBUG_HANDLES
     run_error = g->error;
@@ -2104,7 +2116,7 @@ static uint32_t resident_gen;
 // worker loop: every wait runs it, so it must not share I-cache sets with
 // the loop (milestone6.md; .text.koibl_deep, after libc, did).
 void koibl__coro_switch(uint32_t *save, uint32_t sp);
-__asm__(".pushsection .text,\"ax\",@progbits\n"
+__asm__(".pushsection .text.koibl_hot.00,\"ax\",@progbits\n"
         ".globl koibl__coro_switch\n.type koibl__coro_switch, @function\n"
         "koibl__coro_switch:\n"
         "    addi sp, sp, -112\n"
@@ -2129,7 +2141,7 @@ __asm__(".pushsection .text,\"ax\",@progbits\n"
         ".size koibl__coro_switch, .-koibl__coro_switch\n"
         ".popsection\n");
 
-void koibl__yield(void) {
+void KOIBL__HOT(05) koibl__yield(void) {
     if (!running) bsg_fail();                   // a wait outside a blocking stage
     gen_bump();                                  // every wait: spans taken before it are stale
     koibl__coro_switch(&coro_sp, worker_sp);
@@ -2144,14 +2156,14 @@ KOIBL__COLD void koibl__handle_fault(koibl_io *iop, int o) {
 }
 #endif
 
-void koibl_yield(void) {
+void KOIBL__HOT(06) koibl_yield(void) {
     io.wait = 1;
     koibl__yield();
 }
 
-koibl_io *koibl_stage_io(void) { return &io; }    // one koibl_io per tile, at the same address on each
+koibl_io * KOIBL__HOT(07) koibl_stage_io(void) { return &io; }    // one koibl_io per tile, at the same address on each
 
-void koibl_yield_on(const volatile int32_t *word, int32_t seen) {
+void KOIBL__HOT(08) koibl_yield_on(const volatile int32_t *word, int32_t seen) {
     if (!running) bsg_fail();                   // only a blocking stage waits
     io.wait = KOIBL__WAIT_WORD;
     io.watch = word;
@@ -2171,7 +2183,7 @@ static void __attribute__((noreturn, used, section(".text.koibl_cold"))) coro_st
     __builtin_unreachable();
 }
 
-koibl_status koibl__coro_step(void *p, koibl_io *iop) {
+koibl_status KOIBL__HOT(01) koibl__coro_step(void *p, koibl_io *iop) {
     koibl_coro *c = p;
     (void)iop;                                  // == &io
     const koibl_coro k = *c;                     // every word in one round trip
@@ -2232,7 +2244,7 @@ koibl_status koibl__coro_step(void *p, koibl_io *iop) {
 // (head == tail; tail is final once the input closes). A try_pop can see
 // none while another consumer's overshoot is still being refunded, so a
 // closed input with head < tail is tried again.
-int __attribute__((noinline)) koibl__try_pop(koibl_io *iop, int i, int *out, int max) {
+int __attribute__((noinline)) KOIBL__HOT(09) koibl__try_pop(koibl_io *iop, int i, int *out, int max) {
     if (__builtin_expect(KOIBL_IN_KIND(iop->kinds, i) != 0, 0)) return spsc_pop(iop->in[i].spsc.c, out, max);
     return koibl_mpmc_try_pop(iop->in[i].mpmc.q, out, max);
 }
@@ -2259,7 +2271,7 @@ KOIBL__COLD int koibl__pop_wait(koibl_io *iop, int i, int *out, int max) {
 // Out of room on output o: commit what the step emitted there and reserve
 // the next bound[o] at once, so the stage goes on without a switch; only a
 // full queue makes it wait (and the next step reserves room again).
-void koibl__emit_wait(koibl_io *iop, int o, int n) {
+void KOIBL__HOT(10) koibl__emit_wait(koibl_io *iop, int o, int n) {
 #ifdef KOIBL_SPMC
     const int b = KOIBL_OUT_KIND(iop->kinds, o) == KOIBL_KIND_SPMC ? iop->out[o].spmc.end : iop->out[o].h.bound;
     if (!iop->coro || n > b) bsg_fail();         // spmc in place: h.bound is 0, end the reservation
@@ -2302,7 +2314,7 @@ KOIBL__COLD void koibl_close(koibl_io *iop, int o) {
     l->s->pending = (int)((uint32_t)l->closed << 16 | ((uint32_t)l->s->pending & 0xffffu));
 }
 
-int koibl_pop_n(koibl_io *iop, int i, int *out, int n) {
+int KOIBL__HOT(11) koibl_pop_n(koibl_io *iop, int i, int *out, int n) {
     int got = 0;
     while (got < n) {
         int k = koibl_pop(iop, i, out + got, n - got);
@@ -2312,7 +2324,7 @@ int koibl_pop_n(koibl_io *iop, int i, int *out, int n) {
     return got;
 }
 
-int koibl_pop_any(koibl_io *iop, int *in, int *out, int max) {
+int KOIBL__HOT(12) koibl_pop_any(koibl_io *iop, int *in, int *out, int max) {
     for (;;) {
         int open = 0, left = 0;
         for (int i = 0; i < iop->n_in; i++) {

@@ -97,6 +97,8 @@ ASSERT(DEFINED(koibl_mbox) ? koibl_mbox == 0x10 : 1, "koibl: koibl_mbox is not a
  {
   *(.text.interrupt)
   *(.crtbegin)
+  *cuda_main.o(.text)                  /* cuda-lite's main first, where it was */
+  *(SORT_BY_NAME(.text.koibl_hot.*))   /* koibl's hot runtime, in a fixed order (koibl.h KOIBL__HOT) */
   *(.text)
   *(.text.startup)
   *(.text.*)
