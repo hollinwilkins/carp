@@ -56,6 +56,26 @@ __stage__ void pr_chk(chk_t *s, koibl_io *io) {
     }
 }
 
+// tiles: each step records the tile it ran on (bit y * 4 + x)
+typedef struct { uint32_t n, tiles; } tsrc_t;
+typedef struct { uint32_t got, tiles; } tdst_t;
+
+__stage__ void pr_tsrc(tsrc_t *s, koibl_io *io) {
+    for (; s->n < PR_N * 4; s->n++) {
+        s->tiles |= 1u << (koibl_tile_y() * 4 + koibl_tile_x());
+        koibl_emit(io, 0, (int)s->n);
+        if (s->n % 8 == 7) koibl_yield();     // go on at a later step, maybe on another tile
+    }
+}
+
+__stage__ void pr_tdst(tdst_t *s, koibl_io *io) {
+    int v;
+    while (koibl_pop(io, 0, &v, 1) == 1) {
+        s->tiles |= 1u << (koibl_tile_y() * 4 + koibl_tile_x());
+        s->got++;
+    }
+}
+
 static int fails;
 static void check(const char *what, int ok) {
     koibl_print(ok ? "  ok   " : "  FAIL "); koibl_print(what); koibl_print("\n");
@@ -145,6 +165,34 @@ static void test_split(void) {
     }
 }
 
+// koibl_proto_tiles: the producers only on tile (0, 0), the consumers only on
+// the cell's last tile; every step lands on its proto's tile.
+static void test_tiles(void) {
+    int tx, ty;
+    koibl_cell_tiles(&tx, &ty);
+    koibl_graph *g = koibl_graph_new_grid(1, 1);
+    koibl_stage_proto *src = koibl_stage_proto_new(g, pr_tsrc, &(tsrc_t){ 0, 0 }, sizeof(tsrc_t));
+    koibl_proto_tiles(src, (koibl_rect){ 0, 0, 1, 1 });
+    koibl_proto_instances(src, C0, 2);
+    koibl_stage_proto *dst = koibl_stage_proto_new(g, pr_tdst, &(tdst_t){ 0, 0 }, sizeof(tdst_t));
+    koibl_proto_tiles(dst, (koibl_rect){ tx - 1, ty - 1, 1, 1 });
+    koibl_proto_instances(dst, C0, 2);
+    koibl_queue *qs[2];
+    check("tiles: two queues", koibl_bind_each(g, (koibl_end){ src, C0, 0 }, (koibl_end){ dst, C0, 0 }, 16, 4, qs) == 2);
+    koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = tx * ty });
+    check("tiles: run", !rs.error);
+    uint32_t st = 0, dt = 0, got = 0;
+    for (int i = 0; i < 2; i++) {
+        tsrc_t a; tdst_t b;
+        koibl_state_read(koibl_proto_stage(src, C0, i), &a, sizeof a);
+        koibl_state_read(koibl_proto_stage(dst, C0, i), &b, sizeof b);
+        st |= a.tiles; dt |= b.tiles; got += b.got;
+    }
+    check("tiles: every item", got == 2u * 4 * PR_N);
+    check("tiles: the producers on tile (0, 0) only", st == 1u);
+    check("tiles: the consumers on the last tile only", dt == 1u << ((ty - 1) * 4 + (tx - 1)));
+}
+
 // Placements koibl_run refuses.
 static void test_refused(void) {
     int tx, ty;
@@ -203,6 +251,7 @@ int main(void) {
     test_all_each(0);
     test_all_each(1);
     test_split();
+    test_tiles();
     test_refused();
     koibl_print(fails ? "protos: FAIL\n" : "protos: PASS\n");
     koibl_exit(fails != 0);

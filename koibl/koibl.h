@@ -346,6 +346,7 @@ typedef enum { KOIBL_CONTINUE = 0, KOIBL_DONE = 1, KOIBL_BLOCKED = 2 } koibl_sta
 static inline int koibl_amoadd(volatile int *p, int v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
 static inline int koibl_amoswap(volatile int *p, int v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
 static inline int koibl_amoor(volatile int *p, int v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
+static inline int koibl_amoand(volatile int *p, int v) { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
 static inline void koibl_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 static inline int koibl_wait_change(volatile int *p, int old) {
     int v;
@@ -366,6 +367,11 @@ static inline int koibl_amoswap(volatile int *p, int v) {
 static inline int koibl_amoor(volatile int *p, int v) {
     int r;
     __asm__ __volatile__("amoor.w %0, %2, 0(%1)" : "=r"(r) : "r"(p), "r"(v) : "memory");
+    return r;
+}
+static inline int koibl_amoand(volatile int *p, int v) {
+    int r;
+    __asm__ __volatile__("amoand.w %0, %2, 0(%1)" : "=r"(r) : "r"(p), "r"(v) : "memory");
     return r;
 }
 // Waits until every outstanding remote request is acknowledged (vanilla_core.sv:1416).
@@ -556,11 +562,14 @@ static inline int koibl_mpmc_try_push(koibl_mpmc *q, const int *items, int k) {
 }
 
 // Tries to pop up to k items into out. Returns how many (0 if none ready).
-// Loads go out four at a time so their round trips overlap.
-static inline int koibl_mpmc_try_pop(koibl_mpmc *q, int *out, int k) {
+// Loads go out four at a time so their round trips overlap. *oc: the credits
+// before this pop gave its items' back, *orr: ready before a give-back of
+// what it over-claimed (1 << 30: none), for the ready masks' wake-ups.
+static inline int koibl_mpmc_try_pop_w(koibl_mpmc *q, int *out, int k, int *oc, int *orr) {
     int r = koibl_amoadd(&q->ready, -k);
     int got = r < k ? (r > 0 ? r : 0) : k;
-    if (got < k) koibl_amoadd(&q->ready, k - got);
+    *orr = 1 << 30;
+    if (got < k) *orr = koibl_amoadd(&q->ready, k - got);
     if (got == 0) return 0;
     int t = koibl_amoadd(&q->head, got);
     int m = q->cap - 1, j = 0;
@@ -582,27 +591,38 @@ static inline int koibl_mpmc_try_pop(koibl_mpmc *q, int *out, int k) {
         out[j] = s[1];
     }
     koibl_mpmc_free(q, t, got, m);
-    koibl_amoadd(&q->credits, got);
+    *oc = koibl_amoadd(&q->credits, got);
     return got;
+}
+static inline int koibl_mpmc_try_pop(koibl_mpmc *q, int *out, int k) {
+    int oc, orr;
+    return koibl_mpmc_try_pop_w(q, out, k, &oc, &orr);
 }
 
 // Reserve before run (docs/research/r4-forward-progress.md, rule 2): take b
 // credits, or none. A reservation guarantees the commit below never waits.
-static inline int koibl_mpmc_reserve(koibl_mpmc *q, int b) {
+// *oc: on a failure, the credits before it gave them back.
+static inline int koibl_mpmc_reserve_w(koibl_mpmc *q, int b, int *oc) {
     if (b == 0) return 1;
     int c = koibl_amoadd(&q->credits, -b);
-    if (c < b) { koibl_amoadd(&q->credits, b); return 0; }
+    if (c < b) { *oc = koibl_amoadd(&q->credits, b); return 0; }
 #ifdef KOIBL_STATS
     int used = q->cap - (c - b);              // racy max: a statistic only
     if (used > q->hwm) q->hwm = used;
 #endif
     return 1;
 }
-static inline void koibl_mpmc_unreserve(koibl_mpmc *q, int b) {
-    if (b) koibl_amoadd(&q->credits, b);
+static inline int koibl_mpmc_reserve(koibl_mpmc *q, int b) { int oc; return koibl_mpmc_reserve_w(q, b, &oc); }
+// Returns the credits before.
+static inline int koibl_mpmc_unreserve(koibl_mpmc *q, int b) {
+    return b ? koibl_amoadd(&q->credits, b) : q->credits;
 }
 // Commits n <= b items under a reservation of b, and returns the rest.
-static inline void koibl_mpmc_commit(koibl_mpmc *q, const int *items, int n, int b, int cap) {
+// *orr: ready before (1 << 30 if n is 0), *oc: the credits before the rest
+// went back (1 << 30 if none did).
+static inline void koibl_mpmc_commit_w(koibl_mpmc *q, const int *items, int n, int b, int cap, int *orr, int *oc) {
+    *orr = 1 << 30;
+    *oc = 1 << 30;
     if (n > 0) {
         int t = koibl_amoadd(&q->tail, n);
         int m = cap - 1;
@@ -611,9 +631,13 @@ static inline void koibl_mpmc_commit(koibl_mpmc *q, const int *items, int n, int
         koibl_fence();
         for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
         koibl_fence();
-        koibl_amoadd(&q->ready, n);
+        *orr = koibl_amoadd(&q->ready, n);
     }
-    if (b > n) koibl_amoadd(&q->credits, b - n);
+    if (b > n) *oc = koibl_amoadd(&q->credits, b - n);
+}
+static inline void koibl_mpmc_commit(koibl_mpmc *q, const int *items, int n, int b, int cap) {
+    int orr, oc;
+    koibl_mpmc_commit_w(q, items, n, b, cap, &orr, &oc);
 }
 
 /* ------------------------------------------------------------ Q4 counter */
@@ -898,6 +922,10 @@ void koibl_yield(void);
 // only once it has changed: a stage waiting on another stage's progress
 // costs a load per scan, not a switch.
 void koibl_yield_on(const volatile int32_t *word, int32_t seen);
+// The tile of its cell running this step (a stage may move between steps):
+// for checking koibl_proto_tiles.
+static inline int koibl_tile_x(void) { extern int __bsg_x; return __bsg_x; }
+static inline int koibl_tile_y(void) { extern int __bsg_y; return __bsg_y; }
 #else
 /* ================================================================
  * The stage API on a host (koibl_run_host, and x86's CPU runtime)
@@ -949,6 +977,10 @@ koibl_io *koibl_stage_io(void);
 void *koibl_ptr(koibl_dptr d);
 void koibl_yield(void);
 void koibl_yield_on(const volatile int32_t *word, int32_t seen);
+// The CPU runtime's worker: the tile it stands for (0, 0 elsewhere on a host).
+extern _Thread_local int koibl__tile_xy;
+static inline int koibl_tile_x(void) { return koibl__tile_xy & 0xffff; }
+static inline int koibl_tile_y(void) { return koibl__tile_xy >> 16; }
 #endif
 
 // A stage instance's indexes (milestone14.md): 32 bytes just before its
@@ -4305,6 +4337,8 @@ static void co_yield_why(int why) {
 }
 static void co_yield(void) { co_yield_why(1); }
 
+_Thread_local int koibl__tile_xy;
+
 void koibl_yield_on(const volatile int32_t *word, int32_t seen) {
     if (!co_current()) { koibl__puts("koibl_yield_on: not in a blocking stage\n"); koibl__abort(); }
     koibl_io *io = &((koibl_stage *)co_current()->arg)->co_io;
@@ -4835,6 +4869,18 @@ uint64_t koibl_cycles(void) {
 //     stage and workers yield the CPU at random between steps, so other
 //     interleavings come up;
 //   - KOIBL_X86_SERIAL=1: koibl_run is koibl_run_host, as before.
+//
+// KOIBL_CPU_READY=1 (milestone14.md P2): ready masks in place of the scan.
+// Each stage is a bit in a mask word; a word holds one proto's instances in
+// one cell (or a cell's koibl_stage_new stages), downstream first. A set bit
+// says "look at it": a worker takes it (amoand), claims the stage, steps it,
+// releases the claim, tests it again and sets its bit if it can still run.
+// The events that make a stage runnable set the bits of the stages they may
+// wake: a commit or a close the queue's consumers, credits back (a pop, an
+// unreserve, a commit's leftover, a failed reserve) its producers. A stage
+// waiting on a word (koibl_yield_on) is polled by idle workers. Worker t is
+// tile (t % 2, t / 2 % 2) of a 2x2 cell (fewer threads: each takes several
+// tiles), and takes only the words whose tile rectangle holds its tile.
 // Stats: cycles are nanoseconds; steps counts steps that made progress.
 #include <pthread.h>
 #include <sched.h>
@@ -4857,7 +4903,15 @@ typedef struct {
     int coro;                             // a blocking stage
     koibl_mpmc *in[KOIBL_STAGE_IO], *out[KOIBL_STAGE_IO];
     int bound[KOIBL_STAGE_IO], cap[KOIBL_STAGE_IO];
+    int word, bit;                        // its ready bit (KOIBL_CPU_READY)
+    int tmask;                            // the tiles of the 2x2 cell that may run it (bit y * 2 + x)
+    int takes, empty, ep[4];              // KOIBL_CPU_READY=3: bits taken, of them no step (racy counts)
+    struct cwake *iw[KOIBL_STAGE_IO], *ow[KOIBL_STAGE_IO];   // its queues' wake lists
 } cstage;
+
+// A queue's wake lists: the words and bits of its consumers and producers,
+// and its producers' smallest bound (credits below it wake none).
+typedef struct cwake { int n_c, n_p, min_bound, max_bound; int *cw, *cb, *pw, *pb; } cwake;
 
 typedef struct {
     int n, bulk, jitter, buf_words;
@@ -4873,13 +4927,44 @@ typedef struct {
     uint64_t c0;
     pthread_t dog;
     koibl_api *api;                       // the workers' current api
+    int ready, n_words;                   // KOIBL_CPU_READY: the masks
+    volatile int *mask;                   // word w at mask[w * 16] (its own cache line)
+    koibl_rect *wrect;                    // per word: its tiles (w 0: all)
+    int *wst;                             // per word: 32 stage indexes (in st)
+    cwake *qw;                            // per queue
+    int n_qw;
+    int scan_stats;                       // KOIBL_CPU_SCAN_STATS=1: the scan's claims, likewise
+    volatile int takes, empty_takes, spurious;      // bits taken; of them, no step made (KOIBL_CPU_READY=2 prints them)
 } crt;
 
 // at: where the worker is, for the watchdog's report: -1 scanning, else
 // stage * 8 + AT_STEP, AT_POP (in koibl_pop), AT_COMMIT.
 enum { AT_STEP = 1, AT_POP = 2, AT_COMMIT = 3 };
-typedef struct { crt *r; int id; uint64_t rng; pthread_t th; volatile int at; } cworker;
+typedef struct { crt *r; int id; uint64_t rng; pthread_t th; volatile int at; int *elig, *wtile, n_elig, tmask; } cworker;
 static _Thread_local cworker *self;
+
+// Ready masks (KOIBL_CPU_READY): set bits b of the listed words.
+static void cpu_wake(crt *r, int n, const int *wd, const int *b) {
+    for (int k = 0; k < n; k++) {
+        volatile int *m = &r->mask[wd[k] * 16];
+        if ((*m & b[k]) != b[k]) koibl_amoor(m, b[k]);
+    }
+}
+// After a close of q, or a commit that found it empty (ready <= 0 before:
+// pops in flight take ready below 0): its consumers may run.
+static void cpu_wake_c(crt *r, cwake *x) { if (r->ready) cpu_wake(r, x->n_c, x->cw, x->cb); }
+static void cpu_wake_commit(crt *r, cwake *x, int old_ready) {
+    if (old_ready <= 0 && !r->bulk) cpu_wake_c(r, x);   // bulk: only the close wakes
+}
+// Credits went from oc to oc + n on q: its producers may run if that
+// crossed one of their bounds.
+static void cpu_wake_p(crt *r, cwake *x, int oc, int n) {
+    if (r->ready && n > 0 && oc < x->max_bound && oc + n >= x->min_bound) cpu_wake(r, x->n_p, x->pw, x->pb);
+}
+static void cpu_arm(crt *r, cstage *c) {
+    volatile int *m = &r->mask[c->word * 16];
+    if (!(*m >> c->bit & 1)) koibl_amoor(m, 1 << c->bit);
+}
 
 static uint64_t now_ns(void) {
     struct timespec t;
@@ -4897,7 +4982,14 @@ static int cpu_pop(struct koibl_hio *h, int i, int *out, int max) {
     if (max <= 0) return 0;
     const int at = self->at;
     self->at = (at & ~7) | AT_POP;
-    const int n = koibl_mpmc_try_pop(c->in[i], out, max);
+    koibl_mpmc *q = c->in[i];
+    int oc, orr;
+    const int n = koibl_mpmc_try_pop_w(q, out, max, &oc, &orr);
+    if (self->r->ready) {
+        if (n > 0) cpu_wake_p(self->r, c->iw[i], oc, n);
+        // it gave back what it over-claimed: ready may have come up from 0
+        if (n < max && orr <= 0 && orr + (max - n) > 0) cpu_wake_c(self->r, c->iw[i]);
+    }
     self->at = at;
     return n;
 }
@@ -4906,19 +4998,27 @@ static int cpu_pop(struct koibl_hio *h, int i, int *out, int max) {
 static void cpu_close(struct koibl_hio *h, int o) {
     cstage *c = h->rt;
     if (h->held >> o & 1) {
-        koibl_mpmc_commit(c->out[o], h->buf[o], h->count[o], c->bound[o], c->cap[o]);
+        int orr, oc;
+        koibl_mpmc_commit_w(c->out[o], h->buf[o], h->count[o], c->bound[o], c->cap[o], &orr, &oc);
         h->held &= ~(1 << o);
+        cpu_wake_p(self->r, c->ow[o], oc, c->bound[o] - h->count[o]);
     }
     koibl_fence();
     koibl_amoadd(&c->out[o]->open, -1);
+    cpu_wake_c(self->r, c->ow[o]);
 }
 
 // Out of room on output o (a blocking stage): commit, then reserve again.
 static int cpu_refill(struct koibl_hio *h, int o) {
     cstage *c = h->rt;
-    koibl_mpmc_commit(c->out[o], h->buf[o], h->count[o], c->bound[o], c->cap[o]);
+    int orr, oc;
+    koibl_mpmc_commit_w(c->out[o], h->buf[o], h->count[o], c->bound[o], c->cap[o], &orr, &oc);
+    cpu_wake_commit(self->r, c->ow[o], orr);
+    cpu_wake_p(self->r, c->ow[o], oc, c->bound[o] - h->count[o]);   // the leftover
     h->count[o] = 0;
-    if (koibl_mpmc_reserve(c->out[o], c->bound[o])) return 1;
+    const int ok = koibl_mpmc_reserve_w(c->out[o], c->bound[o], &oc);
+    if (!ok) cpu_wake_p(self->r, c->ow[o], oc, c->bound[o]);   // the failed reserve's give-back
+    if (ok) return 1;
     h->held &= ~(1 << o);
     return 0;
 }
@@ -4970,7 +5070,7 @@ static void finish_stage(crt *r, cstage *c) {
     koibl_fence();
     const int cl = c->s->closed;
     for (int o = 0; o < c->n_out; o++)
-        if (!(cl >> o & 1)) koibl_amoadd(&c->out[o]->open, -1);
+        if (!(cl >> o & 1)) { koibl_amoadd(&c->out[o]->open, -1); cpu_wake_c(r, c->ow[o]); }
     c->done = 1;
     koibl_fence();
     if (koibl_amoadd(&r->done_count, 1) == r->n - 1) r->end_ns = now_ns();
@@ -4989,11 +5089,15 @@ static int try_step(crt *r, cstage *c, int *buf, cworker *w) {
     for (o = 0; o < c->n_out; o++) {
         h->buf[o] = buf + used;
         used += c->bound[o];
-        if (!(cl >> o & 1) && !koibl_mpmc_reserve(c->out[o], c->bound[o])) break;
+        int oc;
+        if (!(cl >> o & 1) && !koibl_mpmc_reserve_w(c->out[o], c->bound[o], &oc)) {
+            cpu_wake_p(r, c->ow[o], oc, c->bound[o]);   // the failed reserve gave its credits back
+            break;
+        }
     }
     if (o < c->n_out) {
         while (o-- > 0)
-            if (!(cl >> o & 1)) koibl_mpmc_unreserve(c->out[o], c->bound[o]);
+            if (!(cl >> o & 1)) cpu_wake_p(r, c->ow[o], koibl_mpmc_unreserve(c->out[o], c->bound[o]), c->bound[o]);
         return 0;
     }
     if (r->jitter && (rnd(&w->rng) & 7) == 0) sched_yield();
@@ -5014,18 +5118,78 @@ static int try_step(crt *r, cstage *c, int *buf, cworker *w) {
     w->at = (int)(c - r->st) * 8 + AT_COMMIT;
     if (st == KOIBL_BLOCKED) {
         for (o = 0; o < c->n_out; o++)
-            if (h->held >> o & 1) koibl_mpmc_unreserve(c->out[o], c->bound[o]);
+            if (h->held >> o & 1) cpu_wake_p(r, c->ow[o], koibl_mpmc_unreserve(c->out[o], c->bound[o]), c->bound[o]);
         if (c->coro || pending == KOIBL__WAIT_WORD || c->pending == KOIBL__WAIT_WORD) c->pending = pending;
         w->at = -1;
         return 0;
     }
     c->pending = pending;
     for (o = 0; o < c->n_out; o++)
-        if (h->held >> o & 1) koibl_mpmc_commit(c->out[o], h->buf[o], h->count[o], c->bound[o], c->cap[o]);
+        if (h->held >> o & 1) {
+            int orr, oc;
+            koibl_mpmc_commit_w(c->out[o], h->buf[o], h->count[o], c->bound[o], c->cap[o], &orr, &oc);
+            cpu_wake_commit(r, c->ow[o], orr);
+            cpu_wake_p(r, c->ow[o], oc, c->bound[o] - h->count[o]);
+        }
     if (st == KOIBL_DONE) finish_stage(r, c);
     koibl_amoadd(&r->steps, 1);
     w->at = -1;
     return 1;
+}
+
+// Can c run now (the ready masks' test, after a release)?
+static int cpu_runnable(crt *r, cstage *c) {
+    int final;
+    return !c->done && has_room(c) && has_work(r, c, &final, 1);
+}
+
+// The worker loop on ready masks: take a bit, claim, step, release, test again.
+static void worker_ready(cworker *w, int *buf) {
+    crt *r = w->r;
+    int idle = 0;
+    while (r->done_count < r->n && !r->stop) {
+        int ran = 0, took = 0;
+        const int nw = w->n_elig;
+        const int start = r->jitter && nw ? (int)(rnd(&w->rng) % (uint64_t)nw) : 0;
+        for (int k = 0; k < nw && !took; k++) {
+            const int wd = w->elig[(start + k) % nw];
+            volatile int *m = &r->mask[wd * 16];
+            unsigned v;
+            while (!took && (v = (unsigned)*m) != 0) {
+                int b = __builtin_ctz(v);
+                if (r->jitter) {                  // a random set bit
+                    const unsigned rot = (unsigned)(rnd(&w->rng) & 31);
+                    const unsigned x = rot ? (v >> rot | v << (32 - rot)) : v;
+                    b = (int)((__builtin_ctz(x) + rot) & 31);
+                }
+                if (!(koibl_amoand(m, ~(1 << b)) >> b & 1)) continue;   // another worker took it
+                took = 1;
+                koibl__tile_xy = w->wtile[(start + k) % nw];
+                cstage *c = &r->st[r->wst[wd * 32 + b]];
+                // Test, then claim, as the scan does. Can't run: the bit was a
+                // hint (the event that makes it runnable sets it again).
+                if (!cpu_runnable(r, c)) { if (r->ready > 1) koibl_amoadd(&r->spurious, 1); break; }
+                if (koibl_amoswap(&c->claim, 1)) break;   // its runner tests it again after
+                const int p0 = c->pending;
+                if (!c->done) ran = try_step(r, c, buf, w);
+                if (r->ready > 2 && !ran) c->ep[p0 == KOIBL__WAIT_WORD ? 3 : p0 >= 2 ? 2 : p0]++;
+                koibl_fence();
+                c->claim = 0;
+                koibl_fence();
+                if (cpu_runnable(r, c)) cpu_arm(r, c);
+                if (r->ready > 1) { koibl_amoadd(&r->takes, 1); if (!ran) koibl_amoadd(&r->empty_takes, 1); }
+                if (r->ready > 2) { c->takes++; c->empty += !ran; }
+            }
+        }
+        if (!took)                            // poll the stages waiting on a word
+            for (int i = 0; i < r->n; i++) {
+                cstage *c = &r->st[i];
+                if (c->pending == KOIBL__WAIT_WORD && !c->done && *c->watch != c->seen) cpu_arm(r, c);
+            }
+        if (ran) idle = 0;
+        else if (++idle >= 16) { sched_yield(); idle = 0; }
+        if (r->jitter && ran && (rnd(&w->rng) & 15) == 0) sched_yield();
+    }
 }
 
 static void *worker(void *arg) {
@@ -5036,17 +5200,21 @@ static void *worker(void *arg) {
     w->at = -1;
     int *buf = malloc(sizeof(int) * (size_t)(r->buf_words ? r->buf_words : 1));
     int idle = 0;
+    if (r->ready) { worker_ready(w, buf); free(buf); return NULL; }
     while (r->done_count < r->n && !r->stop) {
         int ran = 0;
         const int start = r->jitter ? (int)(rnd(&w->rng) % (uint64_t)r->n) : 0;
         for (int pass = 0; pass < 2 && !ran; pass++)
         for (int k = 0; k < r->n && !ran; k++) {
             cstage *c = &r->st[(start + k) % r->n];
-            if (c->done || c->claim) continue;
+            if (c->done || c->claim || !(c->tmask & w->tmask)) continue;
             int final;
             if (!has_room(c) || !has_work(r, c, &final, pass ? 1 : c->batch)) continue;
             if (koibl_amoswap(&c->claim, 1)) continue;
+            const int t = __builtin_ctz((unsigned)(c->tmask & w->tmask));
+            koibl__tile_xy = (t & 1) | (t >> 1) << 16;
             if (!c->done) ran = try_step(r, c, buf, w);
+            if (r->scan_stats) { koibl_amoadd(&r->takes, 1); if (!ran) koibl_amoadd(&r->empty_takes, 1); }
             koibl_fence();
             c->claim = 0;
         }
@@ -5069,8 +5237,10 @@ static void dump(koibl_graph *g, crt *r, cworker *w, int threads) {
            env_int("KOIBL_CPU_TIMEOUT", 5), r->done_count, r->n);
     for (int i = 0; i < r->n; i++) {
         cstage *c = &r->st[i];
-        printf("  stage %d %-16s done=%d pending=%d in=[", c->s->idx,
+        printf("  stage %d %-16s done=%d pending=%d", c->s->idx,
                koibl__stage_name(c->s), c->done, c->pending);
+        if (r->ready) printf(" bit=%d/%d(%d)", c->word, c->bit, r->mask[c->word * 16] >> c->bit & 1);
+        printf(" in=[");
         for (int k = 0; k < c->n_in; k++) printf("%sq%d", k ? " " : "", c->s->in[k]->idx);
         printf("] out=[");
         for (int k = 0; k < c->n_out; k++) printf("%sq%d/%d", k ? " " : "", c->s->out[k]->idx, c->bound[k]);
@@ -5111,6 +5281,88 @@ static void *watchdog(void *arg) {
 
 static cworker cpu_w[MAX_THREADS];
 
+// KOIBL_CPU_READY: the mask words (one per proto per cell, downstream
+// first, 32 stages a word at most), every bit set, and the wake lists.
+static void cpu_ready_setup(koibl_graph *g, crt *r) {
+    const int n = r->n;
+    int *wkey = malloc(sizeof(int) * 3 * (size_t)(n ? n : 1)), *wn = calloc(n ? n : 1, sizeof(int));
+    r->wrect = calloc(n ? n : 1, sizeof *r->wrect);
+    r->wst = malloc(sizeof(int) * 32 * (size_t)(n ? n : 1));
+    int nw = 0;
+    for (int i = 0; i < n; i++) {
+        cstage *c = &r->st[i];
+        const koibl_stage *s = c->s;
+        const int pk = s->proto ? s->proto->idx : -1;
+        int w = 0;
+        for (; w < nw; w++)
+            if (wkey[3 * w] == pk && wkey[3 * w + 1] == s->cell && wn[w] < 32 &&
+                !memcmp(&r->wrect[w], &s->tiles, sizeof s->tiles)) break;
+        if (w == nw) { wkey[3 * w] = pk; wkey[3 * w + 1] = s->cell; r->wrect[w] = s->tiles; nw++; }
+        c->word = w; c->bit = wn[w];
+        r->wst[w * 32 + wn[w]++] = i;
+    }
+    r->n_words = nw;
+    r->mask = aligned_alloc(64, sizeof(int) * 16 * (size_t)(nw ? nw : 1));
+    memset((void *)r->mask, 0, sizeof(int) * 16 * (size_t)(nw ? nw : 1));
+    for (int w = 0; w < nw; w++) r->mask[w * 16] = (int)(wn[w] == 32 ? 0xffffffffu : (1u << wn[w]) - 1);
+    // the wake lists: per queue, its consumers' and producers' (word, bits)
+    const int nq = g->n_queues;
+    r->qw = calloc(nq ? nq : 1, sizeof *r->qw);
+    for (int q = 0; q < nq; q++) {
+        cwake *x = &r->qw[q];
+        x->cw = calloc(2 * (size_t)(nw ? nw : 1), sizeof(int)); x->cb = x->cw + nw;
+        x->pw = calloc(2 * (size_t)(nw ? nw : 1), sizeof(int)); x->pb = x->pw + nw;
+        x->min_bound = 1 << 30;
+    }
+    for (int i = 0; i < n; i++) {
+        cstage *c = &r->st[i];
+        for (int k = 0; k < c->n_in; k++) {
+            cwake *x = &r->qw[c->s->in[k]->idx];
+            int j = 0;
+            while (j < x->n_c && x->cw[j] != c->word) j++;
+            if (j == x->n_c) { x->cw[j] = c->word; x->n_c++; }
+            x->cb[j] |= 1 << c->bit;
+            c->iw[k] = x;
+        }
+        for (int k = 0; k < c->n_out; k++) {
+            cwake *x = &r->qw[c->s->out[k]->idx];
+            int j = 0;
+            while (j < x->n_p && x->pw[j] != c->word) j++;
+            if (j == x->n_p) { x->pw[j] = c->word; x->n_p++; }
+            x->pb[j] |= 1 << c->bit;
+            if (c->bound[k] < x->min_bound) x->min_bound = c->bound[k];
+            if (c->bound[k] > x->max_bound) x->max_bound = c->bound[k];
+            c->ow[k] = x;
+        }
+    }
+    free(wkey); free(wn);
+}
+
+// The words worker t may take: those whose tile rectangle holds one of its
+// tiles (tile i of the 2x2 cell is worker i % threads).
+static void cpu_ready_elig(crt *r, cworker *w, int threads) {
+    w->elig = malloc(sizeof(int) * 2 * (size_t)(r->n_words ? r->n_words : 1));
+    w->wtile = w->elig + (r->n_words ? r->n_words : 1);
+    w->n_elig = 0;
+    for (int wd = 0; wd < r->n_words; wd++) {
+        const koibl_rect t = r->wrect[wd];
+        int tile = -1;                        // the first of its tiles in the rectangle
+        for (int i = 0; i < 4 && tile < 0; i++) {
+            const int x = i % 2, y = i / 2;
+            const int mine = threads >= 4 ? w->id % 4 == i : i % threads == w->id;
+            if (mine && (t.w <= 0 || (x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h))) tile = x | y << 16;
+        }
+        if (tile >= 0) { w->wtile[w->n_elig] = tile; w->elig[w->n_elig++] = wd; }
+    }
+}
+
+static void cpu_ready_free(crt *r, int threads) {
+    if (!r->ready) return;
+    for (int q = 0; q < r->n_qw; q++) { free(r->qw[q].cw); free(r->qw[q].pw); }
+    free(r->qw); free(r->wst); free(r->wrect); free((void *)r->mask);
+    for (int t = 0; t < threads; t++) { free(cpu_w[t].elig); cpu_w[t].elig = NULL; }
+}
+
 // Starts the workers and the watchdog; NULL if the graph doesn't check.
 static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
     int order[g->n_stages + 1];
@@ -5132,6 +5384,8 @@ static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
     r->api = koibl_get_api();
     r->st = aligned_alloc(64, sizeof(cstage) * (size_t)(g->n_stages ? g->n_stages : 1));
     memset(r->st, 0, sizeof(cstage) * (size_t)(g->n_stages ? g->n_stages : 1));
+    r->ready = env_int("KOIBL_CPU_READY", 0);
+    r->scan_stats = !r->ready && env_int("KOIBL_CPU_SCAN_STATS", 0);
     r->q = calloc(g->n_queues ? g->n_queues : 1, sizeof *r->q);
     for (int q = 0; q < g->n_queues; q++) {
         koibl_queue *cq = g->queues[q];
@@ -5151,6 +5405,12 @@ static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
         c->coro = s->coro;
         c->n_in = s->n_in; c->n_out = s->n_out;
         c->batch = s->batch > 1 ? s->batch : 1;
+        c->tmask = 0;
+        for (int t = 0; t < 4; t++) {
+            const int x = t % 2, y = t / 2;
+            if (s->tiles.w <= 0 || (x >= s->tiles.x && x < s->tiles.x + s->tiles.w && y >= s->tiles.y && y < s->tiles.y + s->tiles.h))
+                c->tmask |= 1 << t;
+        }
         int used = 0;
         for (int k = 0; k < s->n_in; k++) c->in[k] = r->q[s->in[k]->idx];
         for (int k = 0; k < s->n_out; k++) {
@@ -5161,6 +5421,7 @@ static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
         }
         if (used > r->buf_words) r->buf_words = used;
     }
+    if (r->ready) { cpu_ready_setup(g, r); r->n_qw = g->n_queues; }
     g->ran_on_host = 1;
     g->ran_cpu = 1;
     koibl__ran_on_host = 1;
@@ -5172,6 +5433,9 @@ static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
     for (int t = 0; t < threads; t++) {
         cpu_w[t] = (cworker){ .r = r, .id = t, .rng = (seed * 0x9e3779b97f4a7c15ull) ^ (uint64_t)(t + 1) * 0xbf58476d1ce4e5b9ull };
         if (!cpu_w[t].rng) cpu_w[t].rng = 1;
+        for (int i = 0; i < 4; i++)                // the tiles it stands for
+            if (threads >= 4 ? t % 4 == i : i % threads == t) cpu_w[t].tmask |= 1 << i;
+        if (r->ready) cpu_ready_elig(r, &cpu_w[t], threads);
         pthread_create(&cpu_w[t].th, NULL, worker, &cpu_w[t]);
     }
     pthread_create(&r->dog, NULL, watchdog, r);
@@ -5204,12 +5468,20 @@ static koibl_run_stats cpu_finish(koibl_graph *g, crt *r) {
     }
     st.cycles = (st.error || !r->end_ns ? now_ns() : r->end_ns) - r->c0;
     st.steps = (uint32_t)r->steps;
+    if (r->ready > 1) printf("koibl_run (CPU): %d steps, %d bits taken, %d of them no step, %d more could not run\n", r->steps, r->takes, r->empty_takes, r->spurious);
+    if (r->scan_stats) printf("koibl_run (CPU): %d steps, %d stages claimed, %d of them no step\n", r->steps, r->takes, r->empty_takes);
+    if (r->ready > 2)
+        for (int i = 0; i < r->n; i++)
+            if (r->st[i].empty) printf("  stage %d %-16s taken %d, no step %d (pending 0 %d, 1 %d, input %d, word %d)\n", r->st[i].s->idx,
+                                       koibl__stage_name(r->st[i].s), r->st[i].takes, r->st[i].empty,
+                                       r->st[i].ep[0], r->st[i].ep[1], r->st[i].ep[2], r->st[i].ep[3]);
     if (st.error) dump(g, r, w, threads);
     for (int q = 0; q < g->n_queues; q++) {
         g->queues[q]->cpu_hwm = (uint32_t)r->q[q]->hwm;
         free(r->q[q]);
     }
     free(r->q);
+    cpu_ready_free(r, threads);
     free(r->st);
     free(r);
     return st;

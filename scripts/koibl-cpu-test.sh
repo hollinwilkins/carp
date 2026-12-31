@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # koibl's tests on the CPU runtime (koibl.h, on this host; bringup.md B27):
 # each test built for the CPU runtime, run once as written (1-4 workers), then with
-# KOIBL_CPU_JITTER for several seeds and 2, 3 and 8 threads.
+# KOIBL_CPU_JITTER for several seeds and 2, 3 and 8 threads; each on the scan
+# and on the ready masks (KOIBL_CPU_READY=1, milestone14.md P2).
 #
 #   scripts/koibl-cpu-test.sh [TEST...]   (default: order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum ... handles handles-debug handles-misuse spmc spmc-on spill protos)
 #
@@ -69,10 +70,13 @@ for t in "${TESTS[@]}"; do
     esac
     n0=$fails
     check "$t"
-    runs=$((1 + 3 * SEEDS))
+    check "$t" KOIBL_CPU_READY=1
+    runs=$((2 + 6 * SEEDS))
     if [[ $t == hostq* ]]; then check "$t" KOIBL_X86_SERIAL=1; runs=$((runs + 1)); fi
     for seed in $(seq 1 "$SEEDS"); do
-        for w in 2 3 8; do check "$t" KOIBL_CPU_JITTER=1 KOIBL_CPU_SEED="$seed" KOIBL_CPU_WORKERS="$w"; done
+        for rd in 0 1; do
+            for w in 2 3 8; do check "$t" KOIBL_CPU_READY="$rd" KOIBL_CPU_JITTER=1 KOIBL_CPU_SEED="$seed" KOIBL_CPU_WORKERS="$w"; done
+        done
     done
     ((fails == n0)) && echo "$t: PASS ($runs runs)"
 done
