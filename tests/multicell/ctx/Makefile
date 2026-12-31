@@ -41,7 +41,8 @@
 
 # tests/multicell/ctx: from tests/multicell/interpod (bsg_replicant examples/cuda/test_empty_parallel/Makefile)
 # (license above). Needs the machine with rtl/koibl_ctx applied. SEED, SETS and
-# LEN are gen.py's; ITEMS is a multiple of 4.
+# LEN are gen.py's; ITEMS is a multiple of 4. WORK: the stealing test's loop
+# iterations an item. KDEFS=-DNO_FENCE breaks its protocol, on purpose.
 REPLICANT_PATH:=$(shell git rev-parse --show-toplevel)
 
 include $(REPLICANT_PATH)/environment.mk
@@ -53,6 +54,8 @@ SEED ?= 1
 SETS ?= 2
 LEN ?= 120
 ITEMS ?= 128
+WORK ?= 40
+KDEFS ?=
 
 ###############################################################################
 # Host code compilation flags and flow
@@ -102,6 +105,7 @@ progs.rvo: progs.S
 
 RISCV_DEFINES += -Dbsg_tiles_X=$(TILE_GROUP_DIM_X)
 RISCV_DEFINES += -Dbsg_tiles_Y=$(TILE_GROUP_DIM_Y)
+RISCV_DEFINES += -DWORK=$(WORK) $(KDEFS)
 
 include $(EXAMPLES_PATH)/cuda/riscv.mk
 

@@ -21,7 +21,7 @@ int kernel_ctx_main(int argc, char **argv)
                 const int n = TX * TY;
                 hb_mc_eva_t out, mem;
                 BSG_CUDA_CALL(hb_mc_device_pod_malloc(&device, pod, n * RESULTS * 4, &out));
-                BSG_CUDA_CALL(hb_mc_device_pod_malloc(&device, pod, n * MEM_WORDS * 4, &mem));
+                BSG_CUDA_CALL(hb_mc_device_pod_malloc(&device, pod, n * MEM_WORDS * 4 + 0x84000, &mem));
                 static uint32_t R[64 * RESULTS];
                 memset(R, 0, sizeof R);
                 BSG_CUDA_CALL(hb_mc_device_pod_memcpy_to_device(&device, pod, out, R, n * RESULTS * 4));
@@ -30,9 +30,10 @@ int kernel_ctx_main(int argc, char **argv)
                 BSG_CUDA_CALL(hb_mc_device_pod_kernel_enqueue(&device, pod, grid, tg, "kernel_ctx", 4, a));
                 BSG_CUDA_CALL(hb_mc_device_pod_kernels_execute(&device, pod));
                 BSG_CUDA_CALL(hb_mc_device_pod_memcpy_to_host(&device, pod, R, out, n * RESULTS * 4));
+                uint32_t stolen = 0, lost = 0, ord = 0;
                 for (int t = 0; t < n; t++) {
                         const uint32_t *q = R + t * RESULTS;
-                        const int bad = q[R_DONE] != 0x600d || q[R_ISO_BAD] || q[R_CHAIN_BAD] || q[R_STREAM_BAD] || q[R_LANE_READ] != 100;
+                        const int bad = q[R_DONE] != 0x600d || q[R_ISO_BAD] || q[R_CHAIN_BAD] || q[R_STREAM_BAD] || q[R_LANE_READ] != 100 || q[R_ST_BAD] || q[R_ORD_BAD];
                         fail |= bad;
                         printf("ctx: pod %u tile %d: %s\n", (unsigned)pod, t, bad ? "WRONG" : "ok");
                         printf("ctx:   isolation: %u wrong in %d sets (first %x: alone %08x, among eight %08x), %u switches\n",
@@ -44,7 +45,15 @@ int kernel_ctx_main(int argc, char **argv)
                                (double)q[R_CHAIN4_CYC] / ITEMS, (double)q[R_CHAIN4_SW] / ITEMS);
                         printf("ctx:   stream: %u wrong, %.1f cycles an item, %u of %u idle; token: %.1f cycles a round trip; lane read %u\n",
                                q[R_STREAM_BAD], (double)q[R_STREAM_CYC] / ITEMS, q[R_STREAM_IDLE], q[R_STREAM_CYC], q[R_TOKEN_CYC] / 64., q[R_LANE_READ]);
+                        printf("ctx:   stealing: %u wrong, %u cycles without, %u with; stole %u steps in %u asks; lost %u; its 3 stages ran on tiles %x\n",
+                               q[R_ST_BAD], q[R_ST_CYC], q[R_ST_CYC_STEAL], q[R_ST_STEPS], q[R_ST_ASKS], q[R_ST_LOST], q[R_ST_WHO]);
+                        if (!t) printf("ctx:   order: %u of %u steps saw old memory\n", q[R_ORD_BAD], ITEMS * 16);
+                        else printf("ctx:   order: stole %u\n", q[R_ORD_STOLEN]);
+                        ord += q[R_ORD_STOLEN];
+                        stolen += q[R_ST_STEPS]; lost += q[R_ST_LOST];
                 }
+                if (!ord) fail = 1;
+                if (stolen != lost || !stolen) { printf("ctx: %u steps stolen, %u lost\n", stolen, lost); fail = 1; }
                 BSG_CUDA_CALL(hb_mc_device_pod_program_finish(&device, pod));
         }
         BSG_CUDA_CALL(hb_mc_device_finish(&device));
