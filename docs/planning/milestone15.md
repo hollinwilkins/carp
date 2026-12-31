@@ -1,6 +1,6 @@
-# Proposal: koibl's scheduler in RTL (after M14)
+# Milestone 15: koibl's scheduler in RTL
 
-Status: **proposed** (2026-12-30), not yet a numbered milestone. Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
+Status: **in progress** (2026-12-30): H0 (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -46,6 +46,7 @@ A unit on the mesh wouldn't make a round trip any shorter, at the same ~16 cycle
 ## 2. Decisions this starts from
 
 - **A unit beside every tile, partitioned by pinning** (*from user*: "I like option 1, and I think it is a fine tradeoff"). Each tile's socket holds its vanilla core and a small unit. Every stage instance is pinned to one tile, and its ready bit lives in that tile's unit. That tile alone takes it, so the units never need to agree with each other, and no tile position is given up (Q1). The price is that a stage can't move to an idle tile; H0 measures what that costs (Q10).
+- **The tile I-cache stays 4 KB** (*from user*: "I don't want to increase I-cache size"). The gains have to come from less code on the step path. An 8 KB I-cache bitstream was planned for H0 and dropped before it was built.
 - **The scheduler unit first, the queue unit second.** The scheduler unit is bit vectors and a priority encoder, the simplest RTL here, and it removes the code that P4 showed is costly. The queue counter unit (§5) is harder (ordering, reorder windows), and it waits for the scheduler unit's numbers.
 - **Queue data stays in DRAM, and the number of queues stays unlimited.** Only state and counters move into RTL. Each tile's unit holds the counters of the queues it owns, up to a fixed number (*from user*: "Also, you can limit the number of queues per tile to something reasonable"; Q7): 32 to start. A program may have any number of queues, but at most 32 owned by one tile, and the host refuses a placement with more, as it refuses others. That replaces the counter cache chosen first (*from user*: "I think a counter cache is the way to go"). With a fixed table there are no misses, no evictions and no write-backs during a run. Bulk mode's queues hold 14k items, and on-chip memory can't hold them. On-chip queues, where a push is a store and a pop is a load, are not planned.
 - **The software path stays.** koibl runs on x86, with BlackParrot as the host, and on bitstreams without the unit. The unit is a build option, `-DKOIBL_HWSCHED`, as `-DKOIBL_READY` was. The x86 runtime gets a C model of the unit, so the protocol runs under the random interleavings of `scripts/koibl-cpu-test.sh`.
@@ -57,7 +58,7 @@ A unit on the mesh wouldn't make a round trip any shorter, at the same ~16 cycle
 
 | Phase | What | Gate |
 |---|---|---|
-| H0 | Before any RTL, on today's software: what pinning costs, with every instance pinned to one tile through 1×1 tile rectangles (M14), against the same programs unpinned. And the cheap alternatives: an 8 KB I-cache bitstream (`bsg_machine_core_icache_entries_gp` 2048, tag width 11; set in `bsg_replicant/hardware/hardware.mk:300-302`, via `patches/`), `-Os` for koibl's runtime only, and running a runnable stage again without going back through the worker loop | The P4 table again, pinned and unpinned. If the masks come within 3% of the scan, H1–H4 are judged on what they add beyond H0's numbers |
+| H0 | Before any RTL, on today's software: what pinning costs, with every instance pinned to one tile through 1×1 tile rectangles (M14), against the same programs unpinned. And the cheap alternatives in software: `-Os` for koibl's runtime only, and running a runnable stage again without going back through the worker loop | The P4 table again, pinned and unpinned. If the masks come within 3% of the scan, H1–H4 are judged on what they add beyond H0's numbers |
 | H1 | The scheduler unit's RTL, and its C model in the x86 runtime (`KOIBL_CPU_HWSCHED=1`). A Verilator testbench of the unit alone runs random operation sequences against the C model | The unit and the model agree on 10^6 random operations, with every operation interleaved; the x86 suite passes on the model under jitter |
 | H2 | Into the manycore through `bsg_manycore_hetero_socket`: a new type (for example 1) that holds the vanilla core and its unit, in every tile position. The host's placement pass (every instance to one tile). The tile runtime under `-DKOIBL_HWSCHED`. Cosim: one cell, then two | The board set's programs pass in cosim, one cell and across cells. The hot path's size is measured with `layout.sh` |
 | H3 | Bitstream (manycore2c with the unit) and the board set, A/B against P4's table and H0's | Reported cycles, utilization (LUTs, FFs, BRAMs) and timing at 40 MHz |

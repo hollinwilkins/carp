@@ -131,6 +131,10 @@ The KV260's A53 drives the tiles through bsg_replicant's cuda-lite runtime (`boa
 
 *From user* (2026-12-30): "I think we need to get rid of the table from tile memory entirely. What about an array of ready-to-run stages in DRAM?", and stage protos placed by cell and tile rectangles. Done: a graph is built from protos on a grid of cells, a tile runs the stages its ready masks in DRAM say may run, copying one descriptor at a time, and no stage or queue limit is left. Plan and results: [milestone14.md](milestone14.md).
 
+### 3.13 M15: koibl's scheduler in RTL
+
+*From user*: "What about moving parts of the scheduler into RTL, like queues or the masks?" A scheduler unit beside every tile, which holds the ready bits of the stages pinned to it, then a table of the queues each tile owns. The tile I-cache stays 4 KB (*from user*). Plan: [milestone15.md](milestone15.md).
+
 ### 3.13 M10 and M11: parallel scans, and a library of queue kinds
 
 M10 benchmarks alternatives to the single-owner ordered join ([milestone10.md](milestone10.md)). M11 gives `koibl_io` typed handles over queue kinds (`mpmc`, `spsc`; `spmc` was measured, dropped as a default and kept behind `-DKOIBL_SPMC`) that the host chooses ([milestone11.md](milestone11.md)). The order is M12, M13, M10, M11 (*from user*).
