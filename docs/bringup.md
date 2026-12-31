@@ -1906,3 +1906,16 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 - What would use 8 tiles: D4 F4 across cells (bigger limits, or fewer
   bridged queues, for example a merge per fine before the bridge), or a
   placement that puts both draws and fine in each cell.
+
+#### B41. Ready masks in place of the stage cache (M14, 2026-12-30)
+
+[milestone14.md](planning/milestone14.md) §4.5–4.6. The tiles' worker no longer copies every stage into DMEM (`ls[12]`, about 1,200 bytes) and scans them. Each cell has ready masks in DRAM, and a worker claims a set bit, copies that stage's 128-byte descriptor image, and runs a step.
+- **No stage limit and no per-stage table in tile memory.** 71 stages run in one cell (tests/protos `many`). Yield's free DMEM went from 512 to 1,664 bytes.
+- **kvg D4 F4 runs across manycore2c's two cells**, which B40 couldn't: 30.2M cycles on shapes-16-256 and 905M on shapes-1024-512, 0.86× and 0.84× of B40's best 8-tile runs.
+- **The runtime's microbenchmarks are slower than on the scan:** switch 1.65×, yield 1.30–1.34×, g1_koibl stream 1.22–1.37×. kvg, kvg2, prefix-sum and hostq are within 3%. The cost is the I-cache, not atomics:
+  - `tests/opbench` times DRAM operations on one tile. A load or a dependent atomic costs 15–17 cycles, an atomic nothing waits on 2–3, and a fence 3–4. An I-cache line miss costs about 17.
+  - The scan's step path was already larger than the 4 KB I-cache in these programs, so each step refetches it, and the masks' path is about 1.1 KB longer.
+  - Where every step changes stage (switch), the descriptor fetch adds about 260 cycles.
+- **The vanilla core has no `amoand`** (as R3 says: the vcache has `amoswap`, `amoadd` and `amoor`). The first P3 build hung on it. A bit stays set while its stage runs, a claim word keeps two tiles off one stage, and only the claim's holder clears the bit, with `amoadd`.
+- `__builtin_ctz` on the tiles calls libgcc's `__ctzsi2`, which the linker put on the hot runtime's I-cache lines. koibl uses an inline loop.
+- Board steps now have timeouts in `scripts/hb-arm.sh`: copy 60 s, build 120 s, load 90 s. A wedged board (one needed a power cycle during P4) fails a run instead of hanging it.

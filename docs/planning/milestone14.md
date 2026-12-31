@@ -1,6 +1,6 @@
 # Milestone 14: stage protos, and ready masks in DRAM in place of the tiles' stage table
 
-Status: **planned** (2026-12-30). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
+Status: **done** (2026-12-30): P0–P6, every done-when item (§3). The masks lose 3–65% to the scan on the runtime's microbenchmarks and are within 3% on kvg, kvg2, prefix-sum and hostq (§4.5, §4.6). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -79,8 +79,8 @@ From Claude:
 | P2 | Ready masks on the x86 runtime: one mask per proto per cell, the tile rectangles, wake-ups, the bit as the claim. The deadlock watchdog and random interleavings run over it | **Done** ([4.3](#43-p2-as-built)): the x86 suite passes on both schedulers, every test under random interleavings (`scripts/koibl-cpu-test.sh` runs each case on the scan and on the masks); 12 seeds clean on the masks |
 | P3 | Ready masks on the tiles, behind `-DKOIBL_READY`: the mask block in DRAM, take and fetch, wake on commit, pop, close and yield, each tile's proto word from the rectangles. The host lays out the masks and the per-proto descriptor arrays | **Done** ([4.4](#44-p3-as-built)): the board set passes on manycore2c, one cell and two, with the masks (`logs/m14-p3-set-ready.txt`) and on the scan (`logs/m14-p3-set-scan.txt`), tests/protos included (tile pinning checked on the tiles) |
 | P4 | A/B against the scan: switch, g1, yield, prefix-sum, hostq_bench, kvg and kvg2 on one cell and two, with the hot runtime's order pinned (`KOIBL__HOT`). DMEM freed | **Done** ([4.5](#45-p4-as-built)): both schedulers pass the board set (`logs/m14-p4-set-ready2.txt`, `logs/m14-p4-set-scan2.txt`). The masks cost 3–35% on the runtime's microbenchmarks, all of it I-cache: the runtime's step path is ~1.1 KB longer, and those programs refetch their whole path every step. The real programs (kvg, kvg2, hostq, prefix-sum) are within 2.1%. The masks become the default in P5 (done-when 6: the losses are reported). DMEM is freed in P5, with the stage cache |
-| P5 | Masks become the default. `ls[]`, `KOIBL_WORKER_MAX_STAGES` and `KOIBL_MAX_STAGES` go. kvg rewritten with protos (draw and fine as two protos, D and F as instance counts). kvg D4 F4 across cells, and a run with tile rectangles that pin draw and fine apart | Done-when items 1–5 |
-| P6 | Docs: bringup, overview, R-notes | — |
+| P5 | Masks become the default. `ls[]`, `KOIBL_WORKER_MAX_STAGES` and `KOIBL_MAX_STAGES` go. kvg rewritten with protos (draw and fine as two protos, D and F as instance counts). kvg D4 F4 across cells, and a run with tile rectangles that pin draw and fine apart | **Done** ([4.6](#46-p5-as-built)): the masks are the only scheduler on the tiles and the x86 default; no stage table or stage limit is left (71 stages in a cell pass, `tests/protos`). kvg D4 F4 runs across cells: 30.2M cycles on shapes-16-256 and 905M on shapes-1024-512, 0.86× and 0.84× of B40's best 8-tile runs. DMEM free: 512 → 1,664 bytes. The board set passes (`logs/m14-p5-set2.txt`) |
+| P6 | Docs: bringup, overview, R-notes | **Done**: bringup.md B41, overview.md's status and M14 section, R3's measured atomics. Grid check: the 4×2 single cell passes g1_koibl, yield, switch and handles |
 
 ## 4. Design
 
@@ -228,6 +228,62 @@ The fixes found on the way, each from `layout.sh` (symbol addresses against I-ca
 
 The programs that lose are the ones whose steps are a few items of trivial work, so a step is mostly runtime and every runtime byte is fetched again. Programs with real stage work (kvg, kvg2, prefix-sum, hostq) are within 2.1%. The 3% gate of §5 fails on the microbenchmarks. They are outside it only in the sense §5 allows: the cost is the I-cache, not the protocol. P5 makes the masks the default anyway: P5's goals (no stage cache, no stage limit) need them, and done-when 6 asks that the losses be reported, which is this table. P5's descriptor fetch replaces the cache's copy at the start of a run, and its own cost is measured there.
 
+### 4.6 P5, as built
+
+**One scheduler on the tiles.** The scan's tile code is gone (`-DKOIBL_READY` with it). On x86 the masks are the default and `KOIBL_CPU_READY=0` is the scan, which `scripts/koibl-cpu-test.sh` still runs on every case.
+
+**No per-stage table in DMEM** (done-when 2):
+- Tile 0's setup writes each stage's static words as a 128-byte image, `koibl_stage_img`, in the layout of the tile's copy.
+  - The first half holds what a test of the stage reads: its port counts and kinds, its queues and its bounds.
+  - The second half holds what a step adds: its function, State, output capacities and wake-up thresholds.
+- A tile copies the image when it claims the stage (`fetch`) and keeps it while it runs that stage again (`cl_j`). `poll` copies only the first half, into a second slot (`pl`).
+- The copy runs eight loads, then their eight stores. A fully unrolled copy (two round trips, 376 bytes) made tests/switch slower than this loop (four round trips, 192 bytes): 1,299 cycles a switch against 1,002. On a step's path, the code's bytes cost more than its trips (§4.5).
+- DMEM holds the two copies (148 bytes each) and the tile's first word of its own mask. Data and bss end at 2,176 bytes where the scan's ended at 3,104, and free DMEM goes from 512 to 1,664 bytes (yield's stack report).
+
+**No stage limit** (done-when 3):
+- `KOIBL_CELL_MAX_STAGES`, `KOIBL_WORKER_MAX_STAGES` and their checks on the hosts and in setup are gone. Port and bound limits stay: a stage's ports (`KOIBL_STAGE_IO`, 4) and the step buffer (`KOIBL_BUF_WORDS`).
+- The cell's control block (`koibl_desc.done_count`, `KOIBL__CTL_BYTES`) has one line per 32 stages: line 0's word 0 is the done count, and each line holds its stages' ready, waiting, polled and batched masks. After those come a line of `-DKOIBL_READY_STATS` counters and each worker tile's words of the stages its tile rectangles allow.
+- A queue's wake-up targets are stage ranges (`lo | hi << 16`), not bits: `wake_r` sets them across words.
+- The worker reads line 0 first (the done count and the first ready word), and the other words only when the first holds nothing it can run.
+- tests/protos' `many` case has 70 producers merged into one consumer, 71 stages in one cell: three mask words, and a producer range across all of them. It passes on x86 and the board.
+
+**kvg on protos** (done-when 5):
+- draw and fine are two protos with D and F instances, bound all to all (`koibl_bind_all`). An instance finds its k or f with `koibl_instance_index()` and its cell's buffers with `koibl_cell_index()`.
+- With `KVG_SPREAD` the fines run in cell 1. `KVG_CONFIGS=7` (D4 F4) now runs across cells, and `KVG_CONFIGS=8` pins the draws to the cell's first tile column and the fines to the rest (`koibl_proto_tiles`).
+
+| Run (manycore2c, millions of cycles) | shapes-16-256 | shapes-1024-512 |
+|---|---|---|
+| D4 F4 across cells (P5) | 30.2 | 905 |
+| B40's best 8 tiles | 35 (D2 F4) | 1,081 (D4 F2) |
+| B40's best 4 tiles | 33 (D4 F4) | 1,314 (D4 F4) |
+| D4 F4, one cell (P5) | 33.0 | — |
+| D4 F4, one cell, pinned apart (P5) | 58.0 | — |
+| D2 F2, one cell, pinned apart (P5) | 60.5 | — |
+
+Pinned apart, each function has half the cell's tiles, and kvg's load isn't half and half. This is the imbalance B40 found when the functions were split across cells.
+
+**The A/B, final** (masks ÷ scan, `logs/m14-p5-set2.txt` against `logs/m14-p4-set-scan2.txt`):
+
+| Program | P4 masks | P5 |
+|---|---|---|
+| switch | 1.22 | 1.65 |
+| yield w=1–4 | 1.28–1.35 | 1.30–1.34 |
+| g1_koibl stream w=1–4; across cells | 1.21–1.29; 1.26 | 1.22–1.37; 1.36 |
+| g1_koibl bulk w=1–4 | 1.03–1.05 | 1.01–1.03 |
+| backends (hb) | 1.16–1.19 | 1.15–1.19 |
+| spill (two cells) | 1.16 | 1.18 |
+| handles; across cells | 0.86; 1.15 | 0.93; 1.23 |
+| prefix-sum | 1.00 | 1.00 |
+| hostq_bench stream | 0.97–1.00 | 0.97 |
+| hostq across cells | 0.99–1.01 | 0.98–1.01 |
+| kvg D2 F3 across cells | 1.011 | 1.014 (protos) |
+| kvg2 across cells; in order | 1.021; 1.016 | 1.027; 1.028 |
+
+What the fetch costs:
+- tests/switch runs 16 coroutines on 4 tiles, so every switch fetches: about 260 cycles of the 1,002, against 740 a switch with P4's cached copy and 606 on the scan.
+- Programs that run one stage a while keep their copy, and those with real work per step stay within 3% (kvg, kvg2, prefix-sum, hostq).
+- Q5's residency helps only the first kind. A smaller fetch path, or a hot path that fits the I-cache, is what would close the rest.
+
 ### Layout in DRAM, per cell (the first plan)
 
 - **The mask block:** one word per proto in the cell, in priority order, aligned to the vcache's 32-byte lines (8 protos per line). More than 32 instances of a proto in a cell take further words.
@@ -275,7 +331,7 @@ Tile rectangles also help the I-cache. Today any tile may run any stage, and a f
 - **Q2. Batches.** Today's scan has two passes: full batches first, then any work. With masks, a bit is set when `ready` reaches the batch, so a partial batch needs a second rule: set the bit when no other bit is set in the cell, or when the input closes. P4: an idle tile tests its batched stages (§4.5).
 - **Q3. `koibl_yield_on`.** P2: polled (§4.3). The watched word is written by user code, which doesn't know whose bit to set. The options are a per-cell "polled" mask whose instances are re-tested on every empty round, as the scan does today, or a `koibl_notify(word)` the writer calls.
 - **Q4. The host's queues.** Can the ARM's or BlackParrot's writes to a host queue set a bit with an atomic? If not, the host's recv stages stay polled, like Q3.
-- **Q5. Fetch cost.** One round trip per step, against a switch of 425–600 cycles. Keeping the last instance's descriptor resident when it runs again may save most of it.
+- **Q5. Fetch cost.** One round trip per step, against a switch of 425–600 cycles. Keeping the last instance's descriptor resident when it runs again may save most of it. P5: four round trips and 192 bytes of code; resident while the tile runs the same stage again. About 260 cycles a switch when every switch fetches (§4.6).
 - **Q6. Sleep.** Idle tiles spin on the mask line at first. `lr.w.aq` works on a tile's own DMEM, so sleeping would need the setter to also store a wake word into an idle tile's DMEM.
 - **Q7. Waking consumers of a shared queue.** When several instances in a cell consume one queue, a commit can wake one of them or all of them. Waking one keeps spurious steps down. Waking all is simpler and can't miss. P2: wake all (§4.3).
 - **Q8. Queues to one instance.** Settled (*from user*): `koibl_bind` takes an instance index on either end (§2, §4).

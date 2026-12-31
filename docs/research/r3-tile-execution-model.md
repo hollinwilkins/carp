@@ -103,6 +103,8 @@ BlackParrot's DRAM is also served by these vcaches, 32 MB above the manycore's b
 | vcache (DRAM) | `amoswap`, `amoadd`, `amoor` (32-bit) | `bsg_manycore_tile_vcache.sv:53-55`; `bsg_manycore_link_to_cache.sv:164, 310-318` |
 | Tile local memory, remotely | `amoswap` on a 1-bit lock only; other AMOs have no effect | `bsg_manycore_endpoint_standard.sv:182-183, 259` |
 
+Measured on the board (milestone14.md 4.5, `tests/opbench`; one tile, a DRAM word that hits in its vcache, cycles each): a load or an atomic whose result is used, 15–17 (a round trip); an atomic or a store nothing waits on, 2–3; a `fence` with nothing outstanding, 3–4, and after a store, about 17. Remote operations are cheap next to an instruction-cache miss (about 17 cycles a 16-byte line), so a runtime path's code size can cost more than its atomics.
+
 `bsg_cache` itself can do the full set, including min/max (`basejump_stl/bsg_cache/bsg_cache_pkg.sv:14-37`). The manycore wrapper instantiates it with only these three, so adding `amomin`/`amomax` would be a one-parameter hardware change. There is **no compare-and-swap** anywhere. Upstream builds a ticket barrier (`bsg_barrier_amoadd`) and an MCS lock (`bsg_mcs_mutex.S`) from these primitives.
 
 ### Ordering and fences
