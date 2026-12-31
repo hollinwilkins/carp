@@ -5243,6 +5243,81 @@ uint64_t koibl_cycles(void) {
 
 #define MAX_THREADS 64
 
+// The scheduler unit's C model (milestone15.md H1): the reference for
+// rtl/koibl_sched/koibl_sched_unit.sv, whose testbench checks the RTL against
+// it, and the x86 runtime's scheduler under KOIBL_CPU_HWSCHED=1. One unit
+// holds the ready bits of the stages pinned to one tile; koibl_hw_op is one
+// request (a load, or a store of data) and returns its reply (0 for a store).
+// The addresses and their meaning are in the RTL's header.
+#define KOIBL_HW_MAX 512                  // ready bits a unit can hold (the RTL: stages_p)
+enum {
+    KOIBL_HW_TAKE = 0, KOIBL_HW_RELEASE = 1, KOIBL_HW_WAKE = 2, KOIBL_HW_SETUP = 3,
+    KOIBL_HW_STAT = 4, KOIBL_HW_DONE = 8, KOIBL_HW_N = 9, KOIBL_HW_WAKE_BITS = 32, KOIBL_HW_READY = 64
+};
+#define KOIBL_HW_RERUN (1u << 16)
+#define KOIBL_HW_FINISHED (1u << 17)
+typedef struct {
+    int max;                              // its stages_p: 32..KOIBL_HW_MAX, a multiple of 32
+    uint32_t ready[KOIBL_HW_MAX / 32];
+    uint16_t n, done;
+    uint32_t stat[4];                     // takes, empty takes, wakes, reruns
+} koibl_hw_unit;
+
+static __attribute__((unused)) void koibl_hw_init(koibl_hw_unit *u, int max) {
+    memset(u, 0, sizeof *u);
+    u->max = max;
+}
+static __attribute__((unused)) uint32_t koibl_hw_op(koibl_hw_unit *u, int store, uint32_t addr, uint32_t data) {
+    const int words = u->max / 32;
+    uint32_t r = 0;
+    addr &= 0xff;
+    if (!store) {
+        if (addr == KOIBL_HW_TAKE) {
+            if (u->done == u->n) return 0xfffffffeu;
+            for (int w = 0; w < words; w++)
+                if (u->ready[w]) {
+                    const int b = __builtin_ctz(u->ready[w]);
+                    u->ready[w] &= u->ready[w] - 1;
+                    u->stat[0]++;
+                    return (uint32_t)(w * 32 + b);
+                }
+            u->stat[1]++;
+            return 0xffffffffu;
+        }
+        if (addr >= KOIBL_HW_STAT && addr < KOIBL_HW_STAT + 4) return u->stat[addr - KOIBL_HW_STAT];
+        if (addr >= KOIBL_HW_READY && addr < KOIBL_HW_READY + (uint32_t)words) return u->ready[addr - KOIBL_HW_READY];
+        if (addr == KOIBL_HW_DONE) return u->done;
+        if (addr == KOIBL_HW_N) return u->n;
+        return 0;
+    }
+    if (addr == KOIBL_HW_RELEASE) {
+        const uint32_t j = data & 0xffff;
+        if ((data & KOIBL_HW_RERUN) && j < u->n) {
+            u->ready[j / 32] |= 1u << (j % 32);
+            u->stat[3]++;
+        }
+        if (data & KOIBL_HW_FINISHED) u->done++;
+    } else if (addr == KOIBL_HW_WAKE) {
+        const uint32_t lo = data & 0xffff, hi = data >> 16;
+        for (uint32_t j = lo; j <= hi && j < (uint32_t)u->max; j++) u->ready[j / 32] |= 1u << (j % 32);
+        u->stat[2]++;
+    } else if (addr == KOIBL_HW_SETUP) {
+        const uint32_t n = data & 0xffff;
+        u->n = (uint16_t)(n > (uint32_t)u->max ? (uint32_t)u->max : n);
+        u->done = 0;
+        memset(u->stat, 0, sizeof u->stat);
+        for (int w = 0; w < words; w++)
+            u->ready[w] = u->n >= 32 * (w + 1) ? 0xffffffffu : u->n > 32 * w ? (1u << (u->n - 32 * w)) - 1 : 0;
+        return 0;
+    } else if (addr >= KOIBL_HW_WAKE_BITS && addr < KOIBL_HW_WAKE_BITS + (uint32_t)words) {
+        u->ready[addr - KOIBL_HW_WAKE_BITS] |= data;
+        u->stat[2]++;
+    }
+    for (int w = 0; w < words; w++)       // never a bit at or above n
+        u->ready[w] &= u->n >= 32 * (w + 1) ? 0xffffffffu : u->n > 32 * w ? (1u << (u->n - 32 * w)) - 1 : 0;
+    return r;
+}
+
 typedef struct {
     volatile int claim;    int _p0[15];   // own cache lines, as the tiles' own DRAM lines
     volatile int done;     int _p1[15];
@@ -5287,6 +5362,14 @@ typedef struct {
     int n_qw;
     int scan_stats;                       // KOIBL_CPU_SCAN_STATS=1: the scan's claims, likewise
     volatile int takes, empty_takes, spurious;      // bits taken; of them, no step made (KOIBL_CPU_READY=2 prints them)
+    // KOIBL_CPU_HWSCHED=1 (milestone15.md H1): the scheduler units' model in
+    // place of the masks, one unit per tile of the 2x2 cell, every stage
+    // pinned to a tile; the masks' wake lists address the units
+    int hw;
+    koibl_hw_unit unit[4];
+    pthread_mutex_t ulock[4];             // a unit takes one request at a time
+    int *ust;                             // per unit: KOIBL_HW_MAX stage indexes (in st), by slot
+    int *wunit, *wbase;                   // per word: its unit, and its first slot there
 } crt;
 
 // at: where the worker is, for the watchdog's report: -1 scanning, else
@@ -5296,7 +5379,21 @@ typedef struct { crt *r; int id; uint64_t rng; pthread_t th; volatile int at; in
 static _Thread_local cworker *self;
 
 // Ready masks (KOIBL_CPU_READY): set bits b of the listed words.
+static uint32_t cpu_hw(crt *r, int u, int store, uint32_t addr, uint32_t data) {
+    pthread_mutex_lock(&r->ulock[u]);
+    const uint32_t v = koibl_hw_op(&r->unit[u], store, addr, data);
+    pthread_mutex_unlock(&r->ulock[u]);
+    return v;
+}
+// KOIBL_CPU_HWSCHED: bits b of word wd, in its unit (its slots from wbase on)
+static void cpu_hw_wake(crt *r, int wd, uint32_t b) {
+    const int u = r->wunit[wd], base = r->wbase[wd];
+    const uint64_t v = (uint64_t)b << (base % 32);
+    if ((uint32_t)v) cpu_hw(r, u, 1, KOIBL_HW_WAKE_BITS + (uint32_t)(base / 32), (uint32_t)v);
+    if ((uint32_t)(v >> 32)) cpu_hw(r, u, 1, KOIBL_HW_WAKE_BITS + (uint32_t)(base / 32) + 1, (uint32_t)(v >> 32));
+}
 static void cpu_wake(crt *r, int n, const int *wd, const int *b) {
+    if (r->hw) { for (int k = 0; k < n; k++) cpu_hw_wake(r, wd[k], (uint32_t)b[k]); return; }
     for (int k = 0; k < n; k++) {
         volatile int *m = &r->mask[wd[k] * 16];
         if ((*m & b[k]) != b[k]) koibl_amoor(m, b[k]);
@@ -5316,6 +5413,7 @@ static void cpu_wake_p(crt *r, cwake *x, int oc, int n) {
     if (r->ready && n > 0 && oc < x->max_bound && oc + n >= x->min_bound) cpu_wake(r, x->n_p, x->pw, x->pb);
 }
 static void cpu_arm(crt *r, cstage *c) {
+    if (r->hw) { cpu_hw_wake(r, c->word, 1u << c->bit); return; }
     volatile int *m = &r->mask[c->word * 16];
     if (!(*m >> c->bit & 1)) koibl_amoor(m, 1 << c->bit);
 }
@@ -5553,6 +5651,53 @@ static void worker_ready(cworker *w, int *buf) {
     }
 }
 
+// The worker loop on the scheduler units (KOIBL_CPU_HWSCHED), as a tile's
+// core would run it: take the lowest ready bit of its unit (the unit clears
+// it), step the stage, release it: rerun if the step made progress or the
+// stage can run by its own state, finished once it is done. A wake while the
+// stage runs sets its bit again, so a release never clears one, and no
+// wake-up is lost between the step and the release. More threads than
+// tiles share a unit: the claim keeps two of them off one stage (a tile's
+// core is alone on its unit).
+static void worker_hw(cworker *w, int *buf) {
+    crt *r = w->r;
+    int units[4], tiles[4], nu = 0, idle = 0;
+    for (int i = 0; i < 4; i++)
+        if (w->tmask >> i & 1) { units[nu] = i; tiles[nu++] = (i % 2) | (i / 2) << 16; }
+    while (r->done_count < r->n && !r->stop) {
+        int ran = 0;
+        const int start = r->jitter && nu ? (int)(rnd(&w->rng) % (uint64_t)nu) : 0;
+        for (int k = 0; k < nu && !ran; k++) {
+            const int u = units[(start + k) % nu];
+            const uint32_t j = cpu_hw(r, u, 0, KOIBL_HW_TAKE, 0);
+            if (j >= 0xfffffffeu) continue;   // none ready, or all its stages finished
+            cstage *c = &r->st[r->ust[u * KOIBL_HW_MAX + (int)j]];
+            if (c->claim || koibl_amoswap(&c->claim, 1)) {   // another thread on this unit runs it
+                cpu_hw(r, u, 1, KOIBL_HW_RELEASE, j | KOIBL_HW_RERUN);
+                continue;
+            }
+            koibl__tile_xy = tiles[(start + k) % nu];
+            const int was_done = c->done;
+            if (!was_done) ran = try_step(r, c, buf, w);
+            const int fin = !was_done && c->done;
+            const int rerun = !c->done && (ran || cpu_runnable(r, c));
+            if (r->ready > 1) { koibl_amoadd(&r->takes, 1); if (!ran) koibl_amoadd(&r->empty_takes, 1); }
+            koibl_fence();
+            c->claim = 0;
+            cpu_hw(r, u, 1, KOIBL_HW_RELEASE, j | (rerun ? KOIBL_HW_RERUN : 0) | (fin ? KOIBL_HW_FINISHED : 0));
+        }
+        if (!ran)                             // idle: the stages waiting on a word, and partial batches (Q2)
+            for (int i = 0; i < r->n; i++) {
+                cstage *c = &r->st[i];
+                if (c->done) continue;
+                if (c->pending == KOIBL__WAIT_WORD ? *c->watch != c->seen : c->batch > 1 && cpu_runnable(r, c)) cpu_arm(r, c);
+            }
+        if (ran) idle = 0;
+        else if (++idle >= 16) { sched_yield(); idle = 0; }
+        if (r->jitter && ran && (rnd(&w->rng) & 15) == 0) sched_yield();
+    }
+}
+
 static void *worker(void *arg) {
     cworker *w = arg;
     crt *r = w->r;
@@ -5561,6 +5706,7 @@ static void *worker(void *arg) {
     w->at = -1;
     int *buf = malloc(sizeof(int) * (size_t)(r->buf_words ? r->buf_words : 1));
     int idle = 0;
+    if (r->hw) { worker_hw(w, buf); free(buf); return NULL; }
     if (r->ready) { worker_ready(w, buf); free(buf); return NULL; }
     while (r->done_count < r->n && !r->stop) {
         int ran = 0;
@@ -5600,7 +5746,10 @@ static void dump(koibl_graph *g, crt *r, cworker *w, int threads) {
         cstage *c = &r->st[i];
         printf("  stage %d %-16s done=%d pending=%d", c->s->idx,
                koibl__stage_name(c->s), c->done, c->pending);
-        if (r->ready) printf(" bit=%d/%d(%d)", c->word, c->bit, r->mask[c->word * 16] >> c->bit & 1);
+        if (r->hw) {
+            const int j = r->wbase[c->word] + c->bit;
+            printf(" unit=%d slot=%d(%d)", r->wunit[c->word], j, r->unit[r->wunit[c->word]].ready[j / 32] >> (j % 32) & 1);
+        } else if (r->ready) printf(" bit=%d/%d(%d)", c->word, c->bit, r->mask[c->word * 16] >> c->bit & 1);
         printf(" in=[");
         for (int k = 0; k < c->n_in; k++) printf("%sq%d", k ? " " : "", c->s->in[k]->idx);
         printf("] out=[");
@@ -5652,7 +5801,7 @@ static void cpu_ready_setup(koibl_graph *g, crt *r) {
     // KOIBL_PIN=1 (milestone15.md H0): each stage's rectangle is one tile
     koibl_rect *rect = calloc((size_t)(n ? n : 1), sizeof *rect);
     for (int i = 0; i < n; i++) rect[i] = r->st[i].s->tiles;
-    if (koibl__pin_on()) {
+    if (koibl__pin_on() || r->hw) {
         uint32_t *inst = calloc((size_t)(n ? n : 1), sizeof *inst), *ninst = calloc((size_t)(n ? n : 1), sizeof *ninst);
         for (int i = 0; i < n; i++) { inst[i] = r->st[i].s->info.inst; ninst[i] = r->st[i].s->info.n_inst ? r->st[i].s->info.n_inst : 1; }
         koibl_rect *in = calloc((size_t)(n ? n : 1), sizeof *in);
@@ -5677,6 +5826,25 @@ static void cpu_ready_setup(koibl_graph *g, crt *r) {
     r->mask = aligned_alloc(64, sizeof(int) * 16 * (size_t)(nw ? nw : 1));
     memset((void *)r->mask, 0, sizeof(int) * 16 * (size_t)(nw ? nw : 1));
     for (int w = 0; w < nw; w++) r->mask[w * 16] = (int)(wn[w] == 32 ? 0xffffffffu : (1u << wn[w]) - 1);
+    if (r->hw) {                          // each word's stages, in its tile's unit, in order
+        int used[4] = { 0 };
+        r->wunit = malloc(sizeof(int) * 2 * (size_t)(nw ? nw : 1));
+        r->wbase = r->wunit + (nw ? nw : 1);
+        r->ust = malloc(sizeof(int) * 4 * KOIBL_HW_MAX);
+        for (int w = 0; w < nw; w++) {
+            const koibl_rect t = r->wrect[w];
+            const int u = t.w <= 0 ? 0 : (t.y % 2) * 2 + t.x % 2;
+            r->wunit[w] = u; r->wbase[w] = used[u];
+            for (int b = 0; b < wn[w]; b++)
+                if (used[u] < KOIBL_HW_MAX) r->ust[u * KOIBL_HW_MAX + used[u]++] = r->wst[w * 32 + b];
+                else { printf("koibl_run (CPU): more than %d stages on one tile's scheduler unit\n", KOIBL_HW_MAX); koibl__abort(); }
+        }
+        for (int u = 0; u < 4; u++) {
+            koibl_hw_init(&r->unit[u], KOIBL_HW_MAX);
+            pthread_mutex_init(&r->ulock[u], NULL);
+            koibl_hw_op(&r->unit[u], 1, KOIBL_HW_SETUP, (uint32_t)used[u]);
+        }
+    }
     // the wake lists: per queue, its consumers' and producers' (word, bits)
     const int nq = g->n_queues;
     r->qw = calloc(nq ? nq : 1, sizeof *r->qw);
@@ -5734,6 +5902,10 @@ static void cpu_ready_free(crt *r, int threads) {
     if (!r->ready) return;
     for (int q = 0; q < r->n_qw; q++) { free(r->qw[q].cw); free(r->qw[q].pw); }
     free(r->qw); free(r->wst); free(r->wrect); free((void *)r->mask);
+    if (r->hw) {
+        free(r->wunit); free(r->ust);
+        for (int u = 0; u < 4; u++) pthread_mutex_destroy(&r->ulock[u]);
+    }
     for (int t = 0; t < threads; t++) { free(cpu_w[t].elig); cpu_w[t].elig = NULL; }
 }
 
@@ -5760,6 +5932,7 @@ static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
     memset(r->st, 0, sizeof(cstage) * (size_t)(g->n_stages ? g->n_stages : 1));
     r->ready = env_int("KOIBL_CPU_READY", 1);   // the default since milestone14.md P5; 0: the scan
     r->scan_stats = !r->ready && env_int("KOIBL_CPU_SCAN_STATS", 0);
+    r->hw = r->ready && env_int("KOIBL_CPU_HWSCHED", 0);
     r->q = calloc(g->n_queues ? g->n_queues : 1, sizeof *r->q);
     for (int q = 0; q < g->n_queues; q++) {
         koibl_queue *cq = g->queues[q];
@@ -5843,6 +6016,12 @@ static koibl_run_stats cpu_finish(koibl_graph *g, crt *r) {
     st.cycles = (st.error || !r->end_ns ? now_ns() : r->end_ns) - r->c0;
     st.steps = (uint32_t)r->steps;
     if (r->ready > 1) printf("koibl_run (CPU): %d steps, %d claims from bits, %d of them no step\n", r->steps, r->takes, r->empty_takes);
+    if (r->hw && r->ready > 1)
+        for (int u = 0; u < 4; u++)
+            printf("  unit %d: %u stages, %u finished, takes %u, empty %u, wakes %u, reruns %u\n", u,
+                   koibl_hw_op(&r->unit[u], 0, KOIBL_HW_N, 0), koibl_hw_op(&r->unit[u], 0, KOIBL_HW_DONE, 0),
+                   koibl_hw_op(&r->unit[u], 0, KOIBL_HW_STAT, 0), koibl_hw_op(&r->unit[u], 0, KOIBL_HW_STAT + 1, 0),
+                   koibl_hw_op(&r->unit[u], 0, KOIBL_HW_STAT + 2, 0), koibl_hw_op(&r->unit[u], 0, KOIBL_HW_STAT + 3, 0));
     if (r->scan_stats) printf("koibl_run (CPU): %d steps, %d stages claimed, %d of them no step\n", r->steps, r->takes, r->empty_takes);
     if (r->ready > 2)
         for (int i = 0; i < r->n; i++)
