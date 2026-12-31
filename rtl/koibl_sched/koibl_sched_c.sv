@@ -34,7 +34,8 @@
 // bit back (amoor ready, amoor summary). Home empty: amoand(summary, ~me),
 // look at home again (amoor(summary, me) when it holds candidates), then
 // load the summary and steal from the tiles after me whose bit is set.
-// Only when that finds nothing is the done count loaded: -2 if every stage
+// A rerun release or a give-back sets the summary bit only for another
+// tile's home. Only when that finds nothing is the done count loaded: -2 if every stage
 // is done, else -1 (so a take that finds work costs no load of it).
 module koibl_sched_c
   #(parameter int tiles_p = 16)        // the most tiles a cell can have
@@ -278,7 +279,12 @@ module koibl_sched_c
             st_r <= s_reply;
           end
         end
-        s_gb_ready: if (resp) st_r <= s_gb_sum;
+        // at home, no summary bit: this tile looks at its home first on every
+        // take, and may run the stage (it just took it)
+        s_gb_ready: if (resp) begin
+          if (v_r == me_r) begin cand_r <= cand_r & ~low_bit; st_r <= s_pick; end
+          else st_r <= s_gb_sum;
+        end
         s_gb_sum: if (resp) begin cand_r <= cand_r & ~low_bit; st_r <= s_pick; end
         s_sum_clr: if (resp) begin
           phase_r <= 2'd1; v_r <= me_r; w_r <= '0; cand_r <= '0;
@@ -293,7 +299,7 @@ module koibl_sched_c
         end
 
         // ---------------------------------------------------------- release, wake
-        s_rel_ready: if (resp) st_r <= s_rel_sum;
+        s_rel_ready: if (resp) st_r <= (h_r == me_r) ? s_rel_run : s_rel_sum;   // at home: no summary bit, as s_gb_ready
         s_rel_sum: if (resp) st_r <= s_rel_run;
         s_rel_run: if (resp) st_r <= fin_r ? s_rel_done : s_reply;
         s_rel_done: if (resp) st_r <= s_reply;

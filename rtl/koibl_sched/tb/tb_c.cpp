@@ -67,10 +67,11 @@ static uint32_t ref_take(int me) {
     }
     return mem[DONE] == (uint32_t)N ? 0xfffffffeu : 0xffffffffu;
 }
-static void ref_release(uint32_t x) {
+// me: the releasing tile; at its own home a rerun sets no summary bit
+static void ref_release(int me, uint32_t x) {
     const int slot = x & 0xffff, h = x >> 16 & 0xff;
     const uint32_t bit = 1u << (slot % 32);
-    if (x >> 24 & 1) { mem[ready_addr(h, slot / 32)] |= bit; mem[SUM] |= 1u << h; }
+    if (x >> 24 & 1) { mem[ready_addr(h, slot / 32)] |= bit; if (h != me) mem[SUM] |= 1u << h; }
     mem[run_addr(h, slot / 32)] &= ~bit;
     if (x >> 25 & 1) mem[DONE]++;
 }
@@ -329,7 +330,7 @@ static void run_exact(long n) {
             held[me].erase(held[me].begin() + i);
             holder[s >> 16][s & 0xffff] = -1;
             const uint32_t x = s | (rn(2) ? 1u << 24 : 0);
-            ref_release(x);
+            ref_release(me, x);
             std::vector<uint32_t> after(mem, mem + MEMW);
             std::copy(before, before + MEMW, mem);
             one(me, true, 1, x);
