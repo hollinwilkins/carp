@@ -1,6 +1,6 @@
 diff -ru a/machines/arch_filelist.mk b/machines/arch_filelist.mk
---- a/machines/arch_filelist.mk	2026-12-31 00:06:13.010278584 -0800
-+++ b/machines/arch_filelist.mk	2026-12-31 00:06:13.027911597 -0800
+--- a/machines/arch_filelist.mk	2026-12-31 06:50:51.389794562 -0800
++++ b/machines/arch_filelist.mk	2026-12-31 06:50:51.388765579 -0800
 @@ -177,6 +177,8 @@
  VSOURCES += $(BSG_MANYCORE_DIR)/v/vanilla_bean/regfile_synth.sv
  VSOURCES += $(BSG_MANYCORE_DIR)/v/vanilla_bean/regfile_hard.sv
@@ -11,8 +11,8 @@ diff -ru a/machines/arch_filelist.mk b/machines/arch_filelist.mk
  VSOURCES += $(BSG_MANYCORE_DIR)/v/bsg_manycore_pod_ruche_array.sv
  VSOURCES += $(BSG_MANYCORE_DIR)/v/bsg_manycore_pod_ruche.sv
 diff -ru a/v/vanilla_bean/bsg_manycore_proc_vanilla.sv b/v/vanilla_bean/bsg_manycore_proc_vanilla.sv
---- a/v/vanilla_bean/bsg_manycore_proc_vanilla.sv	2026-12-31 00:06:13.009246985 -0800
-+++ b/v/vanilla_bean/bsg_manycore_proc_vanilla.sv	2026-12-31 00:06:13.024838972 -0800
+--- a/v/vanilla_bean/bsg_manycore_proc_vanilla.sv	2026-12-31 06:50:51.384904025 -0800
++++ b/v/vanilla_bean/bsg_manycore_proc_vanilla.sv	2026-12-31 06:50:51.385870711 -0800
 @@ -45,6 +45,9 @@
      , data_mask_width_lp=(data_width_p>>3)
      , reg_addr_width_lp=RV32_reg_addr_width_gp
@@ -27,7 +27,7 @@ diff -ru a/v/vanilla_bean/bsg_manycore_proc_vanilla.sv b/v/vanilla_bean/bsg_many
    logic remote_interrupt_clear_lo;
    logic remote_interrupt_pending_bit_li;
  
-+  logic lane_v, lane_w, lane_yumi;
++  logic lane_v, lane_w, lane_sched, lane_yumi;
 +  logic [lane_id_width_lp-1:0] lane_id;
 +  logic [data_width_p-1:0] lane_w_data, lane_r_data;
 +
@@ -42,12 +42,13 @@ diff -ru a/v/vanilla_bean/bsg_manycore_proc_vanilla.sv b/v/vanilla_bean/bsg_many
      ,.x_subcord_width_p(x_subcord_width_lp)
      ,.y_subcord_width_p(y_subcord_width_lp)
    ) rx (
-@@ -232,6 +240,13 @@
+@@ -232,6 +240,14 @@
      ,.remote_interrupt_clear_o(remote_interrupt_clear_lo)
      ,.remote_interrupt_pending_bit_i(remote_interrupt_pending_bit_li)
  
 +    ,.lane_v_o(lane_v)
 +    ,.lane_w_o(lane_w)
++    ,.lane_sched_o(lane_sched)
 +    ,.lane_id_o(lane_id)
 +    ,.lane_data_o(lane_w_data)
 +    ,.lane_data_i(lane_r_data)
@@ -56,7 +57,7 @@ diff -ru a/v/vanilla_bean/bsg_manycore_proc_vanilla.sv b/v/vanilla_bean/bsg_many
      ,.global_x_i({pod_x_i, my_x_i})
      ,.global_y_i({pod_y_i, my_y_i})
    );
-@@ -344,6 +359,7 @@
+@@ -344,6 +360,7 @@
      ,.pod_x_cord_width_p(pod_x_cord_width_p)
      ,.pod_y_cord_width_p(pod_y_cord_width_p)		 		 
      ,.barrier_dirs_p(barrier_dirs_p)
@@ -64,12 +65,18 @@ diff -ru a/v/vanilla_bean/bsg_manycore_proc_vanilla.sv b/v/vanilla_bean/bsg_many
    ) vcore (
      .clk_i(clk_i)
      ,.network_reset_i(reset_i)
-@@ -390,6 +406,13 @@
+@@ -390,6 +407,19 @@
      ,.remote_interrupt_clear_i(remote_interrupt_clear_lo)
      ,.remote_interrupt_pending_bit_o(remote_interrupt_pending_bit_li)
  
 +    ,.lane_v_i(lane_v)
 +    ,.lane_w_i(lane_w)
++    ,.lane_sched_i(lane_sched)
++    // who sent it: a tile of this pod, and which
++    ,.lane_src_v_i((src_x_cord_debug_lo[x_cord_width_p-1:x_subcord_width_lp] == pod_x_i)
++      & (src_y_cord_debug_lo[y_cord_width_p-1:y_subcord_width_lp] == pod_y_i))
++    ,.lane_src_x_i(src_x_cord_debug_lo[0+:x_subcord_width_lp])
++    ,.lane_src_y_i(src_y_cord_debug_lo[0+:y_subcord_width_lp])
 +    ,.lane_id_i(lane_id)
 +    ,.lane_data_i(lane_w_data)
 +    ,.lane_data_o(lane_r_data)
@@ -79,8 +86,8 @@ diff -ru a/v/vanilla_bean/bsg_manycore_proc_vanilla.sv b/v/vanilla_bean/bsg_many
      ,.barrier_data_o(barrier_data_o)
      ,.barrier_src_r_o(barrier_src_r_o)
 diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
---- a/v/vanilla_bean/network_rx.sv	2026-12-31 00:06:13.009197733 -0800
-+++ b/v/vanilla_bean/network_rx.sv	2026-12-31 00:06:13.024750426 -0800
+--- a/v/vanilla_bean/network_rx.sv	2026-12-31 06:50:51.382954393 -0800
++++ b/v/vanilla_bean/network_rx.sv	2026-12-31 06:50:51.383930596 -0800
 @@ -25,6 +25,8 @@
      , freeze_init_val_p = 1
      , default_pc_init_val_p = 0
@@ -90,13 +97,15 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
      , localparam data_mask_width_lp=(data_width_p>>3)
      , localparam dmem_addr_width_lp=`BSG_SAFE_CLOG2(dmem_size_p)
      , localparam icache_addr_width_lp=`BSG_SAFE_CLOG2(icache_entries_p)
-@@ -74,6 +76,14 @@
+@@ -74,6 +76,16 @@
      // remote interrupt from core
      , input remote_interrupt_pending_bit_i
  
-+    // koibl_ctx: queue counters, EPA (word) 2100 to 213f
++    // koibl_ctx: queue counters, EPA (word) 2100 to 213f; a load of 2140 to
++    // 217f steals, a store gives context addr[2:0] back
 +    , output logic lane_v_o
 +    , output logic lane_w_o
++    , output logic lane_sched_o
 +    , output logic [lane_id_width_p-1:0] lane_id_o
 +    , output logic [data_width_p-1:0] lane_data_o
 +    , input [data_width_p-1:0] lane_data_i
@@ -105,16 +114,16 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
      // for debugging
      , input [x_cord_width_p-1:0] global_x_i
      , input [y_cord_width_p-1:0] global_y_i
-@@ -95,6 +105,8 @@
+@@ -95,6 +107,8 @@
    wire is_tgo_x_addr = is_csr_addr & (addr_i[epa_word_addr_width_gp-2:0] == 'd1);
    wire is_tgo_y_addr = is_csr_addr & (addr_i[epa_word_addr_width_gp-2:0] == 'd2);
    wire is_pc_init_val_addr = is_csr_addr & (addr_i[epa_word_addr_width_gp-2:0] == 'd3);
 +  // koibl_ctx: in the 14 bits a global EVA has too
-+  wire is_lane_addr = (addr_i[addr_width_p-1:lane_id_width_p] == (addr_width_p-lane_id_width_p)'('h2100 >> lane_id_width_p));
++  wire is_lane_addr = (addr_i[addr_width_p-1:lane_id_width_p+1] == (addr_width_p-lane_id_width_p-1)'('h2100 >> (lane_id_width_p+1)));
    
  
    // Remote interrupt pending bit (mip.remote)
-@@ -172,6 +184,8 @@
+@@ -172,6 +186,8 @@
  
  
    bsg_manycore_load_info_s load_info_r, load_info_n;
@@ -123,7 +132,7 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
  
    always_comb begin
  
-@@ -184,6 +198,12 @@
+@@ -184,6 +200,13 @@
      send_pc_init_val_n = 1'b0;
      send_invalid_n = 1'b0;
      send_zero_n = 1'b0;
@@ -131,12 +140,13 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
 +
 +    lane_v_o = 1'b0;
 +    lane_w_o = w_i;
++    lane_sched_o = addr_i[lane_id_width_p];
 +    lane_id_o = addr_i[0+:lane_id_width_p];
 +    lane_data_o = data_i;
  
      remote_dmem_v_o = 1'b0;
      remote_dmem_w_o = 1'b0;
-@@ -246,6 +266,11 @@
+@@ -246,6 +269,11 @@
            yumi_o = 1'b1;
            send_zero_n = 1'b1;
          end
@@ -148,7 +158,7 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
          else begin
            yumi_o = 1'b1;
            send_invalid_n = 1'b1;
-@@ -281,6 +306,11 @@
+@@ -281,6 +309,11 @@
            yumi_o = 1'b1;
            send_remote_interrupt_n = 1'b1;
          end
@@ -160,7 +170,7 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
          else begin
            yumi_o = 1'b1;
            send_invalid_n = 1'b1;
-@@ -310,6 +340,7 @@
+@@ -310,6 +343,7 @@
        | send_pc_init_val_r
        | send_invalid_r
        | send_zero_r
@@ -168,7 +178,7 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
        | send_remote_interrupt_r;
        
      if (send_dmem_data_r) begin
-@@ -333,6 +364,9 @@
+@@ -333,6 +367,9 @@
      else if (send_invalid_r) begin
        returning_data_o = 'hdead_beef;
      end
@@ -178,7 +188,7 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
      else if (send_remote_interrupt_r) begin
        returning_data_o = {{(data_width_p-1){1'b0}}, remote_interrupt_pending_bit_i};
      end
-@@ -356,6 +390,7 @@
+@@ -356,6 +393,7 @@
        send_invalid_r <= 1'b0;
        send_zero_r <= 1'b0;
        send_remote_interrupt_r <= 1'b0;
@@ -186,7 +196,7 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
        load_info_r <= '0;
      end
      else begin
-@@ -369,6 +404,8 @@
+@@ -369,6 +407,8 @@
        send_invalid_r <= send_invalid_n;
        send_zero_r <= send_zero_n;
        send_remote_interrupt_r <= send_remote_interrupt_n;
@@ -195,7 +205,7 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
        load_info_r <= load_info_n;
      end
    end
-@@ -381,7 +418,7 @@
+@@ -381,7 +421,7 @@
  
    assign is_valid_csr_addr = is_csr_addr & 
      (is_freeze_addr | is_tgo_x_addr | is_tgo_y_addr | is_pc_init_val_addr);
@@ -205,8 +215,8 @@ diff -ru a/v/vanilla_bean/network_rx.sv b/v/vanilla_bean/network_rx.sv
    always_ff @ (negedge clk_i) begin
      if (~reset_i & v_i & is_invalid_addr) begin
 diff -ru a/v/vanilla_bean/scoreboard.sv b/v/vanilla_bean/scoreboard.sv
---- a/v/vanilla_bean/scoreboard.sv	2026-12-31 00:06:13.009285808 -0800
-+++ b/v/vanilla_bean/scoreboard.sv	2026-12-31 00:06:13.023811200 -0800
+--- a/v/vanilla_bean/scoreboard.sv	2026-12-31 06:50:51.386823691 -0800
++++ b/v/vanilla_bean/scoreboard.sv	2026-12-31 06:50:51.387790928 -0800
 @@ -32,9 +32,11 @@
      , input [num_clear_port_p-1:0][id_width_lp-1:0] clear_id_i
  
@@ -220,9 +230,9 @@ diff -ru a/v/vanilla_bean/scoreboard.sv b/v/vanilla_bean/scoreboard.sv
    // multi-port clear logic
    //
 diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
---- a/v/vanilla_bean/vanilla_core.sv	2026-12-31 00:06:13.009128012 -0800
-+++ b/v/vanilla_bean/vanilla_core.sv	2026-12-31 00:06:13.024598680 -0800
-@@ -42,6 +42,12 @@
+--- a/v/vanilla_bean/vanilla_core.sv	2026-12-31 06:50:51.380917937 -0800
++++ b/v/vanilla_bean/vanilla_core.sv	2026-12-31 06:50:51.381959684 -0800
+@@ -42,6 +42,14 @@
      , reg_addr_width_lp = RV32_reg_addr_width_gp
      , data_mask_width_lp=(data_width_p>>3)
  
@@ -231,17 +241,23 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
 +    , localparam koibl_lanes_lp=8
 +    , localparam koibl_lg_ctxs_lp=$clog2(koibl_ctxs_p)
 +    , localparam koibl_lane_id_width_lp=koibl_lg_ctxs_lp+3
++    , localparam x_subcord_width_lp=x_cord_width_p-pod_x_cord_width_p
++    , localparam y_subcord_width_lp=y_cord_width_p-pod_y_cord_width_p
 +
      , parameter debug_p=0
    )
    (
-@@ -94,6 +100,14 @@
+@@ -94,6 +102,18 @@
      , input remote_interrupt_clear_i
      , output logic remote_interrupt_pending_bit_o
  
 +    // koibl_ctx: lane operations from the network
 +    , input lane_v_i
 +    , input lane_w_i
++    , input lane_sched_i
++    , input lane_src_v_i
++    , input [x_subcord_width_lp-1:0] lane_src_x_i
++    , input [y_subcord_width_lp-1:0] lane_src_y_i
 +    , input [koibl_lane_id_width_lp-1:0] lane_id_i
 +    , input [data_width_p-1:0] lane_data_i
 +    , output logic [data_width_p-1:0] lane_data_o
@@ -250,7 +266,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
      // remaining credits
      , input [credit_counter_width_p-1:0] out_credits_used_i    
  
-@@ -240,6 +254,16 @@
+@@ -240,6 +260,16 @@
      ,.data_o(id_r)
    );
    
@@ -267,7 +283,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
    // int regfile
    //
    logic int_rf_wen;
-@@ -249,9 +273,10 @@
+@@ -249,9 +279,10 @@
    logic [1:0] int_rf_read;
    logic [1:0][data_width_p-1:0] int_rf_rdata;
  
@@ -279,7 +295,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
      ,.num_rs_p(2)
      ,.x0_tied_to_zero_p(1)
    ) int_rf (
-@@ -259,10 +284,12 @@
+@@ -259,10 +290,12 @@
      ,.reset_i(reset_i)
  
      ,.w_v_i(int_rf_wen)
@@ -292,7 +308,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
      ,.r_addr_i({instruction.rs2, instruction.rs1})
      ,.r_data_o(int_rf_rdata)
    );
-@@ -298,6 +325,7 @@
+@@ -298,6 +331,7 @@
      ,.clear_id_i(int_sb_clear_id)
  
      ,.dependency_o(int_dependency)
@@ -300,7 +316,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
    );
  
  
-@@ -310,9 +338,10 @@
+@@ -310,9 +344,10 @@
    logic [2:0] float_rf_read;
    logic [2:0][fpu_recoded_data_width_gp-1:0] float_rf_rdata;
  
@@ -312,7 +328,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
      ,.num_rs_p(3)
      ,.x0_tied_to_zero_p(0)
    ) float_rf (
-@@ -320,10 +349,12 @@
+@@ -320,10 +355,12 @@
      ,.reset_i(reset_i)
  
      ,.w_v_i(float_rf_wen)
@@ -325,7 +341,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
      ,.r_addr_i({instruction[31:27], instruction.rs2, instruction.rs1})
      ,.r_data_o(float_rf_rdata)
    );
-@@ -359,6 +390,7 @@
+@@ -359,6 +396,7 @@
      ,.clear_id_i(float_sb_clear_id)
  
      ,.dependency_o(float_dependency)
@@ -333,7 +349,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
    );
  
    // FCSR
-@@ -1130,6 +1162,7 @@
+@@ -1130,6 +1168,7 @@
    logic stall_idiv_busy;
    logic stall_fcsr;
    logic stall_barrier;
@@ -341,7 +357,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
  
    // MEM stall signals
    logic stall_remote_ld_wb;
-@@ -1151,7 +1184,8 @@
+@@ -1151,7 +1190,8 @@
      | stall_fdiv_busy
      | stall_idiv_busy
      | stall_fcsr
@@ -351,7 +367,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
  
    wire stall_all = stall_icache_store
      | stall_remote_ld_wb
-@@ -1198,6 +1232,9 @@
+@@ -1198,6 +1238,9 @@
      else if (jalr_mispredict) begin
        pc_n = alu_jalr_addr;
      end
@@ -361,7 +377,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
      else if (decode.is_branch_op & icache_branch_predicted_taken_lo) begin
        pc_n = pred_or_jump_addr;
      end
-@@ -1245,7 +1282,7 @@
+@@ -1245,7 +1288,7 @@
    // icache logic
    wire read_icache = (icache_miss_in_pipe & ~flush)
      ? wb_ctrl_r.icache_miss
@@ -370,7 +386,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
  
    assign icache_v_li = icache_v_i | ifetch_v_i
      | (read_icache & ~reset_i & ~stall_all & ~(stall_id & ~flush));
-@@ -1293,7 +1330,7 @@
+@@ -1293,7 +1336,7 @@
          id_en = 1'b0;
        end
        // When stall_id is high, icache miss should not be flushing ID.
@@ -379,7 +395,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
          id_en = 1'b1;
          id_n = '0;
        end
-@@ -1484,9 +1521,9 @@
+@@ -1484,9 +1527,9 @@
    // FP_EXE forwarding mux control logic
    //
    assign select_rs1_to_fp_exe = id_r.decode.read_rs1;
@@ -392,7 +408,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
  
    // EXE forwarding mux control logic
    // [0] = exe
-@@ -1504,7 +1541,7 @@
+@@ -1504,7 +1547,7 @@
      |(imul_v_lo & (imul_rd_lo == id_rs1)))
      & id_rs1_non_zero;
    assign has_forward_data_rs1[2] =
@@ -401,7 +417,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
      & id_rs1_non_zero;
  
    bsg_priority_encode #(
-@@ -1525,7 +1562,7 @@
+@@ -1525,7 +1568,7 @@
      |(imul_v_lo & (imul_rd_lo == id_rs2)))
      & id_rs2_non_zero;
    assign has_forward_data_rs2[2] =
@@ -410,7 +426,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
      & id_rs2_non_zero;
  
    bsg_priority_encode #(
-@@ -1563,12 +1600,109 @@
+@@ -1563,12 +1606,118 @@
    assign mcsr_barsend_li = id_r.decode.is_barsend_op & id_issue;
    assign stall_barrier = id_r.decode.is_barrecv_op & (barrier_data_i != barrier_data_o);
  
@@ -418,6 +434,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
 +  // koibl_ctx: the context unit, on CSRs 0x7C0 to 0x7D7
 +  //   7C0+k lane k   7C8 open   7D0 wait   7D1 ctx    7D2 spawn   7D3 exit
 +  //                  7D4 cycle  7D5 idle   7D6 ladd   7D7 switches
++  //   7D8 share
 +  // Wait and exit are csrw (rd = x0): they stall in ID until nothing is
 +  // outstanding and a context is ready, then go on in that context.
 +  wire [11:0] ctx_csr_addr = id_r.instruction[31:20];
@@ -443,6 +460,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
 +          4'h5: ctx_csr_sel = 4'd7;
 +          4'h6: ctx_csr_sel = 4'd5;
 +          4'h7: ctx_csr_sel = 4'd8;
++          4'h8: ctx_csr_sel = 4'd9;
 +          default: ctx_csr_sel = 4'd0;
 +        endcase
 +      end
@@ -462,6 +480,8 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
 +    .ctxs_p(koibl_ctxs_p)
 +    ,.lanes_p(koibl_lanes_lp)
 +    ,.pc_width_p(pc_width_lp)
++    ,.x_width_p(x_subcord_width_lp)
++    ,.y_width_p(y_subcord_width_lp)
 +  ) ctx_unit (
 +    .clk_i(clk_i)
 +    ,.reset_i(reset_i)
@@ -475,16 +495,21 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
 +
 +    ,.sw_req_i(ctx_is_sw & ctx_drained & ~stall_all)
 +    ,.sw_exit_i(ctx_is_exit)
-+    ,.sw_mask_i(ctx_csr_wdata[0+:2*koibl_lanes_lp])
++    ,.sw_arg_i(ctx_csr_wdata)
 +    ,.sw_pc_i(id_r.pc_plus4[2+:pc_width_lp])
 +    ,.sw_v_o(ctx_sw_v)
 +    ,.sw_redirect_o(ctx_redirect)
 +    ,.sw_pc_o(ctx_pc)
 +    ,.sw_yumi_i(ctx_sw_yumi)
 +    ,.ctx_o(ctx_r)
++    ,.settled_i(~remote_credit_pending & ~remote_req_in_exe)
 +
 +    ,.net_v_i(lane_v_i)
 +    ,.net_w_i(lane_w_i)
++    ,.net_sched_i(lane_sched_i)
++    ,.net_src_v_i(lane_src_v_i)
++    ,.net_src_x_i(lane_src_x_i)
++    ,.net_src_y_i(lane_src_y_i)
 +    ,.net_id_i(lane_id_i)
 +    ,.net_n_i(lane_data_i[0+:16])
 +    ,.net_close_i(lane_data_i[31])
@@ -521,7 +546,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
        valid: id_r.valid,
        pred_or_jump_addr: id_r.pred_or_jump_addr,
        instruction: id_r.instruction,
-@@ -1579,7 +1713,7 @@
+@@ -1579,7 +1728,7 @@
        rs2_val: (id_r.decode.is_csr_op
                      ? (fcsr_data_v_lo
                        ? (data_width_p)'(fcsr_data_lo)
@@ -530,7 +555,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
                      : rs2_val_to_exe),
        mem_addr_op2: mem_addr_op2,
        icache_miss: id_r.icache_miss,
-@@ -1854,6 +1988,12 @@
+@@ -1854,6 +2003,12 @@
    end
  
  
@@ -543,7 +568,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
    // WB 
    assign int_rf_wdata = wb_data_r.rf_data;
    assign int_rf_waddr = wb_ctrl_r.rd_addr;
-@@ -1889,6 +2029,7 @@
+@@ -1889,6 +2044,7 @@
  
      float_rf_wen = 1'b0;
      float_rf_waddr = '0;
@@ -551,7 +576,7 @@ diff -ru a/v/vanilla_bean/vanilla_core.sv b/v/vanilla_bean/vanilla_core.sv
      float_rf_wdata = '0;
      select_remote_flw = 1'b0;
  
-@@ -1914,11 +2055,13 @@
+@@ -1914,11 +2070,13 @@
        select_remote_flw = 1'b0;
        float_rf_wen = 1'b1;
        float_rf_waddr = flw_wb_ctrl_r.rd_addr;
