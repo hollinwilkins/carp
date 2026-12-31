@@ -12,6 +12,10 @@
 //   shut:  a stage that closes output 0 half way and goes on with output 1
 //   word:  a stage that waits on a word (koibl_yield_on) another one adds to
 //
+// -DSPREAD=SEED places the stages in the machine's cells, at random (the
+// run's worker count changes the choice too), but for the ends of a queue
+// with several consumers and of the word, which must share a cell.
+//
 // A record is a header (gen << 24 | number << 8 | words) and words - 1
 // copies of it, each plus its place.
 #include "koibl.h"
@@ -22,8 +26,15 @@
 #ifndef LINES
 #define LINES 6
 #endif
+#ifdef SPREAD
+#define CAP(n) ((n) < 64 ? 64 : (n))         // KOIBL_BRIDGE_MAX_BATCH: a queue may need a bridge
+#else
+#define CAP(n) (n)
+#endif
 #define FEW 5
+#ifndef MANY
 #define MANY 12
+#endif
 
 typedef struct { uint32_t id, n; } gen_t;
 typedef struct { uint32_t next[16], bad, items, records; } merge_t;
@@ -127,8 +138,16 @@ static uint32_t gen_sum(uint32_t id, uint32_t n) {
         for (uint32_t j = 0, len = (uint32_t)rec_len(id, k); j < len; j++) t += (id << 24 | k << 8 | len) + j;
     return t;
 }
+static uint32_t rnd;
+static koibl_stage *stage_in(koibl_stage *s) {      // SPREAD: in any cell
+#ifdef SPREAD
+    rnd = rnd * 1664525u + 1013904223u;
+    koibl_place(s, (int)((rnd >> 16) % (uint32_t)koibl_cells()));
+#endif
+    return s;
+}
 static koibl_stage *gen(koibl_graph *g, koibl_queue *q, uint32_t id, int bound) {
-    koibl_stage *s = koibl_stage_new(g, cm_gen, &(gen_t){ id, N }, sizeof(gen_t));
+    koibl_stage *s = stage_in(koibl_stage_new(g, cm_gen, &(gen_t){ id, N }, sizeof(gen_t)));
     koibl_produce(s, q, bound);
     return s;
 }
@@ -137,55 +156,60 @@ static uint32_t run(int workers) {
     koibl_graph *g = koibl_graph_new();
     koibl_stage *merge[2], *tally[2], *sink[LINES + 2], *any, *waiter;
     const uint32_t gens[2] = { FEW, MANY };
+#ifdef SPREAD
+    rnd = 977u * (SPREAD) + (uint32_t)workers;
+#endif
     for (int m = 0; m < 2; m++) {
-        koibl_queue *q = koibl_queue_new(g, 64);
+        koibl_queue *q = koibl_queue_new(g, CAP(64));
         for (uint32_t i = 0; i < gens[m]; i++) gen(g, q, i, 7 + (int)i % 3);
-        merge[m] = koibl_stage_new(g, cm_merge, &(merge_t){ { 0 }, 0, 0, 0 }, sizeof(merge_t));
+        merge[m] = stage_in(koibl_stage_new(g, cm_merge, &(merge_t){ { 0 }, 0, 0, 0 }, sizeof(merge_t)));
         koibl_consume(merge[m], q);
     }
-    koibl_queue *qs = koibl_queue_new(g, 32);
+    koibl_queue *qs = koibl_queue_new(g, CAP(32));
     gen(g, qs, 1, 8); gen(g, qs, 2, 7);
     for (int i = 0; i < 2; i++) {
-        tally[i] = koibl_stage_new(g, cm_tally, &(tally_t){ 0, 0 }, sizeof(tally_t));
+        tally[i] = stage_in(koibl_stage_new(g, cm_tally, &(tally_t){ 0, 0 }, sizeof(tally_t)));
         koibl_consume(tally[i], qs);
     }
     for (int l = 0; l < LINES; l++) {
         koibl_queue *q[3];
-        for (int k = 0; k < 3; k++) q[k] = koibl_queue_new(g, 16 << (l % 3));
-        koibl_stage *a = koibl_stage_new(g, cm_src, &(src_t){ N }, sizeof(src_t));
+        for (int k = 0; k < 3; k++) q[k] = koibl_queue_new(g, CAP(16 << (l % 3)));
+        koibl_stage *a = stage_in(koibl_stage_new(g, cm_src, &(src_t){ N }, sizeof(src_t)));
         koibl_produce(a, q[0], 16);
         for (int k = 0; k < 2; k++) {
-            koibl_stage *r = koibl_stage_new(g, cm_relay, 0, 0);
+            koibl_stage *r = stage_in(koibl_stage_new(g, cm_relay, 0, 0));
             koibl_consume(r, q[k]);
             koibl_produce(r, q[k + 1], 5 + l);
             koibl_batch(r, 1 + 3 * k);
         }
-        sink[l] = koibl_stage_new(g, cm_sink, &(sink_t){ 0, 0 }, sizeof(sink_t));
+        sink[l] = stage_in(koibl_stage_new(g, cm_sink, &(sink_t){ 0, 0 }, sizeof(sink_t)));
         koibl_consume(sink[l], q[2]);
     }
-    any = koibl_stage_new(g, cm_any, &(any_t){ { 0 }, 0, 0 }, sizeof(any_t));
+    any = stage_in(koibl_stage_new(g, cm_any, &(any_t){ { 0 }, 0, 0 }, sizeof(any_t)));
     for (uint32_t i = 0; i < 3; i++) {
-        koibl_queue *q = koibl_queue_new(g, 16);
-        koibl_stage *a = koibl_stage_new(g, cm_src, &(src_t){ N * i * i / 4u }, sizeof(src_t));   // the first is empty
+        koibl_queue *q = koibl_queue_new(g, CAP(16));
+        koibl_stage *a = stage_in(koibl_stage_new(g, cm_src, &(src_t){ N * i * i / 4u }, sizeof(src_t)));   // the first is empty
         koibl_produce(a, q, 4);
         koibl_consume(any, q);
     }
-    koibl_stage *shut = koibl_stage_new(g, cm_shut, &(src_t){ N }, sizeof(src_t));
+    koibl_stage *shut = stage_in(koibl_stage_new(g, cm_shut, &(src_t){ N }, sizeof(src_t)));
     for (int o = 0; o < 2; o++) {
-        koibl_queue *q = koibl_queue_new(g, 32);
+        koibl_queue *q = koibl_queue_new(g, CAP(32));
         koibl_produce(shut, q, 9);
-        sink[LINES + o] = koibl_stage_new(g, cm_sink, &(sink_t){ 0, 0 }, sizeof(sink_t));
+        sink[LINES + o] = stage_in(koibl_stage_new(g, cm_sink, &(sink_t){ 0, 0 }, sizeof(sink_t)));
         koibl_consume(sink[LINES + o], q);
     }
     const koibl_dptr word = koibl_alloc(4);
     koibl_write(word, &(int32_t){ 0 }, 4);
-    koibl_queue *qw = koibl_queue_new(g, 16);
-    koibl_stage *ws = koibl_stage_new(g, cm_src, &(src_t){ N }, sizeof(src_t));
+    koibl_queue *qw = koibl_queue_new(g, CAP(16));
+    koibl_stage *ws = stage_in(koibl_stage_new(g, cm_src, &(src_t){ N }, sizeof(src_t)));
     koibl_produce(ws, qw, 4);
-    koibl_stage *adder = koibl_stage_new(g, cm_adder, &(word_t){ word, N, 0, 0 }, sizeof(word_t));
+    koibl_stage *adder = stage_in(koibl_stage_new(g, cm_adder, &(word_t){ word, N, 0, 0 }, sizeof(word_t)));
     koibl_consume(adder, qw);
-    waiter = koibl_stage_new(g, cm_waiter, &(word_t){ word, N, 0, 0 }, sizeof(word_t));
+    waiter = stage_in(koibl_stage_new(g, cm_waiter, &(word_t){ word, N, 0, 0 }, sizeof(word_t)));
 
+    koibl_place(tally[0], 0); koibl_place(tally[1], 0);
+    koibl_place(adder, 0); koibl_place(waiter, 0);
     const koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = workers });
     uint32_t bad = rs.error ? 1000u : 0u;
     for (int m = 0; m < 2; m++) {

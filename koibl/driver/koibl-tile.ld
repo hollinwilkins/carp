@@ -101,6 +101,16 @@ ASSERT(DEFINED(koibl_mbox) ? koibl_mbox == 0x10 : 1, "koibl: koibl_mbox is not a
   *(SORT_BY_NAME(.text.koibl_hot.*))   /* koibl's hot runtime, in a fixed order (koibl.h KOIBL__HOT) */
   *(.text)
   *(.text.startup)
+  /* -DKOIBL_HWCTX (koibl.h KOIBL__WK_SET; nothing without it): the
+     worker's code, what it runs per item first, then the contexts' koibl_mpmc
+     code, each from the set koibl.h chose */
+  . = DEFINED(koibl_wk_set) ? ALIGN(4096) + koibl_wk_set : .;
+  *(.text.koibl_wk.09)
+  *(.text.koibl_wk.02)
+  *(.text.koibl_wk.10)
+  *(SORT_BY_NAME(.text.koibl_wk.*))
+  . = DEFINED(koibl_mq_set) ? ALIGN(4096) + koibl_mq_set : .;
+  *(.text.koibl_mq)
   *(.text.*)
   PROVIDE (__.text.dram_end = .);
   ASSERT((__.text.dram_end <= 0x01000000), "Error: .text.dram section exceeded limit 0x01000000");

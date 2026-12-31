@@ -147,11 +147,7 @@
 
 // Sizes of device structs the host allocates (checked on the device side
 // with _Static_assert in the tiles' main).
-#ifdef KOIBL_HWCTX
-#define KOIBL_RT_STAGE_BYTES 480u    // koibl_rt_stage, with its lanes
-#else
 #define KOIBL_RT_STAGE_BYTES 224u    // koibl_rt_stage
-#endif
 #define KOIBL_MPMC_HEADER_BYTES 224u // koibl_mpmc before slot[]
 #define KOIBL_MPMC_HWM_OFFSET 160u   // koibl_mpmc.hwm
 #define koibl_mpmc_bytes_rv32(cap) (KOIBL_MPMC_HEADER_BYTES + 8u * (uint32_t)(cap))
@@ -177,8 +173,11 @@
 // its own and a lane at each end (items at the consumer, room at the
 // producer). The rings are in the consumer's tile memory, or in the
 // koibl_mpmc's slots when they don't fit, and hold the queue's capacity
-// between them. koibl_queue_hwm of such a queue is 0 without
-// -DKOIBL_HWCTX_HWM (it costs a few instructions a commit). Other queues
+// between them; a queue between cells needs no bridge then. The host decides
+// all this (hctx_plan; in its environment KOIBL_HWCTX_MAP=1 prints it, and
+// KOIBL_HWCTX_NONE=1 leaves every stage to the workers).
+// koibl_queue_hwm of such a queue is 0 without -DKOIBL_HWCTX_HWM (it costs
+// a few instructions a commit), and always between cells. Other queues
 // stay koibl_mpmcs; lane 7, the stage's bell, stands for them: who
 // changes such a queue rings the bells of the stages that may go on. The
 // remaining stages (bridges, host queues, step functions, bulk runs) run on
@@ -191,7 +190,11 @@
 #error "KOIBL_HWCTX: cuda-lite kernels only (koiblcc --cuda)"
 #endif
 #define KOIBL__CTX_TILES 8u          // tiles of a cell with homes (koibl_mpmc.bell_c: a bit per context)
-#define KOIBL__CTX_STACK 640u        // tile memory kept for context 0's stack, below koibl_kernel's frame
+// Tile memory for contexts goes from the end of the program's data to here;
+// above is context 0's stack (cuda-lite's from 0xffc: main, koibl_kernel,
+// the worker). A word there tells whether it grew too far (KOIBL_ERR_CTX_STACK).
+#define KOIBL__CTX_MEM_HI ((0xffcu - 576u) & ~15u)
+#define KOIBL_ERR_CTX_STACK 6        // context 0's stack ran into the contexts' memory
 #define KOIBL__BELL 7                // a context's lane for its koibl_mpmc ports
 #define KOIBL__LANE_EPA 0x8400u      // lane i's word in a tile
 #define KOIBL__LANE_CLOSE 0x80000000u
@@ -200,7 +203,35 @@
 // The wait, and the context switch: until one of the lanes in bits 0-7 and
 // all of those in bits 8-15 are ready; 0: a turn for every ready context.
 #define KOIBL__CTX_WAIT(m) KOIBL__CSRW(0x7d0, (uint32_t)(m))
-#define KOIBL__CTX_IO_BYTES(n_out) ((uint32_t)(__builtin_offsetof(koibl_io, out) + (uint32_t)(n_out) * sizeof ((koibl_io *)0)->out[0] + 15u) & ~15u)
+// A context's memory: its koibl_io with its n_out outputs, then a
+// koibl_lane_sub for each producer of its inputs (the host lays it out;
+// the tiles check the sizes).
+#ifdef KOIBL_DEBUG_HANDLES
+#define KOIBL__CTX_IO_BASE 144u
+#else
+#define KOIBL__CTX_IO_BASE 140u
+#endif
+#define KOIBL__CTX_OUT_BYTES 36u
+#define KOIBL__CTX_SUB_BYTES 16u
+#define KOIBL__CTX_IO_BYTES(n_out) ((KOIBL__CTX_IO_BASE + (uint32_t)(n_out) * KOIBL__CTX_OUT_BYTES + 15u) & ~15u)
+// What the host decides for a stage (koibl_desc.ctx_homes: one per stage of
+// the cell, in its order). By lane: the ring (in this stage's tile memory
+// below 0x1000, in another tile's by global address, or in DRAM) and its
+// size - 1, the other end's lane (its number if on the same tile, else the
+// global address of its word), the port (an output: | 8), and an input's
+// koibl_lane_sub.
+typedef struct { uint32_t ring, mask, peer, port, sub; } koibl_ctx_lane;
+typedef struct {
+    uint32_t home;                   // 0: the workers run it; 256 | tile << 3 | context
+    uint32_t mem, bytes;             // its context's memory, in that tile
+    uint32_t n_lanes;                // from lane 0
+    koibl_ctx_lane lane[KOIBL__BELL];
+    uint32_t _pad;
+} koibl_ctx_home;
+// Cells with lanes between them wait for each other before anything runs
+// (koibl_desc.ctx_sync; 0: none): each stores seq to flag[] of the others,
+// the word of koibl_ctx_met in their tile 0 that is its own.
+typedef struct { uint32_t n, seq, wait, flag[16]; } koibl_ctx_sync;   // wait: a bit for each cell to wait for
 #endif
 #ifdef KOIBL_HWSCHED
 #ifdef KOIBL_RERUN
@@ -287,7 +318,12 @@ typedef struct {
     uint32_t stack_need;   // KOIBL_ERR_STACKS: the bytes the stages needed
     uint32_t q;            // koibl_desc_queue[n_queues], in DRAM
     uint32_t s;            // koibl_desc_stage[n_stages], downstream first, in DRAM
+#ifdef KOIBL_HWCTX
+    uint32_t ctx_homes, ctx_sync;   // koibl_ctx_home[n_stages], and a koibl_ctx_sync or 0
+    uint32_t _pad3;
+#else
     uint32_t _pad3[3];
+#endif
 } koibl_desc;
 
 // Bridges between cells (the tiles' bridges, below): stage kinds the host inserts, and
@@ -567,9 +603,7 @@ typedef struct {
     volatile int open;     int _p5[7];   // producer instances still running
     volatile int hwm;                    // most slots reserved or filled at once (approximate)
 #ifdef KOIBL_HWCTX
-    uint32_t ln_ring, ln_sub;            // setup, a queue on lanes: its next producer's ring and
-    uint32_t ln_c, ln_l, ln_mask;        // koibl_lane_sub, its consumer (stage | input << 16), that
-    int _p6[2];                          // producer's lane there, and each ring's size - 1 (0: a koibl_mpmc)
+    int _p6[7];
 #else
     int _p6[7];
 #endif
@@ -874,14 +908,7 @@ typedef struct koibl_rt_stage {
     volatile int claim;               // 0 free, 1 a worker has it
 #ifdef KOIBL_HWCTX
     uint32_t home;                    // 0: the workers run it; 256 | tile << 3 | context
-    uint32_t ctx_mem;                 // its koibl_io there, in tile memory
-    uint32_t n_lanes;                 // its lanes, from lane 0
-    int _p0[4];
-    // by lane: the ring (below 0x1000: in the consumer's tile) and its size
-    // - 1, the other end's lane (tile << 8 | context << 3 | lane), the port
-    // (output: | 8), and an input's koibl_lane_sub in tile memory
-    struct { uint32_t ring, mask, peer, port, sub, _p[3]; } lane[KOIBL__BELL];
-    int _p3[8];
+    int _p0[6];
 #else
     int _p0[7];
 #endif
@@ -1034,7 +1061,7 @@ static inline void koibl_queue_init(koibl_mpmc *q, int cap, int producers) {
 // number of steps this worker ran.
 int koibl_worker(koibl_rt_graph *g);
 #ifdef KOIBL_HWCTX
-void koibl__ctx_build(koibl_rt_graph *g);
+void koibl__ctx_build(koibl_rt_graph *g, const koibl_ctx_home *homes);
 #endif
 // A blocking stage's step: resumes it (a koibl_coro) until it waits.
 koibl_status koibl__coro_step(void *coro, koibl_io *io);
@@ -1980,6 +2007,17 @@ static volatile uint32_t *run_error;    // the descriptor's error word
 // The worker's code goes after the stages (koibl-tile.ld): the hot code is
 // the contexts' (KOIBL__CTX), whose versions of the stage calls are the
 // public ones and pass the worker's own stages on to these.
+// Both follow the stages, so in the 4 KB direct-mapped I-cache they land
+// anywhere: a pop on the sets of the stages that call it cost ctxmix 30-70%.
+// So what the worker runs per item starts at the set where koibl__try_pop
+// ends: it shares sets with contexts' code that the worker's stages never
+// run, not with the stages. And the contexts' koibl_mpmc ports start where
+// each function shares sets with its counterpart for lanes, pop with pop and
+// commit with commit (g1_koibl: 10-15% against other places).
+#define KOIBL__WK_SET "0x3e0"
+#define KOIBL__MQ_SET "0x0b8"
+__asm__(".weak koibl_wk_set\n    .set koibl_wk_set, " KOIBL__WK_SET "\n"
+        ".weak koibl_mq_set\n    .set koibl_mq_set, " KOIBL__MQ_SET "\n");    // for koibl-tile.ld
 #define KOIBL__HOT(n) __attribute__((section(".text.koibl_wk." #n)))
 #define KOIBL__WK(name) koibl__wk_##name
 #define KOIBL__WK_API static __attribute__((noinline))
@@ -2514,8 +2552,14 @@ static void __attribute__((noinline, section(KOIBL__HOT14))) fetch(local_stage *
 // One copy of the test for idle_bit and poll (the I-cache: P4 found every
 // byte on a step's path costs, milestone14.md 4.5).
 static int __attribute__((noinline, section(KOIBL__HOT14))) runnable(koibl_rt_graph *g, local_stage *l) {
+#ifdef KOIBL_HWCTX
+    // has_work writes io->final alone: no room for the ports (KOIBL__CTX_MEM_HI)
+    _Alignas(koibl_io) char part[__builtin_offsetof(koibl_io, final) + sizeof(int)];
+    return !l->s->done && has_work(g, l, (koibl_io *)part, 1) && has_room(l);
+#else
     koibl_io probe;
     return !l->s->done && has_work(g, l, &probe, 1) && has_room(l);
+#endif
 }
 static void __attribute__((noinline, section(KOIBL__HOT14))) idle_bit(koibl_rt_graph *g, local_stage *l) {
     // still runnable by its own state (a yield, pending 1): the bit stays
@@ -2570,7 +2614,7 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) poll(koibl_rt
  * start of a step in the vanilla version.
  * ---------------------------------------------------------------- */
 #define KOIBL__CTX(n) __attribute__((noinline, section(".text.koibl_hot.0" #n)))   // the contexts' hot code: first, then the stages (koibl-tile.ld)
-#define KOIBL__CTX_MQ __attribute__((noinline, section(".text.koibl_wk.05")))      // their koibl_mpmc ports: after the stages
+#define KOIBL__CTX_MQ __attribute__((noinline, section(".text.koibl_mq")))         // their koibl_mpmc ports: after the stages
 koibl_io *koibl__ctx_io[8];
 void *koibl__ctx_state[8];
 static koibl_rt_graph *ctx_g;
@@ -2851,8 +2895,10 @@ static KOIBL__COLD void ctx_close_out(koibl_io *o, int k) {
     koibl_mpmc *q = ctx_g->stages[o->j].img.out[k];
     if (KOIBL_OUT_KIND(o->kinds, k) == KOIBL_KIND_LANE) {
 #ifdef KOIBL_HWCTX_HWM
-        koibl_amoadd(&q->hwm, o->out[k].lane.hwm);   // each producer's own ring
-        koibl_fence();
+        if (o->out[k].lane.peer >> 30 != 1u) {       // a queue in another cell: its DRAM is out of reach
+            koibl_amoadd(&q->hwm, o->out[k].lane.hwm);   // each producer's own ring
+            koibl_fence();
+        }
 #endif
         lane_kick(o->out[k].lane.peer, KOIBL__LANE_CLOSE);
         o->omask &= ~(1u << o->out[k].lane.ln);
@@ -2910,7 +2956,10 @@ __attribute__((used)) KOIBL__COLD void koibl__ctx_main(koibl_io *o) { ctx_main(o
 // chose. Every tile does this before a barrier, and only after it may
 // anybody add to a lane.
 static void lane_open(uint32_t id, uint32_t thr, int input) { KOIBL__CSRW(0x7c8, thr | (uint32_t)input << 16 | id << 24); }
-KOIBL__COLD void koibl__ctx_build(koibl_rt_graph *g) {
+_Static_assert(__builtin_offsetof(koibl_io, out) == KOIBL__CTX_IO_BASE, "KOIBL__CTX_IO_BASE");
+_Static_assert(sizeof ((koibl_io *)0)->out[0] == KOIBL__CTX_OUT_BYTES, "KOIBL__CTX_OUT_BYTES");
+_Static_assert(sizeof(koibl_lane_sub) == KOIBL__CTX_SUB_BYTES, "KOIBL__CTX_SUB_BYTES");
+KOIBL__COLD void koibl__ctx_build(koibl_rt_graph *g, const koibl_ctx_home *homes) {
     const uint32_t me = (uint32_t)(__bsg_y * bsg_tiles_X + __bsg_x);
     ctx_g = g;
     ctx_steps = 0;
@@ -2919,13 +2968,14 @@ KOIBL__COLD void koibl__ctx_build(koibl_rt_graph *g) {
     koibl__ctx_io[0] = &io;
     lane_open(KOIBL__BELL, 1, 0);
     for (int j = 0; j < g->n; j++) {
-        koibl_rt_stage *s = &g->stages[j];
-        const uint32_t home = s->home;
+        const koibl_ctx_home *h = &homes[j];
+        const uint32_t home = h->home;
         if (!home || (home >> 3 & 31u) != me) continue;
+        const koibl_rt_stage *s = &g->stages[j];
         const uint32_t id = (home & 7u) << 3;
         const koibl_coro *c = s->img.state;
-        koibl_io *o = (koibl_io *)(uintptr_t)s->ctx_mem;
-        for (uint32_t w = 0; w < KOIBL__CTX_IO_BYTES(s->img.n_out) / 4u; w++) ((int *)o)[w] = 0;
+        koibl_io *o = (koibl_io *)(uintptr_t)h->mem;
+        for (uint32_t w = 0; w < h->bytes / 4u; w++) ((int *)o)[w] = 0;
         o->sp = c->stack + c->bytes;
         o->tp = ctx_tp;
         o->n_in = s->img.n_in;
@@ -2933,54 +2983,52 @@ KOIBL__COLD void koibl__ctx_build(koibl_rt_graph *g) {
         o->ctx = (int)id;
         o->j = j;
         o->coro = 1;
-        for (int k = 0; k < o->n_in; k++) { o->in[k].mpmc.q = s->img.in[k]; o->in[k].mpmc.wk = s->img.in[k]->wk_b; }
+        uint32_t lanes = 0;                                // ports on lanes: input k bit k, output k bit 8 + k
+        for (int l = 0; l < (int)h->n_lanes; l++) {
+            const uint32_t p = h->lane[l].port;
+            lanes |= p & 8u ? 256u << (p & 7u) : 1u << p;
+        }
+        for (int k = 0; k < o->n_in; k++)
+            if (!(lanes >> k & 1u)) { o->in[k].mpmc.q = s->img.in[k]; o->in[k].mpmc.wk = s->img.in[k]->wk_b; }
         for (int k = 0, used = 0; k < o->n_out; k++) {
             koibl_mpmc_out *x = &o->out[k].mpmc;
             x->h.bound = s->img.bound[k];
             x->h.buf = pool + used;
+            used += x->h.bound;
+            if (lanes >> (8 + k) & 1u) continue;
             x->q = s->img.out[k];
             x->cap = x->q->cap;
             x->wk = x->q->wk_b;
             o->omq |= 1 << k;
-            used += x->h.bound;
         }
-        for (int l = 0; l < (int)s->n_lanes; l++) {
-            const uint32_t peer = lane_peer(s->lane[l].peer >> 8, s->lane[l].peer & 63u), mask = s->lane[l].mask;
-            uint32_t ring = s->lane[l].ring;
-            const int k = (int)(s->lane[l].port & 7u);
-            if (s->lane[l].port & 8u) {                    // an output
+        for (int l = 0; l < (int)h->n_lanes; l++) {
+            const koibl_ctx_lane *a = &h->lane[l];
+            const int k = (int)(a->port & 7u);
+            if (a->port & 8u) {                            // an output
                 koibl_lane_out *x = &o->out[k].lane;
-                const uint32_t t = s->lane[l].peer >> 8;   // the consumer's tile, where a ring below 0x1000 is
-                if (ring < 0x1000u && t != me) ring = (uint32_t)bsg_remote_ptr(t % (uint32_t)bsg_tiles_X, t / (uint32_t)bsg_tiles_X, ring);
                 x->pool = x->h.buf;
-                x->ring = (volatile int *)(uintptr_t)ring;
-                x->pos = 0;
-                x->mask = mask;
-                x->peer = peer;
+                x->ring = (volatile int *)(uintptr_t)a->ring;
+                x->mask = a->mask;
+                x->peer = a->peer;
                 x->ln = (int16_t)l;
-                x->hwm = 0;
-                x->h.buf = (int *)(uintptr_t)ring;
+                x->h.buf = (int *)(uintptr_t)a->ring;
                 o->kinds |= (uint32_t)KOIBL_KIND_LANE << (KOIBL_KINDS_OUT + 4 * k);
-                o->omq &= ~(1 << k);
                 o->omask |= 1u << l;
                 lane_open(id + (uint32_t)l, (uint32_t)x->h.bound, 0);
-                lane_add(id + (uint32_t)l, mask + 1u);
+                lane_add(id + (uint32_t)l, a->mask + 1u);
             } else {
                 koibl_lane_in *x = &o->in[k].lane;
-                koibl_lane_sub *b = (koibl_lane_sub *)(uintptr_t)s->lane[l].sub;
-                if (KOIBL_IN_KIND(o->kinds, k) != KOIBL_KIND_LANE) {     // its first producer
+                koibl_lane_sub *b = (koibl_lane_sub *)(uintptr_t)a->sub;
+                if (!x->n) {                               // its first producer
                     o->kinds |= (uint32_t)KOIBL_KIND_LANE << (4 * k);
-                    x->live = 0;
-                    x->n = 0;
                     x->base = x->cur = (int8_t)l;
-                    x->left = 0;
                     x->sub = b;
                 }
                 x->live |= 1u << l;
                 x->n++;
-                *b = (koibl_lane_sub){ (volatile int *)(uintptr_t)ring, 0, mask, peer };
+                *b = (koibl_lane_sub){ (volatile int *)(uintptr_t)a->ring, 0, a->mask, a->peer };
                 const uint32_t t = s->batch < 1 ? 1u : (uint32_t)s->batch;
-                lane_open(id + (uint32_t)l, t > mask ? mask + 1u : t, 1);
+                lane_open(id + (uint32_t)l, t > a->mask ? a->mask + 1u : t, 1);
             }
         }
         lane_open(id + KOIBL__BELL, 1, 0);
@@ -3547,126 +3595,17 @@ static uint32_t range_add(uint32_t r, uint32_t i) {
 }
 
 #ifdef KOIBL_HWCTX
-extern char __dmem_end[];                // koibl-tile.ld: where the tiles' data ends
-static uint32_t ctx_mem_hi;              // where the contexts' memory ends, below context 0's stack
-static uint16_t ctx_mem[KOIBL__CTX_TILES];   // tile 0's setup: each tile's memory in use
-// Homes (-DKOIBL_HWCTX), downstream first, so that a tile's lowest context,
-// which the hardware prefers, is its most downstream stage: each stage goes
-// to the allowed tile with the fewest contexts. One that fits nowhere, or
-// has a port that needs the worker, stays the workers'.
-static __attribute__((noinline, section(".text.koibl_cold"))) void ctx_place(koibl_desc *d, koibl_rt_stage *rs) {
-    const koibl_desc_queue *dq = (const koibl_desc_queue *)(uintptr_t)d->q;
-    const koibl_desc_stage *dsv = (const koibl_desc_stage *)(uintptr_t)d->s;
-    const uint32_t tiles = d->workers < KOIBL__CTX_TILES ? d->workers : KOIBL__CTX_TILES;
-    uint8_t cnt[KOIBL__CTX_TILES];
-    for (uint32_t t = 0; t < KOIBL__CTX_TILES; t++) { cnt[t] = 0; ctx_mem[t] = (uint16_t)(((uint32_t)(uintptr_t)__dmem_end + 15u) & ~15u); }
-    if (d->bulk) return;                 // one stage at a time
-    uint32_t next = 0;
-    for (uint32_t i = 0; i < d->n_stages; i++) {
-        const koibl_desc_stage *ds = &dsv[i];
-        int ok = ds->coro && ds->n_in + ds->n_out <= KOIBL__BELL;
-        for (uint32_t k = 0; k < ds->n_in + ds->n_out && ok; k++) {
-            const uint32_t q = k < ds->n_in ? ds->in[k] : ds->out[k - ds->n_in];
-            if (!(dq[q].init & 1u) || KOIBL_DESC_KIND(dq[q].init)) ok = 0;
-            for (uint32_t m = 0; m < k; m++)               // a lane has one port at each end
-                if ((m < ds->n_in ? ds->in[m] : ds->out[m - ds->n_in]) == q) ok = 0;
-        }
-        if (!ok) continue;
-        const uint32_t bytes = KOIBL__CTX_IO_BYTES(ds->n_out);
-        const uint32_t x = ds->tiles & 255u, y = ds->tiles >> 8 & 255u, w = ds->tiles >> 16 & 255u, h = ds->tiles >> 24;
-        uint32_t best = tiles;
-        for (uint32_t k = 0; k < tiles; k++) {
-            uint32_t t = next + k;
-            if (t >= tiles) t -= tiles;
-            const uint32_t tx = t % (uint32_t)bsg_tiles_X, ty = t / (uint32_t)bsg_tiles_X;
-            if (ds->tiles && !(tx >= x && tx < x + w && ty >= y && ty < y + h)) continue;
-            if (cnt[t] == 7 || ctx_mem[t] + bytes > ctx_mem_hi) continue;
-            if (best == tiles || cnt[t] < cnt[best]) best = t;
-        }
-        if (best == tiles) continue;
-        rs[i].ctx_mem = ctx_mem[best];
-        rs[i].n_lanes = ds->n_in + ds->n_out;
-        rs[i].home = 256u | best << 3 | (uint32_t)++cnt[best];
-        ctx_mem[best] = (uint16_t)(ctx_mem[best] + bytes);
-        next = best + 1u == tiles ? 0 : best + 1u;
-    }
-}
 // The context at home gets a bit in m.
 static void ctx_bell(uint32_t *m, uint32_t home) { m[(home & 255u) >> 5] |= 1u << (home & 31u); }
-static uint32_t bits(const uint32_t *m) {
-    uint32_t n = 0;
-    for (int w = 0; w < 2; w++) for (uint32_t v = m[w]; v; v &= v - 1u) n++;
-    return n;
-}
-static uint32_t ctx_alloc(uint32_t tile, uint32_t bytes) {   // tile memory, or 0
-    const uint32_t a = ctx_mem[tile];
-    bytes = (bytes + 15u) & ~15u;
-    if (a + bytes > ctx_mem_hi) return 0;
-    ctx_mem[tile] = (uint16_t)(a + bytes);
-    return a;
-}
-// Which queues run on lanes: those of one consumer instance whose producers
-// are all in contexts too, while the consumer has lanes (0-6; every port
-// may need one). Each producer gets a ring of its own, and the rings
-// together hold the queue's capacity (each its share, at least a bound). So
-// a producer alone can't fill the whole capacity of a queue it shares.
-static __attribute__((noinline, section(".text.koibl_cold"))) void ctx_queues(koibl_desc *d, koibl_rt_stage *rs) {
-    const koibl_desc_queue *dq = (const koibl_desc_queue *)(uintptr_t)d->q;
-    const koibl_desc_stage *dsv = (const koibl_desc_stage *)(uintptr_t)d->s;
-    for (uint32_t q = 0; q < d->n_queues; q++) {
-        if (!(dq[q].init & 1u) || KOIBL_DESC_KIND(dq[q].init)) continue;
-        koibl_mpmc *m = (koibl_mpmc *)dq[q].eva;
-        const uint32_t n = dq[q].producers;
-        if (!(m->bell_c[0] | m->bell_c[1])) continue;
-        m->wk_b = (m->wk_b & 0xffffu) | 1u << 16;          // a bell for the first item
-        if (!n || bits(m->bell_p) != n || bits(m->bell_c) != 1 || m->wk_c != 0xffffu) continue;
-        const uint32_t c = m->ln_c & 0xffffu, most = m->wk_b >> 8 & 255u, cap = (uint32_t)m->cap;
-        uint32_t size = 2;
-        while (size < most || size * n < cap) size *= 2u;
-        // ports still without a lane need one each: n_lanes counts them below
-        if (rs[c].n_lanes + n - 1u > (uint32_t)KOIBL__BELL || size > 32768u || most > cap) continue;
-        const uint32_t t = rs[c].home >> 3 & 31u;
-        const uint32_t sub = ctx_alloc(t, n * (uint32_t)sizeof(koibl_lane_sub));
-        if (!sub) continue;
-        uint32_t ring = ctx_alloc(t, 4u * size * n);
-        if (!ring) {
-            if (size * n > 2u * cap) continue;
-            ring = (uint32_t)(uintptr_t)m->slot;
-        }
-        m->ln_ring = ring;
-        m->ln_sub = sub;
-        m->ln_mask = size - 1u;
-        rs[c].n_lanes += n - 1u;
-    }
-    // the lanes' numbers: a stage's inputs, producer by producer, then its outputs
-    for (uint32_t i = 0; i < d->n_stages; i++) {
-        if (!rs[i].home) continue;
-        rs[i].n_lanes = 0;
-        for (uint32_t k = 0; k < dsv[i].n_in; k++) {
-            koibl_mpmc *m = (koibl_mpmc *)dq[dsv[i].in[k]].eva;
-            if (!m->ln_mask) continue;
-            m->ln_l = rs[i].n_lanes;
-            rs[i].n_lanes += dq[dsv[i].in[k]].producers;
-        }
-    }
-    for (uint32_t i = 0; i < d->n_stages; i++) {
-        if (!rs[i].home) continue;
-        for (uint32_t k = 0; k < dsv[i].n_out; k++) {
-            koibl_mpmc *m = (koibl_mpmc *)dq[dsv[i].out[k]].eva;
-            if (!m->ln_mask) continue;
-            const uint32_t c = m->ln_c & 0xffffu, lc = m->ln_l++, lp = rs[i].n_lanes++;
-            const uint32_t hc = rs[c].home & 255u, hp = rs[i].home & 255u;
-            rs[i].lane[lp].ring = rs[c].lane[lc].ring = m->ln_ring;
-            rs[i].lane[lp].mask = rs[c].lane[lc].mask = m->ln_mask;
-            rs[i].lane[lp].peer = (hc >> 3) << 8 | (hc & 7u) << 3 | lc;
-            rs[c].lane[lc].peer = (hp >> 3) << 8 | (hp & 7u) << 3 | lp;
-            rs[i].lane[lp].port = k | 8u;
-            rs[c].lane[lc].port = m->ln_c >> 16;
-            rs[c].lane[lc].sub = m->ln_sub;
-            m->ln_ring += 4u * (m->ln_mask + 1u);
-            m->ln_sub += (uint32_t)sizeof(koibl_lane_sub);
-        }
-    }
+extern char __dmem_end[];                // koibl-tile.ld: where the tiles' data ends
+volatile uint16_t koibl_ctx_met[16] __attribute__((used));   // by cell: the last run it was ready for (koibl_ctx_sync)
+// Tile 0: every cell this one has lanes to or from has opened its lanes too.
+static __attribute__((noinline, section(".text.koibl_cold"))) void ctx_meet(const koibl_ctx_sync *y) {
+    const uint32_t n = y->n, seq = y->seq, wait = y->wait;
+    for (uint32_t c = 0; c < n; c++)
+        if (y->flag[c]) *(volatile uint16_t *)(uintptr_t)y->flag[c] = (uint16_t)seq;
+    for (uint32_t c = 0; c < n; c++)
+        if (wait >> c & 1u) while (koibl_ctx_met[c] != (uint16_t)seq) { }
 }
 #endif
 
@@ -3674,6 +3613,9 @@ static __attribute__((noinline, section(".text.koibl_cold"))) void ctx_queues(ko
 // each blocking stage its stack from the stack heap (milestone8.md 4.3): DMEM
 // mode when its need fits the coroutine area (KOIBL_CORO_DMEM), else DRAM
 // mode; `bytes` is its save area or its stack.
+#ifdef KOIBL_HWCTX
+__attribute__((noinline))                // its frame must be gone when the contexts' memory is in use
+#endif
 static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
     if (d->magic != KOIBL_DESC_MAGIC) return KOIBL_ERR_MAGIC;
     koibl_rt_stage *rs = (koibl_rt_stage *)d->rt_stages;
@@ -3764,13 +3706,12 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
             koibl_mpmc *m = (koibl_mpmc *)dq[q].eva;
             m->wk_c = m->wk_p = 0xffffu; m->wk_b = 0xffu | 1u << 16;   // none; min 255, max 0, batch 1
 #ifdef KOIBL_HWCTX
-            m->ln_ring = m->ln_sub = m->ln_c = m->ln_l = m->ln_mask = 0;
             m->bell_c[0] = m->bell_c[1] = m->bell_p[0] = m->bell_p[1] = 0;
 #endif
         }
     }
 #ifdef KOIBL_HWCTX
-    ctx_place(d, rs);
+    for (uint32_t i = 0; i < d->n_stages; i++) rs[i].home = ((const koibl_ctx_home *)(uintptr_t)d->ctx_homes)[i].home;
 #endif
     for (uint32_t i = 0; i < d->n_stages; i++) {
         const koibl_desc_stage *ds = &dsv[i];
@@ -3781,7 +3722,7 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
             if ((e->init & 1u) && (qk == 0 || qk == KOIBL_DESC_SPMC)) {
                 koibl_mpmc *m = (koibl_mpmc *)e->eva;
 #ifdef KOIBL_HWCTX
-                if (rs[i].home) { ctx_bell(m->bell_c, rs[i].home); m->ln_c = i | k << 16; }
+                if (rs[i].home) ctx_bell(m->bell_c, rs[i].home);
                 else
 #endif
                 m->wk_c = range_add(m->wk_c, i);
@@ -3805,7 +3746,11 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
         }
     }
 #ifdef KOIBL_HWCTX
-    ctx_queues(d, rs);
+    for (uint32_t q = 0; q < d->n_queues; q++)
+        if ((dq[q].init & 1u) && !KOIBL_DESC_KIND(dq[q].init)) {      // a bell for the first item
+            koibl_mpmc *m = (koibl_mpmc *)dq[q].eva;
+            if (m->bell_c[0] | m->bell_c[1]) m->wk_b = (m->wk_b & 0xffffu) | 1u << 16;
+        }
 #endif
     // Each stage's ports: their queues' largest producer bound and batch
     // (the wake-ups' thresholds), and the polled and batched masks.
@@ -3871,7 +3816,7 @@ int koibl_kernel(uint32_t desc_eva) {
     bsg_barrier_tile_group_init();
     KOIBL_TRACE(2);
 #ifdef KOIBL_HWCTX
-    ctx_mem_hi = ((uint32_t)(uintptr_t)__builtin_frame_address(0) - KOIBL__CTX_STACK) & ~15u;
+    volatile uint32_t *guard = 0;        // the word below context 0's stack, if this tile has contexts
 #endif
     if (__bsg_id == 0) {
         d->error = setup(d, koibl__kinds, koibl__n_kinds);
@@ -3887,9 +3832,15 @@ int koibl_kernel(uint32_t desc_eva) {
     if (run) {
         g = (koibl_rt_graph){ d->n_stages, (koibl_rt_stage *)d->rt_stages,
                               (volatile int *)d->done_count, d->bulk KOIBL__RT_ERROR(&d->error) };
-        koibl__ctx_build(&g);
+        koibl__ctx_build(&g, (const koibl_ctx_home *)(uintptr_t)d->ctx_homes);
+        for (int c = 1; c < 8; c++) if (koibl__ctx_io[c]) guard = (volatile uint32_t *)(uintptr_t)KOIBL__CTX_MEM_HI;
+        if (guard) *guard = 0x5afeu;
     }
     bsg_barrier_tile_group_sync();
+    if (d->ctx_sync) {
+        if (__bsg_id == 0) ctx_meet((const koibl_ctx_sync *)(uintptr_t)d->ctx_sync);
+        bsg_barrier_tile_group_sync();
+    }
     if (run) {
 #else
     if (!d->error && __bsg_id < (int)d->workers) {
@@ -3900,6 +3851,9 @@ int koibl_kernel(uint32_t desc_eva) {
         KOIBL_TRACE(5);
         koibl_amoadd((volatile int *)&d->steps, steps);
     }
+#ifdef KOIBL_HWCTX
+    if (guard && *guard != 0x5afeu) d->error = KOIBL_ERR_CTX_STACK;
+#endif
     koibl_fence();
     KOIBL_TRACE(6);
     bsg_barrier_tile_group_sync();
@@ -7396,6 +7350,195 @@ static hb_mc_pod_id_t hb_podv[MAX_CELLS];
 static int hb_npods;
 static int hb_live;                     // a koibl_start run's kernels are running (koibl_cycles)
 
+#ifdef KOIBL_HWCTX
+/* Homes and lanes (the comment at KOIBL_HWCTX, above; milestone16.md) */
+static uint32_t ctx_dmem_end, ctx_met_local;   // the kernel's __dmem_end and koibl_ctx_met
+typedef struct {
+    int home;                        // tile << 3 | context, or -1: the workers run it
+    int nl;                          // lanes in use, each port counted once
+    uint32_t sub;                    // its next koibl_lane_sub
+    koibl_ctx_home h;
+    int slots[KOIBL__BELL];          // the lane's ring is in DRAM, in queue slots - 1's slots (h's ring: the offset)
+} hctx;
+typedef struct { uint32_t top, arena; } hctx_tile;     // a tile's memory in use: from __dmem_end, and in koibl_bridge_arena
+
+static uint32_t hctx_alloc(hctx_tile *t, int bridged, uint32_t bytes) {
+    bytes = (bytes + 15u) & ~15u;
+    if (!bridged && t->arena + bytes <= KOIBL_BRIDGE_BYTES) { t->arena += bytes; return arena_local + t->arena - bytes; }
+    if (t->top + bytes <= KOIBL__CTX_MEM_HI) { t->top += bytes; return t->top - bytes; }
+    return 0;
+}
+static uint32_t hctx_peer(int c0, int home0, int c, int home, int lane) {   // that lane, seen from home0 in cell c0
+    const uint32_t id = (uint32_t)(home & 7) << 3 | (uint32_t)lane;
+    if (c == c0 && home >> 3 == home0 >> 3) return id;
+    int gx, gy;
+    tile_xy(c, home >> 3, &gx, &gy);
+    return global_addr(gx, gy, KOIBL__LANE_EPA + 4u * id);
+}
+
+// Which stages live in contexts, where, and which queues run on lanes
+// (lane_q). A stage goes to the allowed tile of its cell with the fewest
+// contexts, downstream first, so that a tile's lowest context, which the
+// hardware prefers, is its most downstream stage. A queue runs on lanes
+// when it has one consumer instance and all its ends live in contexts, the
+// consumer has a lane for each producer, and there is memory for a ring per
+// producer: in the consumer's tile, or, if they are all in one cell, in the
+// queue's slots in DRAM. The rings together hold the queue's capacity (each
+// its share, at least a bound). A queue between cells that can't is a bridge
+// as in the vanilla version; stages that touch the bridge's ring themselves
+// then can't live in contexts, so the choice starts over without them.
+static void hctx_plan(koibl_graph *g, const int *order, koibl_run_opts opts, const int *qcell, hctx *hp, uint8_t *lane_q) {
+    const int ns = g->n_stages, nq = g->n_queues, T = opts.workers < (int)KOIBL__CTX_TILES ? opts.workers : (int)KOIBL__CTX_TILES;
+    uint8_t *ban = calloc((size_t)ns + 1, 1);
+    int bridged[MAX_CELLS] = { 0 };
+    int *np = calloc((size_t)nq + 1, sizeof *np), *nc = calloc((size_t)nq + 1, sizeof *nc);   // producers, consumers
+    for (int i = 0; i < ns; i++) {
+        const koibl_stage *s = g->stages[i];
+        const koibl_queue *port[2 * KOIBL_STAGE_IO];
+        int n = 0;
+        for (int k = 0; k < s->n_in; k++) { port[n++] = s->in[k]; nc[s->in[k]->idx]++; }
+        for (int k = 0; k < s->n_out; k++) { port[n++] = s->out[k]; np[s->out[k]->idx]++; }
+        if (getenv("KOIBL_HWCTX_NONE") || opts.bulk || !s->coro || n > KOIBL__BELL || ctx_dmem_end > KOIBL__CTX_MEM_HI) ban[i] = 1;
+        for (int k = 0; k < n; k++) {
+            if (port[k]->spsc_eva) ban[i] = 1;             // it uses a host queue's ring itself
+            for (int m = 0; m < k; m++) if (port[m] == port[k]) ban[i] = 1;   // a lane has one port at each end
+        }
+    }
+    for (int again = 1; again;) {
+        again = 0;
+        hctx_tile mem[MAX_CELLS][KOIBL__CTX_TILES];
+        int cnt[MAX_CELLS][KOIBL__CTX_TILES], next[MAX_CELLS] = { 0 };
+        memset(cnt, 0, sizeof cnt);
+        for (int c = 0; c < MAX_CELLS; c++)
+            for (int t = 0; t < (int)KOIBL__CTX_TILES; t++) mem[c][t] = (hctx_tile){ (ctx_dmem_end + 15u) & ~15u, 0 };
+        memset(lane_q, 0, (size_t)nq);
+        for (int oi = 0; oi < ns; oi++) {
+            const int i = order[oi];
+            const koibl_stage *s = g->stages[i];
+            hctx *p = &hp[i];
+            memset(p, 0, sizeof *p);
+            p->home = -1;
+            if (ban[i]) continue;
+            uint32_t subs = 0;
+            for (int k = 0; k < s->n_in; k++) { const int n = np[s->in[k]->idx]; subs += n < KOIBL__BELL ? (uint32_t)n : KOIBL__BELL; }
+            const uint32_t io = KOIBL__CTX_IO_BYTES(s->n_out), bytes = io + subs * KOIBL__CTX_SUB_BYTES;
+            const int c = s->cell;
+            int best = -1;
+            for (int k = 0; k < T; k++) {
+                const int t = (next[c] + k) % T, x = t % hb_tgx, y = t / hb_tgx;
+                if (s->tiles.w > 0 && !(x >= s->tiles.x && x < s->tiles.x + s->tiles.w && y >= s->tiles.y && y < s->tiles.y + s->tiles.h)) continue;
+                if (cnt[c][t] == 7 || mem[c][t].top + bytes > KOIBL__CTX_MEM_HI) continue;
+                if (best < 0 || cnt[c][t] < cnt[c][best]) best = t;
+            }
+            if (best < 0) continue;
+            p->h.mem = mem[c][best].top;
+            p->h.bytes = bytes;
+            p->sub = p->h.mem + io;
+            mem[c][best].top += bytes;
+            p->home = best << 3 | ++cnt[c][best];
+            p->nl = s->n_in + s->n_out;
+            next[c] = (best + 1) % T;
+        }
+        for (int pass = 0; pass < 2; pass++)               // queues between cells first: they need tile memory
+            for (int q = 0; q < nq; q++) {
+                const int C = qcell[q];
+                int cross = 0, ok = np[q] > 0 && nc[q] == 1, cons = -1, most = 0;
+                for (int i = 0; i < ns; i++) {
+                    const koibl_stage *s = g->stages[i];
+                    for (int k = 0; k < s->n_in; k++) if (s->in[k]->idx == q) { cons = i; if (hp[i].home < 0) ok = 0; }
+                    for (int k = 0; k < s->n_out; k++) if (s->out[k]->idx == q) {
+                        if (hp[i].home < 0) ok = 0;
+                        if (s->cell != C) cross = 1;
+                        if (s->bound[k] > most) most = s->bound[k];
+                    }
+                }
+                if (cross == pass) continue;
+                const int n = np[q], cap = g->queues[q]->cap;
+                uint32_t size = 2, ring = 0;
+                if (ok) {
+                    while (size < (uint32_t)most || size * (uint32_t)n < (uint32_t)cap) size *= 2u;
+                    if (hp[cons].nl + n - 1 > KOIBL__BELL || size > 32768u || most > cap) ok = 0;
+                    else if (!(ring = hctx_alloc(&mem[C][hp[cons].home >> 3], bridged[C], 4u * size * (uint32_t)n)) &&
+                             (cross || size * (uint32_t)n > 2u * (uint32_t)cap)) ok = 0;
+                }
+                if (ok) {
+                    // the lanes' numbers come below, inputs before outputs: here only the ring's place
+                    lane_q[q] = 1;
+                    hp[cons].nl += n - 1;
+                    for (int k = 0; k < g->stages[cons]->n_in; k++)
+                        if (g->stages[cons]->in[k]->idx == q) { hp[cons].h.lane[k].ring = ring; hp[cons].h.lane[k].mask = size - 1u; }
+                    continue;
+                }
+                if (!cross) continue;
+                // a bridge (hb_layout): its rings take the arena of C's tiles,
+                // and a lone producer or consumer uses a ring itself
+                if (!bridged[C]) bridged[C] = again = 1;
+                int pc[MAX_CELLS] = { 0 }, pcells = 0;
+                for (int i = 0; i < ns; i++)
+                    for (int k = 0; k < g->stages[i]->n_out; k++) if (g->stages[i]->out[k]->idx == q && !pc[g->stages[i]->cell]++) pcells++;
+                for (int i = 0; i < ns; i++) {
+                    const koibl_stage *s = g->stages[i];
+                    if (ban[i]) continue;
+                    for (int k = 0; k < s->n_out; k++) if (s->out[k]->idx == q && s->cell != C && pc[s->cell] == 1) ban[i] = 1;
+                    if (i == cons && nc[q] == 1 && pcells == 1) ban[i] = 1;
+                    if (ban[i] && hp[i].home >= 0) again = 1;
+                }
+            }
+    }
+    // the lanes: each stage's inputs, producer by producer, then its outputs
+    for (int i = 0; i < ns; i++) {
+        const koibl_stage *s = g->stages[i];
+        hctx *p = &hp[i];
+        if (p->home < 0) continue;
+        koibl_ctx_lane in[KOIBL_STAGE_IO] = { { 0 } };
+        for (int k = 0; k < s->n_in; k++) in[k] = p->h.lane[k];
+        memset(p->h.lane, 0, sizeof p->h.lane);
+        p->h.home = 256u | (uint32_t)p->home;
+        for (int k = 0; k < s->n_in; k++) {
+            const int q = s->in[k]->idx;
+            if (!lane_q[q]) continue;
+            for (int m = 0; m < np[q]; m++) {
+                const int l = (int)p->h.n_lanes++;
+                const uint32_t off = 4u * (in[k].mask + 1u) * (uint32_t)m;
+                p->h.lane[l] = (koibl_ctx_lane){ in[k].ring + off, in[k].mask, 0, (uint32_t)k, p->sub };
+                p->slots[l] = in[k].ring ? 0 : q + 1;
+                p->sub += KOIBL__CTX_SUB_BYTES;
+            }
+        }
+        for (int k = 0; k < s->n_out; k++)
+            if (lane_q[s->out[k]->idx]) p->h.lane[p->h.n_lanes++].port = (uint32_t)k | 8u;
+    }
+    for (int i = 0; i < ns; i++) {                         // each output's lane, and the one it meets
+        const koibl_stage *s = g->stages[i];
+        hctx *p = &hp[i];
+        for (int l = 0; p->home >= 0 && l < (int)p->h.n_lanes; l++) {
+            if (!(p->h.lane[l].port & 8u)) continue;
+            const int q = s->out[p->h.lane[l].port & 7u]->idx;
+            for (int c = 0; c < ns; c++) {
+                const koibl_stage *t = g->stages[c];
+                hctx *o = &hp[c];
+                for (int m = 0; o->home >= 0 && m < (int)o->h.n_lanes; m++) {
+                    koibl_ctx_lane *a = &o->h.lane[m], *b = &p->h.lane[l];
+                    if (a->port & 8u || t->in[a->port]->idx != q || a->peer) continue;
+                    a->peer = hctx_peer(t->cell, o->home, s->cell, p->home, l);
+                    b->peer = hctx_peer(s->cell, p->home, t->cell, o->home, m);
+                    b->mask = a->mask;
+                    b->ring = a->ring;
+                    p->slots[l] = o->slots[m];
+                    if (!p->slots[l] && (t->cell != s->cell || o->home >> 3 != p->home >> 3)) {
+                        int gx, gy;
+                        tile_xy(t->cell, o->home >> 3, &gx, &gy);
+                        b->ring = global_addr(gx, gy, a->ring);
+                    }
+                    c = ns; break;
+                }
+            }
+        }
+    }
+    free(ban); free(np); free(nc);
+}
+#endif
+
 // Each cell that has stages gets a descriptor of its own stage instances
 // (downstream first: sends, the graph's stages in order, recvs) and the
 // whole queue table, of which it initializes the queues in its own DRAM.
@@ -7449,6 +7592,15 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     for (int c = 0; c < n_cells; c++)
         if (used[c]) (void)cell(c);             // its heap, made on first use
 
+#ifdef KOIBL_HWCTX
+    hctx *hp = calloc((size_t)g->n_stages + 1, sizeof *hp);
+    uint8_t *lane_q = calloc((size_t)g->n_queues + 1, 1);
+    if (!hp || !lane_q) return run_fail(g, "koibl_run: out of host memory");
+    hctx_plan(g, order, opts, qcell, hp, lane_q);
+    static uint32_t ctx_seq;
+    ctx_seq = (ctx_seq + 1u) & 0xffffu;
+    int ctx_cross = 0;
+#endif
     // The queue table: the graph's queues, then per (bridged queue, producer
     // cell) its spsc ring and, unless the producer writes the ring itself, q_p.
     // (On the heap, kept until the next run: the layout's tables.)
@@ -7477,6 +7629,14 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         for (int p = 0; p < n_cells; p++) {
             remap[q][p] = q;
             if (p == C || !pc[q][p]) continue;
+#ifdef KOIBL_HWCTX
+            if (lane_q[q]) {                    // lanes reach any cell: no bridge
+                if (opts.bulk) return run_fail(g, "koibl_run: bulk mode can't run queues between cells");
+                ctx_cross = 1;
+                used[C] = used[p] = 1;
+                continue;
+            }
+#endif
             // one producer instance in p: it writes the ring
             const int dprod = (KOIBL_BRIDGE_DIRECT & 1) && pc[q][p] == 1;
             if (opts.bulk) return run_fail(g, "koibl_run: bulk mode can't run queues between cells");
@@ -7672,6 +7832,34 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
             for (int i = 0; i < n; i++) dsv[i].tiles = KOIBL__TILES_WORD(pin[i]);
             free(rect); free(pin); free(inst); free(ninst);
         }
+#ifdef KOIBL_HWCTX
+        {
+            koibl_ctx_home *hv = calloc((size_t)nvs[c] + 1, sizeof *hv);
+            for (int i = 0; i < nvs[c]; i++) {
+                if (!vs[c][i].src) continue;    // a bridge's stage
+                const hctx *p = &hp[vs[c][i].src->idx];
+                if (p->home < 0) continue;
+                hv[i] = p->h;
+                for (int l = 0; l < (int)p->h.n_lanes; l++)
+                    if (p->slots[l]) hv[i].lane[l].ring += vq[p->slots[l] - 1].eva + KOIBL_MPMC_HEADER_BYTES;
+            }
+            dc->ctx_homes = run_alloc(c, (uint32_t)sizeof *hv * (uint32_t)(nvs[c] ? nvs[c] : 1), 128);
+            dev_write(dc->ctx_homes, hv, (uint32_t)sizeof *hv * (uint32_t)nvs[c]);
+            free(hv);
+            if (ctx_cross) {                    // every cell waits for every other
+                koibl_ctx_sync y = { (uint32_t)n_cells, ctx_seq, 0, { 0 } };
+                for (int o = 0; o < n_cells; o++) {
+                    if (o == c || !used[o]) continue;
+                    int gx, gy;
+                    tile_xy(o, 0, &gx, &gy);
+                    y.wait |= 1u << o;
+                    y.flag[o] = global_addr(gx, gy, ctx_met_local + 2u * (uint32_t)c);
+                }
+                dc->ctx_sync = run_alloc(c, sizeof y, 128);
+                dev_write(dc->ctx_sync, &y, sizeof y);
+            }
+        }
+#endif
         dc->n_stages = (uint32_t)nvs[c];
         dc->rt_stages = run_alloc(c, KOIBL_RT_STAGE_BYTES * (nvs[c] ? nvs[c] : 1), 128);
         dc->q = run_alloc(c, sizeof dq, 128);
@@ -7686,6 +7874,23 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     }
 
     hb_npods = npods;
+#ifdef KOIBL_HWCTX
+    if (getenv("KOIBL_HWCTX_MAP")) {            // who lives where
+        for (int oi = 0; oi < g->n_stages; oi++) {
+            const koibl_stage *s = g->stages[order[oi]];
+            const hctx *p = &hp[order[oi]];
+            printf("koibl ctx: stage %d %s cell %d", s->idx, koibl__stage_name(s), s->cell);
+            if (p->home < 0) { printf(": worker\n"); continue; }
+            printf(": tile %d context %d, %u lanes,", p->home >> 3, p->home & 7, p->h.n_lanes);
+            for (int k = 0; k < s->n_in + s->n_out; k++) {
+                const koibl_queue *q = k < s->n_in ? s->in[k] : s->out[k - s->n_in];
+                printf(" %s%d%s", k < s->n_in ? "in q" : "out q", q->idx, lane_q[q->idx] ? "" : " (DRAM)");
+            }
+            printf("\n");
+        }
+    }
+    free(hp); free(lane_q);
+#endif
     return st;
 }
 
@@ -7876,6 +8081,16 @@ static int koibl__hb_init(koibl_api *api) {
         return 1;
     }
     arena_local = (uint32_t)eva;
+#ifdef KOIBL_HWCTX
+    if (hb_mc_loader_symbol_to_eva(bin, sz, "koibl_ctx_met", &eva) != HB_MC_SUCCESS) {
+        fprintf(stdout, "koibl/hb: %s was not built with -DKOIBL_HWCTX, and this host was\n", path);
+        free(bin);
+        return 1;
+    }
+    ctx_met_local = (uint32_t)eva;
+    ctx_dmem_end = KOIBL__CTX_MEM_HI + 1u;      // no homes, unless the kernel says where its data ends
+    if (hb_mc_loader_symbol_to_eva(bin, sz, "__dmem_end", &eva) == HB_MC_SUCCESS) ctx_dmem_end = (uint32_t)eva;
+#endif
     // koiblcc --cuda's kernels say their tile group (bsg_group_size); a host
     // that launches another would hang (milestone12.md 4.1).
     hb_mc_eva_t gs;
