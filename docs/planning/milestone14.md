@@ -54,6 +54,7 @@ From the user (§1):
 - **A tile rectangle per proto**, optional, in tile coordinates within a cell. It limits which tiles may run the proto's instances. The default is the whole cell.
 - **Indexes through macros or function calls:** the instance's cell, its index within the cell and its global index.
 - **A queue binds two protos in two named cells**, the producer cell and the consumer cell, which may be the same. A queue's consumers are never in more than one cell.
+- **A binding may name an instance** on either end (*from user*, 2026-12-30: "Let's do instance index in bind for now. It may be useful to build binding patterns on top of this in the future, depending on the workload"). Without one, the end is every instance of the proto in that cell.
 - **`koibl_run` refuses a placement that can't run** (§4, validation).
 - **Rectangles, not bitmasks**, for cells and tiles.
 - **No limit on queue slots.**
@@ -74,7 +75,7 @@ From Claude:
 | Phase | What | Gate |
 |---|---|---|
 | P0 | No queue-slot limit: `koibl_desc` points to a queue array the host allocates in DRAM at the graph's size; the host's graph, layout and bridge arrays grow as needed (x86 runtime too). Independent of the rest, so it goes first | The x86 suite and the board set pass; kvg D3 F3 across cells with the spill on (B40: 36 > 32) |
-| P1 | Stage protos on the host and the x86 runtime: the grid, cell and tile rectangles, instance counts, per-instance copies of the state, the index macros, queue bindings by cell, validation. The old API as wrappers. The scan still schedules: each instance is a stage to it | The x86 suite passes unchanged; new tests for protos (instances, indexes, bindings, refused placements) |
+| P1 | Stage protos on the host and the x86 runtime: the grid, cell and tile rectangles, instance counts, per-instance copies of the state, the index macros, queue bindings by cell and instance, validation. The old API as wrappers. The scan still schedules: each instance is a stage to it | The x86 suite passes unchanged; new tests for protos (instances, indexes, bindings, refused placements) |
 | P2 | Ready masks on the x86 runtime: one mask per proto per cell, the tile rectangles, wake-ups, the bit as the claim. The deadlock watchdog and random interleavings run over it | The x86 suite passes, every test also under random interleavings |
 | P3 | Ready masks on the tiles, behind `-DKOIBL_READY`: the mask block in DRAM, take and fetch, wake on commit, pop, close and yield, each tile's proto word from the rectangles. The host lays out the masks and the per-proto descriptor arrays | The board set passes on manycore2c, one cell and two |
 | P4 | A/B against the scan: switch, g1, yield, prefix-sum, hostq_bench, kvg and kvg2 on one cell and two, with the hot runtime's order pinned (`KOIBL__HOT`). DMEM freed | The numbers decide whether masks become the default (§5) |
@@ -92,13 +93,14 @@ koibl_stage_proto *draw = koibl_stage_proto_new(g, kvg_draw, &init, sizeof init)
 koibl_proto_cells(draw, (koibl_rect){ 0, 0, 1, 1 });          // cell rectangle: x, y, w, h
 koibl_proto_tiles(draw, (koibl_rect){ 0, 0, 2, 1 });          // optional; default the whole cell
 koibl_proto_instances(draw, 0, 0, 4);                         // cell (0,0): 4 instances; default: tiles in a cell
-koibl_queue *q = koibl_bind(g, draw, (koibl_cell){ 0, 0 },    // producer proto and cell
-                               fine, (koibl_cell){ 1, 0 }, 256);   // consumer proto and cell, capacity
+koibl_queue *q = koibl_bind(g, (koibl_end){ draw, { 0, 0 }, k },             // producer: proto, cell, instance k
+                               (koibl_end){ fine, { 1, 0 }, KOIBL_ANY }, 256);   // consumer: every instance in the cell; capacity
 ```
 
 - **Instances.** Each instance gets its own copy of the initial state, in its cell's DRAM. The host can read an instance's state after the run (`koibl_state_read` with an instance).
 - **The global index** numbers instances cell by cell, in row-major order over the grid, then by index within the cell.
-- **Queues.** A binding's producers are the producer proto's instances in the producer cell, and its consumers the consumer proto's instances in the consumer cell. Any consumer instance in that cell may take any item. The same cell is an ordinary queue. Two cells are a bridge, as today. To partition across cells, a producer has one output per consumer cell.
+- **Queues.** Each end of a binding is a proto, a cell and an instance index, or `KOIBL_ANY` for every instance of the proto in that cell. With `KOIBL_ANY` on the consumer end, any consumer instance in the cell may take any item. The same cell is an ordinary queue. Two cells are a bridge, as today. kvg binds `draw` instance *k* to `fine` instance *f*, one queue each, as its `q[k][f]` today.
+- **Binding patterns later.** Helpers such as all-to-all, one-to-one by index, or a partition across cells can be built on `koibl_bind` when workloads need them. They are not in M14.
 
 ### On the device
 
@@ -120,7 +122,7 @@ The macros read the running instance's context, which the tile fetched when it t
 `koibl_run` refuses a graph when:
 - a proto's cell rectangle leaves the graph's grid, or its tile rectangle leaves the cell, or either is empty;
 - a cell's instance count is below 1;
-- a binding's producer cell is outside the producer proto's cell rectangle, or its consumer cell outside the consumer's;
+- a binding's producer cell is outside the producer proto's cell rectangle, or its consumer cell outside the consumer's, or an instance index is not below that cell's instance count;
 - the graph's grid doesn't fit the machine's cells.
 
 A stage must still wait or yield rather than spin. With narrow tile rectangles, fewer tiles share a proto, so a stage that spins starves sooner.
@@ -143,7 +145,7 @@ A stage must still wait or yield rather than spin. With narrow tile rectangles, 
 
 | Event | Bit set | How the setter knows |
 |---|---|---|
-| A commit makes a queue reach its consumers' batch, or any input count for batch 1 | One consumer instance's in the consumer cell (the lowest whose bit is clear and that isn't done), or all of them (Q7) | The `amoadd` on `ready` returns the old count |
+| A commit makes a queue reach its consumers' batch, or any input count for batch 1 | The consumer instance's, for a bound instance. For `KOIBL_ANY`: one consumer instance's in the consumer cell (the lowest whose bit is clear and that isn't done), or all of them (Q7) | The `amoadd` on `ready` returns the old count |
 | A pop frees room for producers that wait on a full output | The waiting producers' | Their `pending` words say they wait on room |
 | A close | Every consumer instance of the queue | Always |
 | A bridge ring's commit (send, a direct producer, the drain) | recv's, or the direct consumer's | As for a commit |
@@ -175,5 +177,5 @@ Tile rectangles also help the I-cache. Today any tile may run any stage, and a f
 - **Q5. Fetch cost.** One round trip per step, against a switch of 425–600 cycles. Keeping the last instance's descriptor resident when it runs again may save most of it.
 - **Q6. Sleep.** Idle tiles spin on the mask line at first. `lr.w.aq` works on a tile's own DMEM, so sleeping would need the setter to also store a wake word into an idle tile's DMEM.
 - **Q7. Waking consumers of a shared queue.** When several instances in a cell consume one queue, a commit can wake one of them or all of them. Waking one keeps spurious steps down. Waking all is simpler and can't miss. P2 tries both on x86.
-- **Q8. Queues to one instance.** kvg's draw sends each strip to the fine instance that owns its tile row, and fine merges draws in order from a queue per draw instance. With a binding's consumers shared by every instance in the cell, that needs either a binding per instance (a proto per fine instance, or an instance index in the binding) or a different kvg. P1 decides, with kvg as the test.
+- **Q8. Queues to one instance.** Settled (*from user*): `koibl_bind` takes an instance index on either end (§2, §4).
 - **Q9. Default instance count.** The default is the number of tiles in a cell (*from user*). Where a proto's tile rectangle is smaller, more instances than tiles that may run them is allowed, since instances are coroutines, but it may not be what a program wants. P1 keeps the user's default and reports what the kvg rewrite shows.
