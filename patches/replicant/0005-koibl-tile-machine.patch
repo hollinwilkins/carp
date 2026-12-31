@@ -1,0 +1,33 @@
+diff --git a/hardware/hardware.mk b/hardware/hardware.mk
+index 918f4d9f..be728876 100644
+--- a/hardware/hardware.mk
++++ b/hardware/hardware.mk
+@@ -84,6 +84,15 @@ endif
+ # BSG_MANYCORE_DIR
+ include $(BSG_MANYCORE_DIR)/machines/arch_filelist.mk
+ 
++# koi-blade (milestone15.md H2): a machine that sets KOIBL_TILE_RTL builds
++# koibl_tile (hetero type 9) from that directory, with its copy of the socket.
++ifdef KOIBL_TILE_RTL
++VSOURCES := $(filter-out %/bsg_manycore_hetero_socket.sv,$(VSOURCES))
++VSOURCES += $(KOIBL_TILE_RTL)/bsg_manycore_hetero_socket.sv
++VSOURCES += $(KOIBL_TILE_RTL)/koibl_sched_c.sv
++VSOURCES += $(KOIBL_TILE_RTL)/koibl_tile.sv
++endif
++
+ # So that we can limit tool-specific to a few specific spots we use VDEFINES,
+ # VINCLUDES, and VSOURCES to hold lists of macros, include directores, and
+ # verilog sources (respectively). These are used during simulation compilation,
+diff --git a/machines/pod_X1Y1_ruche_X4Y2_hbm_one_pseudo_channel_koibl/Makefile.machine.include b/machines/pod_X1Y1_ruche_X4Y2_hbm_one_pseudo_channel_koibl/Makefile.machine.include
+new file mode 100644
+index 00000000..71006389
+--- /dev/null
++++ b/machines/pod_X1Y1_ruche_X4Y2_hbm_one_pseudo_channel_koibl/Makefile.machine.include
+@@ -0,0 +1,7 @@
++# koi-blade (docs/planning/milestone15.md H2): pod_X1Y1_ruche_X4Y2_hbm_one_pseudo_channel
++# with every tile a koibl_tile (hetero type 9): the vanilla core and a design C
++# scheduler unit at tile EPA words 0x2000-0x20ff. KOIBL_TILE_RTL makes
++# hardware/hardware.mk swap in koi-blade's hetero socket and the unit's RTL.
++include $(BSG_MACHINE_PATH)/../pod_X1Y1_ruche_X4Y2_hbm_one_pseudo_channel/Makefile.machine.include
++BSG_MACHINE_HETERO_TYPE_VEC = default:9
++KOIBL_TILE_RTL := $(abspath $(BSG_MACHINE_PATH)/../../../../../rtl/koibl_sched)
