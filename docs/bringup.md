@@ -1956,4 +1956,12 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 - **Cost:** 93,310 LUTs (79.7%) against 78,277, so 1.9k LUTs per tile, and CLBs 97.5% used. WNS +11.94 ns.
 - **Firmware:** `HB_APP=manycore HB_FW=manycore2ck scripts/hb-board.sh package firmware`. hb-arm loads manycore2ck for the `_koibl` machine. The GP0 map and the machine header are the same as manycore2c's.
 - **The board set passes** on manycore2ck, with and without `-DKOIBL_HWSCHED`. Its switch alone costs 4–14% on memory-bound programs: every core packet passes through a FIFO. The unit's own effect ranges from 0.86 (switch) to 1.17 (kvg2-spread).
-- **H3b:** the switch's FIFOs now have a same-cycle bypass (`koibl_tile_bypass_fifo`). In cosim, koibl_tiles without the unit match stock tiles' cycles (switch 974 = 974, g1 stream within 2%). Not yet built into a bitstream.
+- **H3b:** the switch's FIFOs now have a same-cycle bypass (`koibl_tile_bypass_fifo`). In cosim, koibl_tiles without the unit match stock tiles' cycles (switch 974 = 974, g1 stream within 2%). It was never built into a bitstream: M15 is closed (*from user*).
+
+#### B46. koibl on hardware contexts (M16 step 1, 2026-12-31)
+
+[milestone16.md](planning/milestone16.md).
+
+- **Run:** `scripts/hb-arm.sh run PROG -DKOIBL_HWCTX`, or `KOIBL_SET_ARGS=-DKOIBL_HWCTX scripts/koibl-board-set.sh OUT`. The firmware is `manycore2ctx`.
+- **The board set passes,** 15 of 15, and so does the new `tests/ctxmix`.
+- **I-cache placement again:** the first version had `koibl__try_pop` and yield's stage code on the same lines, one of three reasons it ran 1.6× slower than vanilla. The contexts' code now comes first and the stages right after it.

@@ -1,6 +1,6 @@
 # Milestone 15: koibl's scheduler in RTL
 
-Status: **in progress** (2026-12-31): H0 done (§3.1); H1 (design B, §3.2) and H1c (design C, §3.3) done; H2 (§3.4) done in cosim, one cell and two; H3 (§3.5) bitstream and board set done, the tile's switch costs 4–14% and gets a bypass next (H3b) (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
+Status: **closed at H3** (2026-12-31, *from user*: design D with work stealing is "the basis for development going forward", and "Don't bother running M15s design"). The bypass (H3b) exists in RTL and cosim only; H4–H6 won't be built. The work goes on in [milestone16.md](milestone16.md). What was done: H0 done (§3.1); H1 (design B, §3.2) and H1c (design C, §3.3) done; H2 (§3.4) done in cosim, one cell and two; H3 (§3.5) bitstream and board set done, the tile's switch costs 4–14% and gets a bypass next (H3b) (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 

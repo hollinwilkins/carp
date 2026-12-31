@@ -172,11 +172,14 @@
 // queues all stay in its cell a home, one context of one tile (1-7), while
 // contexts and tile memory last; the stage lives there for the whole run,
 // and a wait is one instruction: the hardware runs the tile's first context
-// whose lanes are ready. A queue between two such stages, one instance each,
-// has no words in DRAM to poll: its counts are a lane at each end (items at
-// the consumer, room at the producer), and its ring is in the consumer's
-// tile memory, or in the koibl_mpmc's slots when it doesn't fit. Other
-// queues stay koibl_mpmcs; lane 7, the stage's bell, stands for them: who
+// whose lanes are ready. A queue with one consumer instance, all of whose
+// ends are such stages, has no counts in DRAM: each producer has a ring of
+// its own and a lane at each end (items at the consumer, room at the
+// producer). The rings are in the consumer's tile memory, or in the
+// koibl_mpmc's slots when they don't fit, and hold the queue's capacity
+// between them. koibl_queue_hwm of such a queue is 0 without
+// -DKOIBL_HWCTX_HWM (it costs a few instructions a commit). Other queues
+// stay koibl_mpmcs; lane 7, the stage's bell, stands for them: who
 // changes such a queue rings the bells of the stages that may go on. The
 // remaining stages (bridges, host queues, step functions, bulk runs) run on
 // the vanilla worker, in context 0.
