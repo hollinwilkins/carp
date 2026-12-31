@@ -44,7 +44,19 @@ def op(last=False):
         l = lab
         for _ in range(rng.randrange(1, 4)): op(True)
         e(f".Lg{l}:")
-    elif k < .97: e(" csrw 0x7d0,x0")
+    elif k < .94: e(" csrw 0x7d0,x0")
+    elif k < .97:   # a write just before the switch and a read of the same few registers just after
+        h = lambda c, n: f"{c}{rng.choice([5, 6])}" if n else (f() if c == "f" else x())
+        def edge(w, r):
+            i = rng.randrange(5)
+            if i == 0: e(f" fadd.s {h('f',w)},{h('f',r)},{h('f',r)}")
+            elif i == 1: e(f" fmul.s {h('f',w)},{h('f',r)},{h('f',r)}")
+            elif i == 2: e(f" flw {h('f',w)},{4*rng.randrange(16)}(a1)" if w else f" fsw {h('f',r)},{4*rng.randrange(16)}(a1)")
+            elif i == 3: e(f" add {h('x',w)},{h('x',r)},{h('x',r)}")
+            else: e(f" mul {h('x',w)},{h('x',r)},{h('x',r)}")
+        for _ in range(rng.randrange(1, 3)): edge(1, 0)
+        e(" csrw 0x7d0,x0")
+        for _ in range(rng.randrange(1, 3)): edge(0, 1)
     else:   # put n in a lane of our own, wait for it, count it, take it
         l, n, r, r2 = rng.randrange(7), rng.randrange(1, 9), x(), x()
         e(f" li {r},{l << 16 | n}"); e(f" add {r},{r},a3"); e(f" csrw 0x7d6,{r}")
