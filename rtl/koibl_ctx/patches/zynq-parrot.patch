@@ -1,0 +1,12 @@
+diff -ru a/cosim/manycore-example/Makefile.hardware b/cosim/manycore-example/Makefile.hardware
+--- a/cosim/manycore-example/Makefile.hardware	2026-12-30 23:53:38.003378147 -0800
++++ b/cosim/manycore-example/Makefile.hardware	2026-12-30 23:53:38.004533339 -0800
+@@ -168,6 +168,8 @@
+ VSOURCES += $(BSG_MANYCORE_DIR)/v/vanilla_bean/regfile_synth.sv
+ VSOURCES += $(BSG_MANYCORE_DIR)/v/vanilla_bean/regfile_hard.sv
+ VSOURCES += $(BSG_MANYCORE_DIR)/v/vanilla_bean/scoreboard.sv
++VSOURCES += $(BSG_MANYCORE_DIR)/v/vanilla_bean/koibl_ctx_unit.sv
++VSOURCES += $(BSG_MANYCORE_DIR)/v/vanilla_bean/koibl_ctx_regfile.sv
+ 
+ VSOURCES += $(BSG_MANYCORE_DIR)/v/bsg_manycore_pod_ruche_array.sv
+ VSOURCES += $(BSG_MANYCORE_DIR)/v/bsg_manycore_pod_ruche.sv
