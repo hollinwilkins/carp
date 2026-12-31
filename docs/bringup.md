@@ -1870,3 +1870,39 @@ Time, millions of cycles (40 MHz):
   biggest scene, with fine in the second cell.
 - The current runtime (B19's `fmin.s`/`fmax.s`, blocking stages, `koibl_io`
   ports, the ARM host) is 6–15% faster than B20 on one cell.
+
+#### B40. kvg streaming on all 8 tiles of manycore2c (2026-12-30)
+
+*From user*: how fast is streaming on all 8 tiles? `KVG_SPREAD=1` runs the
+draws in cell 0 and fine in cell 1, 4 workers per cell
+(`KOIBL_HB_WORKERS` is per cell). `KVG_CONFIGS=5` (D2 F2, D2 F4, D4 F2),
+`6` (D3 F3, with `-DKOIBL_BRIDGE_SPILL=0`) and `7` (D4 F4, one cell only).
+Results in `build/kvg/sweep-c{5,6,7}c{1,2}/`. Every run is byte-identical.
+
+Millions of cycles at 40 MHz. "Best" includes the queues' memory:
+
+| Scene | 8 tiles D2 F2 | D2 F4 | D4 F2 | D3 F3 | Best, 8 tiles | Best, 4 tiles | 4 tiles / 8 tiles |
+|---|---|---|---|---|---|---|---|
+| shapes-16-256 | 56 | 35 | 52 | 40 | D2 F4 35 (0.9 s, 6.1 KB) | D4 F4 33 | 0.94× |
+| shapes-16-512 | 200 | 115 | 196 | 140 | D2 F4 115 (2.9 s, 7.6 KB) | D4 F4 118 | 1.03× |
+| shapes-64-256 | 113 | 82 | 96 | 81 | D3 F3 81 (2.0 s, 9.0 KB) | D4 F4 70 | 0.87× |
+| shapes-64-512 | 331 | 195 | 314 | 241 | D2 F4 195 (4.9 s, 7.8 KB) | D4 F4 201 | 1.03× |
+| shapes-256-256 | 241 | 198 | 169 | 174 | D4 F2 169 (4.2 s, 8.0 KB) | D4 F4 157 | 0.93× |
+| shapes-256-512 | 662 | 488 | 523 | 494 | D2 F4 488 (12.2 s, 7.4 KB) | D4 F4 453 | 0.93× |
+| shapes-1024-256 | 790 | 768 | 476 | 596 | D4 F2 476 (11.9 s, 8.0 KB) | D4 F4 545 | 1.15× |
+| shapes-1024-512 | 1,591 | 1,420 | 1,081 | 1,356 | D4 F2 1,081 (27.0 s, 8.0 KB) | D4 F4 1,314 | 1.22× |
+
+- **8 tiles are 0.87–1.22× the best 4-tile run.** One cell with D4 F4 has 8
+  stages for 4 tiles, so every tile stays busy. Split by function, cell 0
+  has only the draws and cell 1 only fine. Whichever half the scene loads
+  more sets the pace, and the other cell's tiles idle. Draw-heavy scenes
+  (1,024 shapes) gain the most with D4 F2. Fine-heavy scenes gain with
+  D2 F4.
+- **D4 F4 can't spread.** Its 16 queues between cells take 16 + 48 queue
+  slots with the spill on, and 32 with it off, against
+  `KOIBL_MAX_QUEUES` 32. Off, the bridge arena gives each ring too little
+  room for a direct consumer, so cell 1 needs 16 recv stages, against
+  `KOIBL_MAX_STAGES` 12. D3 F3 needs the spill off (9 + 27 > 32).
+- What would use 8 tiles: D4 F4 across cells (bigger limits, or fewer
+  bridged queues, for example a merge per fine before the bridge), or a
+  placement that puts both draws and fine in each cell.

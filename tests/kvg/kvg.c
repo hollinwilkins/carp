@@ -293,7 +293,8 @@ __stage__ void kvg_fine(fine_t *s, koibl_io *io) {
 typedef struct { int D, F, workers, bulk; } config;
 // KVG_CONFIGS 0: the check set; 1: the P4 sweep (workers, then D x F at 4
 // workers); 2: the multi-cell check; 4: the memory comparison (B20's
-// streaming and bulk D2 F2 w4; F = 2 keeps the bound at 64, so it spreads). A bulk run sizes its queues from the last streaming run with
+// streaming and bulk D2 F2 w4; F = 2 keeps the bound at 64, so it spreads);
+// 5-7: streaming, the D x F that fill two cells (B40). A bulk run sizes its queues from the last streaming run with
 // the same D and F, so each bulk config follows one.
 #ifndef KVG_CONFIGS
 #define KVG_CONFIGS 0
@@ -305,6 +306,12 @@ static const config configs[] = {
     { 2, 3, 8, 0 },                 // the multi-cell check (KVG_SPREAD): 8 workers per cell
 #elif KVG_CONFIGS == 4
     { 2, 2, 4, 0 }, { 2, 2, 4, 1 },
+#elif KVG_CONFIGS == 5
+    { 2, 2, 4, 0 }, { 2, 4, 4, 0 }, { 4, 2, 4, 0 },   // more stages for all 8 tiles of manycore2c
+#elif KVG_CONFIGS == 6
+    { 3, 3, 4, 0 },                 // across cells, only with -DKOIBL_BRIDGE_SPILL=0 (9 + 27 queues > KOIBL_MAX_QUEUES)
+#elif KVG_CONFIGS == 7
+    { 4, 4, 4, 0 },                 // one cell only: across cells, 16 recvs > KOIBL_MAX_STAGES
 #else
     { 2, 2, 1, 0 }, { 2, 2, 1, 1 }, { 2, 2, 2, 0 }, { 2, 2, 3, 0 }, { 2, 2, 4, 0 }, { 2, 2, 4, 1 },
     { 1, 1, 4, 0 }, { 1, 2, 4, 0 }, { 1, 3, 4, 0 }, { 1, 3, 4, 1 }, { 1, 4, 4, 0 }, { 2, 1, 4, 0 }, { 3, 1, 4, 0 },
