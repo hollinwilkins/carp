@@ -75,7 +75,7 @@ From Claude:
 | Phase | What | Gate |
 |---|---|---|
 | P0 | No queue-slot limit: `koibl_desc` points to a queue array the host allocates in DRAM at the graph's size; the host's graph, layout and bridge arrays grow as needed (x86 runtime too). Independent of the rest, so it goes first | The x86 suite and the board set pass; kvg D3 F3 across cells with the spill on (B40: 36 > 32) |
-| P1 | Stage protos on the host and the x86 runtime: the grid, cell and tile rectangles, instance counts, per-instance copies of the state, the index macros, queue bindings by cell and instance, validation. The old API as wrappers. The scan still schedules: each instance is a stage to it | The x86 suite passes unchanged; new tests for protos (instances, indexes, bindings, refused placements) |
+| P1 | Stage protos on the host and the x86 runtime: the grid, cell and tile rectangles, instance counts, per-instance copies of the state, the index macros, queue bindings by cell and instance, the binding patterns, validation. The old API as wrappers. The scan still schedules: each instance is a stage to it | The x86 suite passes unchanged; new tests for protos (instances, indexes, bindings, each binding pattern, refused placements) |
 | P2 | Ready masks on the x86 runtime: one mask per proto per cell, the tile rectangles, wake-ups, the bit as the claim. The deadlock watchdog and random interleavings run over it | The x86 suite passes, every test also under random interleavings |
 | P3 | Ready masks on the tiles, behind `-DKOIBL_READY`: the mask block in DRAM, take and fetch, wake on commit, pop, close and yield, each tile's proto word from the rectangles. The host lays out the masks and the per-proto descriptor arrays | The board set passes on manycore2c, one cell and two |
 | P4 | A/B against the scan: switch, g1, yield, prefix-sum, hostq_bench, kvg and kvg2 on one cell and two, with the hot runtime's order pinned (`KOIBL__HOT`). DMEM freed | The numbers decide whether masks become the default (§5) |
@@ -100,7 +100,12 @@ koibl_queue *q = koibl_bind(g, (koibl_end){ draw, { 0, 0 }, k },             // 
 - **Instances.** Each instance gets its own copy of the initial state, in its cell's DRAM. The host can read an instance's state after the run (`koibl_state_read` with an instance).
 - **The global index** numbers instances cell by cell, in row-major order over the grid, then by index within the cell.
 - **Queues.** Each end of a binding is a proto, a cell and an instance index, or `KOIBL_ANY` for every instance of the proto in that cell. With `KOIBL_ANY` on the consumer end, any consumer instance in the cell may take any item. The same cell is an ordinary queue. Two cells are a bridge, as today. kvg binds `draw` instance *k* to `fine` instance *f*, one queue each, as its `q[k][f]` today.
-- **Binding patterns later.** Helpers such as all-to-all, one-to-one by index, or a partition across cells can be built on `koibl_bind` when workloads need them. They are not in M14.
+- **Binding patterns** (*from user*: "Include the binding patterns you listed in this milestone, I want to see them"). Helpers on `koibl_bind`, each making ordinary bindings, so the runtime sees nothing new:
+  - `koibl_bind_all(g, from, to, cap, bound, qs)`: every producer instance to every consumer instance, a queue each. `qs` gets them row-major by producer instance. kvg's `q[k][f]` is `koibl_bind_all(draw in cell 0, fine in cell 1)`.
+  - `koibl_bind_each(g, from, to, cap, bound, qs)`: instance *i* to instance *i*. The two cells' instance counts must match.
+  - `koibl_bind_split(g, from, to_proto, cells, cap, bound, qs)`: each producer instance gets one output per cell of the rectangle `cells`, in row-major order, and each queue's consumer end is `KOIBL_ANY` in its cell. This is the partition across cells: the producer picks the cell by output port.
+  - `koibl_bind_merge(g, from, to, cap, bound)`: every producer instance in the cell into one queue (`KOIBL_ANY` on the producer end), for one consumer instance or all.
+  - A pattern's `from` and `to` are a proto and a cell. Ports are added in binding order, so every instance of a proto ends with the same ports, which one stage function needs (validation checks it).
 
 ### On the device
 
@@ -123,6 +128,7 @@ The macros read the running instance's context, which the tile fetched when it t
 - a proto's cell rectangle leaves the graph's grid, or its tile rectangle leaves the cell, or either is empty;
 - a cell's instance count is below 1;
 - a binding's producer cell is outside the producer proto's cell rectangle, or its consumer cell outside the consumer's, or an instance index is not below that cell's instance count;
+- two instances of one proto end up with different numbers of inputs or outputs, or different bounds on an output;
 - the graph's grid doesn't fit the machine's cells.
 
 A stage must still wait or yield rather than spin. With narrow tile rectangles, fewer tiles share a proto, so a stage that spins starves sooner.
