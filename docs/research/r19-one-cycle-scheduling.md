@@ -22,6 +22,7 @@
 - [The I-cache](#the-i-cache)
 - [Design E: a thread every cycle](#design-e-a-thread-every-cycle)
 - [What was built and measured](#what-was-built-and-measured)
+- [Work stealing](#work-stealing)
 - [What changes in milestone 15](#what-changes-in-milestone-15)
 - [Open questions](#open-questions)
 
@@ -248,6 +249,59 @@ The longest path is now in the context unit: from an FP operand, through its int
 
 **Not tested:** koibl on contexts, rings in DRAM, interrupts with contexts on, and lanes across cells.
 
+## Work stealing
+
+*From user*: "I want to use your design as the basis for development going forward. The one feature I think it is missing is work stealing. Can that be implemented in hardware?", and "Work stealing needs to respect stage masks". Built and run on the KV260 (2026-12-31).
+
+**A tile lends a step, and the stage stays.** Its counters, PC, registers and ring don't move, so producers and consumers needn't know, and a wake-up can't go to the wrong tile. The home's unit is the only arbiter:
+
+1. **Ask.** A thief loads one word from another tile's unit (EPA word 0x2140).
+2. **Grant.** In one cycle, the unit picks a context that is ready at its thresholds, isn't running or lent, waits at a point that allows lending, is settled (below), and may run on the sender. It marks the context lent and answers with its number, or with 0. The home takes its lowest ready context, a thief gets the highest.
+3. **Run.** The thief runs the step on the home's memory: the same code, with the tile's address added to each local pointer.
+4. **Give back.** Fence, then the takes and credits, then a store to the unit. If the stage is at its end, the thief says so, and the home runs that step itself.
+
+**Stage masks.** Each context holds its stage's tile rectangle (`koibl_desc_stage.tiles`), and the unit checks the sender's coordinates against it. They come from the packet, not from the thief's software. Tiles of other cells are refused.
+
+**A lent context is neither picked nor lent again,** so a stage never runs twice at once and its items stay in order.
+
+**Two rules about memory order,** because the two tiles' stores take different ways:
+
+- *The home must be settled.* The unit lends a context only once every request the home sent before its wait has been answered. It sees that in the same signals `fence` waits for, so the home itself never stalls.
+- *The thief must fence* before it gives the context back.
+
+**What a stage has to do.** At a wait that allows lending (`KCTX_LEND`), everything a step changes is in memory, not in registers. A stage in the middle of its code doesn't set the bit, so it can't be lent.
+
+**The thief is a context too.** Its wait (`kctx_wait_idle`) is ready only after no other context of the tile has been for a given number of cycles, so stealing never delays the tile's own work by more than one ask or one stolen step. The software picks the victim and backs off.
+
+**Checked:**
+
+- *The unit against its model:* 4 seeds of 2 million operations, about 11,400 steals. Nine broken versions (a mask side ignored, other cells let in, not settled, lent twice, and so on) all fail.
+- *`tests/multicell/ctx` on the KV260,* 7 runs on both cells, and 4 in cosim. Tile 0 has 8 times the others' work in three stages: one allowed on any tile, one on its column, one on its row. Every item arrives once and in order, and no step runs outside its rectangle.
+- *Memory order:* three tiles ask for one stage without a pause, right behind stores held up by cache misses. Steps that read stale memory:
+
+| | Cosim | KV260 |
+|---|---|---|
+| As designed | 0 of 4,096 | 0 of 65,536 a cell, each run |
+| The thief doesn't fence | 168 of 1,024 | 5,740 and 5,395 of 65,536 |
+| The home needn't be settled | 429 of 4,096 | not built |
+
+- *Existing software:* koibl's board set passes (15 programs). Its 35 tile-side cycle counts are 0.998 of stock manycore2c's (geometric mean, 0.94 to 1.05).
+
+**What it gains,** on that load, KV260. Three stages of equal weight can go at most about 2.9 times as fast on 4 tiles:
+
+| Loop iterations an item | Without stealing | With | |
+|---|---|---|---|
+| 0 (about 650 cycles a step) | 2.01M cycles | 1.05M | 1.9× |
+| 10 | 2.83M | 1.37M | 2.1× |
+| 40 | 4.90M | 2.23M | 2.2× |
+| 200 | 15.9M | 6.74M | 2.4× |
+
+Steps under about 650 cycles weren't measured. A steal has fixed costs (the ask, remote reads, the fence, I-cache misses), so there must be a length below which it doesn't pay.
+
+**Cost:** 96 LUTs and 90 FFs a tile (7,030 and 2,414, out of context). The bitstream has 86,862 LUTs (74.2%), 93.8% of the CLBs, and +5.5 ns of slack at 40 MHz (it was 85,530, 94% and +7.4 ns).
+
+**Not done:** koibl on it, choosing victims by load, stealing by the hardware itself while a tile is idle, and a stage whose ring is in DRAM.
+
 ## What changes in milestone 15
 
 | Phase | Now | With D |
@@ -266,7 +320,7 @@ M15 §2 decided "No new core instructions" and that the vanilla core stays uncha
 ## Open questions
 
 - **R19-Q1. How much of D reaches kvg?** Its stages do real work in each step, so the switch is a small part. The gain there would come from less runtime code and cheaper queues. Only D1 will tell.
-- **R19-Q2. Static residency and uneven stages.** H0's 1.6× on programs with few stages applies to D. Is moving a context (its registers, stack and rings, ~1 KB, a few hundred cycles) on imbalance enough?
+- **R19-Q2. Static residency and uneven stages.** H0's 1.6× on programs with few stages applies to D. Answered in part by [work stealing](#work-stealing): lending steps gives 1.9–2.4× on an uneven load. How much of H0's loss it wins back in koibl's programs is not measured.
 - **R19-Q3. Does the drain before a switch cost much?** It is up to a DRAM round trip when a stage waits right after a load. If it shows, tag responses with their bank.
 - **R19-Q4. The switch in IF.** Resolved like `jal`, it would cost one cycle instead of two. It needs a wait known at fetch and a way to undo one squashed by a branch.
 - **R19-Q5. fcsr and the `lr` reservation are shared** by a tile's contexts. A stage must not wait between `lr` and `lr.aq`, and rounding modes must agree.
