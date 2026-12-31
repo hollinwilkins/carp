@@ -1,0 +1,12 @@
+diff --git a/machines/pod_X2Y1_ruche_X4Y2_hbm_koibl/Makefile.machine.include b/machines/pod_X2Y1_ruche_X4Y2_hbm_koibl/Makefile.machine.include
+new file mode 100644
+index 00000000..13978218
+--- /dev/null
++++ b/machines/pod_X2Y1_ruche_X4Y2_hbm_koibl/Makefile.machine.include
+@@ -0,0 +1,6 @@
++# koi-blade (docs/planning/milestone15.md H2): pod_X2Y1_ruche_X4Y2_hbm (two
++# cells) with every tile a koibl_tile (hetero type 9), as
++# pod_X1Y1_ruche_X4Y2_hbm_one_pseudo_channel_koibl.
++include $(BSG_MACHINE_PATH)/../pod_X2Y1_ruche_X4Y2_hbm/Makefile.machine.include
++BSG_MACHINE_HETERO_TYPE_VEC = default:9
++KOIBL_TILE_RTL := $(abspath $(BSG_MACHINE_PATH)/../../../../../rtl/koibl_sched)
