@@ -56,6 +56,22 @@ __stage__ void pr_chk(chk_t *s, koibl_io *io) {
     }
 }
 
+// many: PR_MANY producers (pr_fan, one output) merged into one counter
+#ifndef PR_MANY
+#define PR_MANY 70                    // with the counter, 71 stages in one cell: three mask words
+#endif
+typedef struct { uint32_t got, bad, per[PR_MANY]; } cnt_t;
+
+__stage__ void pr_cnt(cnt_t *s, koibl_io *io) {
+    int v;
+    while (koibl_pop(io, 0, &v, 1) == 1) {
+        const int src = v >> 16;
+        if (src < 0 || src >= PR_MANY || (v & 255) != (int)s->per[src] || (v >> 8 & 255)) s->bad++;
+        else s->per[src]++;
+        s->got++;
+    }
+}
+
 // tiles: each step records the tile it ran on (bit y * 4 + x)
 typedef struct { uint32_t n, tiles; } tsrc_t;
 typedef struct { uint32_t got, tiles; } tdst_t;
@@ -165,6 +181,26 @@ static void test_split(void) {
     }
 }
 
+// More stages in a cell than one mask word holds (milestone14.md P5: no
+// stage limit): PR_MANY producers into one queue, whose producers' range
+// spans three mask words.
+static void test_many(void) {
+    koibl_graph *g = koibl_graph_new_grid(1, 1);
+    koibl_stage_proto *fan = koibl_stage_proto_new(g, pr_fan, &(fan_t){ 1 }, sizeof(fan_t));
+    koibl_proto_instances(fan, C0, PR_MANY);
+    koibl_stage_proto *cnt = koibl_stage_proto_new(g, pr_cnt, &(cnt_t){ 0 }, sizeof(cnt_t));
+    koibl_proto_instances(cnt, C0, 1);
+    koibl_queue *q = koibl_bind_merge(g, (koibl_end){ fan, C0, 0 }, (koibl_end){ cnt, C0, 0 }, 64, 4);
+    check("many: one merged queue", q != NULL);
+    koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = 4 });
+    check("many: run", !rs.error);
+    cnt_t r;
+    koibl_state_read(koibl_proto_stage(cnt, C0, 0), &r, sizeof r);
+    int ok = !r.bad && r.got == (uint32_t)PR_MANY * PR_N;
+    for (int i = 0; ok && i < PR_MANY; i++) ok = r.per[i] == PR_N;
+    check("many: every item of every producer, in order", ok);
+}
+
 // koibl_proto_tiles: the producers only on tile (0, 0), the consumers only on
 // the cell's last tile; every step lands on its proto's tile.
 static void test_tiles(void) {
@@ -252,6 +288,7 @@ int main(void) {
     test_all_each(1);
     test_split();
     test_tiles();
+    test_many();
     test_refused();
     koibl_print(fails ? "protos: FAIL\n" : "protos: PASS\n");
     koibl_exit(fails != 0);

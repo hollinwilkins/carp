@@ -7,6 +7,14 @@
 //
 //   draw[0..D-1] --q[k][f]--> fine[0..F-1]
 //
+// draw and fine are two stage protos (milestone14.md P5), with D and F
+// instances, bound all to all (koibl_bind_all: draw k's output f is fine f's
+// input k). The draws run in cell 0; the fines in cell 0, or with
+// KVG_SPREAD in cell 1. An instance finds its k or f from its index
+// (koibl_instance_index) and its cell's buffers from its cell
+// (koibl_cell_index). A config with `pin` keeps the draws and the fines on
+// separate tiles (koibl_proto_tiles): draws on the cell's first column.
+//
 // draw k takes the draws the owner table gives it, in order, and runs the CPU
 // backend's per-draw work on each (flatten, tile, sort, strips: the loop body
 // of kvg__cpu_batch_draws, koivg.h:44615). It sends each strip, in pieces
@@ -31,6 +39,7 @@
 
 #define MAX_D 4
 #define MAX_F 4
+#define MAX_CELLS 2
 #define END_OF_DRAW 0xffffffffu
 #define DRAWN(dr) (((dr)->flags & (KVGS_DRAW_PATH | KVGS_DRAW_SKIP)) == KVGS_DRAW_PATH)
 
@@ -41,8 +50,9 @@ _Static_assert(sizeof(kvg__coverage_monoid) == 20, "kvg__coverage_monoid differs
 // (RV32) and x86 read them.
 typedef struct {
     koibl_dptr scene, owner, scratch;
+    koibl_dptr scratch_k[MAX_D];   // each instance's; scratch: its own (set at its start)
     uint32_t temp_cap, alphas_cap, strips_cap;   // bytes, words, strips
-    uint32_t k, F, bound;      // its index, fine instances, words per output a step
+    uint32_t k, F, bound;      // its index (set at its start), fine instances, words per output a step
     uint32_t lines_path;       // the path whose lines are in the scratch (~0: none)
     uint32_t lines_n, draw_mark;
     uint32_t overflow;         // kvg__cpu_overflow bits seen (a draw dropped)
@@ -50,8 +60,9 @@ typedef struct {
 } draw_t;
 
 typedef struct {
-    koibl_dptr scene, owner, target, out;
-    uint32_t f, F;
+    koibl_dptr scene, owner, target, out;      // its cell's (set at its start)
+    koibl_dptr scene_c[MAX_CELLS], owner_c[MAX_CELLS], target_c[MAX_CELLS], out_c[MAX_CELLS];
+    uint32_t f, F;             // its index (set at its start), fine instances
     uint32_t error;            // inputs ended before every draw's marker
     uint32_t popped[MAX_D];    // words popped per input (sizes bulk queues)
 } fine_t;
@@ -169,6 +180,8 @@ static void send_strips(draw_t *s, const kvg__cpu_scratch *x, koibl_io *io) {
 // The per-draw work runs on the stage's own stack, in DRAM: koivg's
 // flattener and stroker need more than 2 KB of it (koiblcc's stack report).
 __stage__ void kvg_draw(draw_t *s, koibl_io *io) {
+    s->k = (uint32_t)koibl_instance_index();
+    s->scratch = s->scratch_k[s->k];
     uint32_t *sc = (uint32_t *)koibl_ptr(s->scene);
     const kvgs_header *hd = (const kvgs_header *)sc;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
@@ -246,6 +259,9 @@ static void fine_encode(fine_t *s, uint32_t tr) {
 }
 
 __stage__ void kvg_fine(fine_t *s, koibl_io *io) {
+    const int c = koibl_cell_index();
+    s->f = (uint32_t)koibl_instance_index();
+    s->scene = s->scene_c[c]; s->owner = s->owner_c[c]; s->target = s->target_c[c]; s->out = s->out_c[c];
     uint32_t *sc = (uint32_t *)koibl_ptr(s->scene);
     const kvgs_header *hd = (const kvgs_header *)sc;
     const kvgs_draw *draws = (const kvgs_draw *)(sc + hd->draws_off);
@@ -286,16 +302,16 @@ __stage__ void kvg_fine(fine_t *s, koibl_io *io) {
 #define STRIPS_N (32u << 10)
 #define STREAM_CAP 256              // a queue's words, streaming
 #ifndef KVG_SPREAD
-#define KVG_SPREAD 0                // 1: draws in cell 0, fine f in cell 1 + f mod (cells - 1) (milestone4.md 4.4)
+#define KVG_SPREAD 0                // 1: draws in cell 0, the fines in cell 1 (milestone4.md 4.4)
 #endif
-#define MAX_CELLS 4
 
-typedef struct { int D, F, workers, bulk; } config;
+typedef struct { int D, F, workers, bulk, pin; } config;
 // KVG_CONFIGS 0: the check set; 1: the P4 sweep (workers, then D x F at 4
 // workers); 2: the multi-cell check; 4: the memory comparison (B20's
 // streaming and bulk D2 F2 w4; F = 2 keeps the bound at 64, so it spreads);
-// 5-7: streaming, the D x F that fill two cells (B40). A bulk run sizes its queues from the last streaming run with
-// the same D and F, so each bulk config follows one.
+// 5-7: streaming, the D x F that fill two cells (B40); 8: draws and fines
+// on separate tiles (pin). A bulk run sizes its queues from the last
+// streaming run with the same D and F, so each bulk config follows one.
 #ifndef KVG_CONFIGS
 #define KVG_CONFIGS 0
 #endif
@@ -311,7 +327,9 @@ static const config configs[] = {
 #elif KVG_CONFIGS == 6
     { 3, 3, 4, 0 },                 // (B40: across cells only with -DKOIBL_BRIDGE_SPILL=0, until M14 P0 took the queue limit away)
 #elif KVG_CONFIGS == 7
-    { 4, 4, 4, 0 },                 // one cell only: across cells, 16 recvs > KOIBL_MAX_STAGES
+    { 4, 4, 4, 0 },                 // across cells since M14 P5 (B40: 16 recvs > the 12-stage cache)
+#elif KVG_CONFIGS == 8
+    { 2, 2, 4, 0, 1 }, { 4, 4, 4, 0, 1 },   // pinned apart: draws on tile column 0, fines on the rest
 #else
     { 2, 2, 1, 0 }, { 2, 2, 1, 1 }, { 2, 2, 2, 0 }, { 2, 2, 3, 0 }, { 2, 2, 4, 0 }, { 2, 2, 4, 1 },
     { 1, 1, 4, 0 }, { 1, 2, 4, 0 }, { 1, 3, 4, 0 }, { 1, 3, 4, 1 }, { 1, 4, 4, 0 }, { 2, 1, 4, 0 }, { 3, 1, 4, 0 },
@@ -327,14 +345,15 @@ static koibl_dptr d_scene[MAX_CELLS], d_owner[MAX_CELLS], d_target[MAX_CELLS], d
 static koibl_dptr d_scratch[MAX_D];
 static int n_cells = 1, cur_F = 1;
 
-static int fine_cell(int f) { return n_cells > 1 ? 1 + f % (n_cells - 1) : 0; }
+static int fine_cell(void) { return n_cells > 1 ? 1 : 0; }
 static uint32_t popped[MAX_D][MAX_F];          // words per queue, from the last streaming run
 static uint8_t row_buf[4 * MAX_W];
 
 static const uint8_t *read_row(void *unused, uint32_t y) {
     (void)unused;
     const int f = (int)((y / KVG__TILE_HEIGHT) % (uint32_t)cur_F);   // the fine instance that wrote row y
-    koibl_read(row_buf, d_out[fine_cell(f)] + y * hd->width * 4u, hd->width * 4u);
+    (void)f;                        // every fine instance writes its rows in the fines' cell
+    koibl_read(row_buf, d_out[fine_cell()] + y * hd->width * 4u, hd->width * 4u);
     return row_buf;
 }
 
@@ -368,47 +387,60 @@ static int run(const config *c, int print_png) {
     for (int c = 0; c < n_cells; c++) koibl_write(d_owner[c], owner, hd->draws_n * 4u);
     cur_F = F;
 
-    koibl_graph *g = koibl_graph_new();
-    koibl_queue *q[MAX_D][MAX_F];
-    for (int k = 0; k < D; k++)
-        for (int f = 0; f < F; f++)
-            q[k][f] = koibl_queue_new(g, c->bulk ? (int)popped[k][f] + bound : STREAM_CAP);
-    koibl_stage *ds[MAX_D], *fs[MAX_F];
-    for (int k = 0; k < D; k++) {
-        draw_t st = { .scene = d_scene[0], .owner = d_owner[0], .scratch = d_scratch[k],
-                      .temp_cap = TEMP_BYTES, .alphas_cap = ALPHA_WORDS, .strips_cap = STRIPS_N,
-                      .k = (uint32_t)k, .F = (uint32_t)F, .bound = (uint32_t)bound, .lines_path = ~0u };
-        ds[k] = koibl_stage_new(g, kvg_draw, &st, sizeof st);
-        for (int f = 0; f < F; f++) koibl_produce(ds[k], q[k][f], bound);
+    const int fc = fine_cell();
+    const koibl_cell C0 = { 0, 0 }, FC = { fc, 0 };
+    koibl_graph *g = koibl_graph_new_grid(fc + 1, 1);
+    draw_t dst = { .scene = d_scene[0], .owner = d_owner[0],
+                   .temp_cap = TEMP_BYTES, .alphas_cap = ALPHA_WORDS, .strips_cap = STRIPS_N,
+                   .F = (uint32_t)F, .bound = (uint32_t)bound, .lines_path = ~0u };
+    for (int k = 0; k < MAX_D; k++) dst.scratch_k[k] = d_scratch[k];
+    koibl_stage_proto *draw = koibl_stage_proto_new(g, kvg_draw, &dst, sizeof dst);
+    koibl_proto_cells(draw, (koibl_rect){ 0, 0, 1, 1 });
+    koibl_proto_instances(draw, C0, D);
+    fine_t fst = { .F = (uint32_t)F };
+    for (int k = 0; k < n_cells; k++) {
+        fst.scene_c[k] = d_scene[k]; fst.owner_c[k] = d_owner[k]; fst.target_c[k] = d_target[k]; fst.out_c[k] = d_out[k];
     }
-    for (int f = 0; f < F; f++) {
-        const int c = fine_cell(f);
-        fine_t st = { .scene = d_scene[c], .owner = d_owner[c], .target = d_target[c], .out = d_out[c],
-                      .f = (uint32_t)f, .F = (uint32_t)F };
-        fs[f] = koibl_stage_new(g, kvg_fine, &st, sizeof st);
-        koibl_place(fs[f], c);
-        for (int k = 0; k < D; k++) koibl_consume(fs[f], q[k][f]);
+    koibl_stage_proto *fine = koibl_stage_proto_new(g, kvg_fine, &fst, sizeof fst);
+    koibl_proto_cells(fine, (koibl_rect){ fc, 0, 1, 1 });
+    koibl_proto_instances(fine, FC, F);
+    if (c->pin) {                       // draws on tile column 0, fines on the others
+        int tx, ty;
+        koibl_cell_tiles(&tx, &ty);
+        koibl_proto_tiles(draw, (koibl_rect){ 0, 0, 1, ty });
+        koibl_proto_tiles(fine, (koibl_rect){ 1, 0, tx - 1, ty });
+    }
+    int cap = STREAM_CAP;
+    if (c->bulk) {                      // the largest queue the last streaming run saw
+        cap = 0;
+        for (int k = 0; k < D; k++)
+            for (int f = 0; f < F; f++) if ((int)popped[k][f] + bound > cap) cap = (int)popped[k][f] + bound;
+    }
+    koibl_queue *qs[MAX_D * MAX_F];
+    if (koibl_bind_all(g, (koibl_end){ draw, C0, 0 }, (koibl_end){ fine, FC, 0 }, cap, bound, qs) != D * F) {
+        koibl_print("kvg: binding failed\n");
+        return 1;
     }
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = c->workers, .bulk = c->bulk });
 
     uint32_t errors = rs.error ? 1000u : 0u, temp = 0, alphas = 0, strips = 0, words = 0, hwm = 0, qsum = 0;
     for (int k = 0; k < D; k++) {
         draw_t st;
-        koibl_state_read(ds[k], &st, sizeof st);
+        koibl_state_read(koibl_proto_stage(draw, C0, k), &st, sizeof st);
         if (st.overflow) { errors += 100; koibl_print("draw: scratch overflow\n"); }
         if (st.temp_hwm > temp) temp = st.temp_hwm;
         if (st.alphas_hwm > alphas) alphas = st.alphas_hwm;
         if (st.strips_hwm > strips) strips = st.strips_hwm;
         words += st.words;
         for (int f = 0; f < F; f++) {
-            const uint32_t h = koibl_queue_hwm(q[k][f]);
+            const uint32_t h = koibl_queue_hwm(qs[k * F + f]);
             if (h > hwm) hwm = h;
             qsum += h;
         }
     }
     for (int f = 0; f < F; f++) {
         fine_t st;
-        koibl_state_read(fs[f], &st, sizeof st);
+        koibl_state_read(koibl_proto_stage(fine, FC, f), &st, sizeof st);
         if (st.error) errors += 10;
         if (!c->bulk) for (int k = 0; k < D; k++) popped[k][f] = st.popped[k];
     }
@@ -416,6 +448,7 @@ static int run(const config *c, int print_png) {
     errors += bad;
     koibl_print(c->bulk ? "bulk   " : "stream "); koibl_print("D="); koibl_print_u((uint64_t)D);
     koibl_print(" F="); koibl_print_u((uint64_t)F); koibl_print(" w="); koibl_print_u((uint64_t)c->workers);
+    if (c->pin) koibl_print(" pinned");
     koibl_print(" cycles="); koibl_print_u(rs.cycles); koibl_print(" steps="); koibl_print_u(rs.steps);
     koibl_print(" words="); koibl_print_u(words); koibl_print(" qhwm="); koibl_print_u(hwm); koibl_print(" qsum="); koibl_print_u(qsum);
     koibl_print(" temp="); koibl_print_u(temp); koibl_print(" alphas="); koibl_print_u(alphas);

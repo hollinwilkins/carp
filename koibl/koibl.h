@@ -140,10 +140,6 @@
 // (BlackParrot) and RV32 (tiles) lay it out the same way.
 
 #define KOIBL_DESC_MAGIC 0xca4b0007u
-// Stages in one cell: the worker's local stage cache (the worker loop) holds
-// this many. A graph has any number of stages and queues; only a cell's
-// stages are limited, until milestone14.md P5 takes the cache away.
-#define KOIBL_CELL_MAX_STAGES 12
 #define KOIBL_STAGE_IO 4             // inputs or outputs per stage (the worker loop's KOIBL_LOCAL_IO)
 #define KOIBL_TILES 4
 #define KOIBL_BRIDGE_WORDS 256      // koibl_kernel's DMEM arena for bridge rings between cells (milestone4.md 4.3)
@@ -151,10 +147,18 @@
 
 // Sizes of device structs the host allocates (checked on the device side
 // with _Static_assert in the tiles' main).
-#define KOIBL_RT_STAGE_BYTES 192u    // koibl_rt_stage
+#define KOIBL_RT_STAGE_BYTES 224u    // koibl_rt_stage
 #define KOIBL_MPMC_HEADER_BYTES 224u // koibl_mpmc before slot[]
 #define KOIBL_MPMC_HWM_OFFSET 160u   // koibl_mpmc.hwm
 #define koibl_mpmc_bytes_rv32(cap) (KOIBL_MPMC_HEADER_BYTES + 8u * (uint32_t)(cap))
+// A cell's control block (koibl_desc.done_count; milestone14.md P5), in
+// 32-byte lines. Line w (one per 32 stages, KOIBL__CTL_W): word 0 the done
+// count (line 0), then stages 32w..32w+31's ready, waiting, polled and
+// batched masks. Line KOIBL__CTL_W: -DKOIBL_READY_STATS's counters. Then
+// each worker tile's words of the stages its tile rectangles allow (tile t:
+// KOIBL__CTL_W words from word 8 (KOIBL__CTL_W + 1) + t KOIBL__CTL_W).
+#define KOIBL__CTL_W(n) ((n) > 32 ? ((uint32_t)(n) + 31u) / 32u : 1u)
+#define KOIBL__CTL_BYTES(n, workers) ((32u * (KOIBL__CTL_W(n) + 1u) + 4u * (uint32_t)(workers) * KOIBL__CTL_W(n) + 31u) & ~31u)
 
 typedef struct {
     uint32_t eva;          // koibl_mpmc in DRAM
@@ -222,8 +226,8 @@ typedef struct {
     uint32_t n_stages, n_queues;
     uint32_t bulk, workers;
     uint32_t rt_stages;    // koibl_rt_stage[n_stages] (tile 0 fills it)
-    uint32_t done_count;   // a DRAM word on its own line; -DKOIBL_READY: words 1 and 2 of
-                           // the line are the cell's ready and waiting masks (milestone14.md P3)
+    uint32_t done_count;   // the cell's control block (KOIBL__CTL_BYTES): the done
+                           // count and the ready masks (milestone14.md P5)
     uint32_t steps;        // steps run, summed by the workers
     uint32_t error;        // koibl_kernel (cuda-lite): 0, or KOIBL_ERR_*
     uint32_t stack_heap, stack_heap_bytes;  // the blocking stages' stacks (the host sizes it, tile 0 fills it)
@@ -506,10 +510,10 @@ typedef struct {
     volatile int open;     int _p5[7];   // producer instances still running
     volatile int hwm;      int _p6[7];   // most slots reserved or filled at once (approximate)
     int cap;
-    // -DKOIBL_READY (the tiles, milestone14.md P3): tile 0's setup writes the
-    // ready-mask bits of the queue's consumers and producers in its cell, its
-    // producers' smallest and largest bounds and its consumers' largest batch
-    // (min | max << 8 | batch << 16)
+    // tile 0's setup (milestone14.md P3, P5) writes the ranges of the
+    // queue's consumers and producers in its cell (lo | hi << 16, as stage
+    // numbers; none: 0xffff), its producers' smallest and largest bounds and
+    // its consumers' largest batch (min | max << 8 | batch << 16)
     uint32_t wk_c, wk_p, wk_b;  int _p4[4];
     volatile int slot[];   // 2 * cap words
 } koibl_mpmc;
@@ -676,8 +680,7 @@ static inline int koibl_count_claim(volatile int *next, int k, int n, int *begin
 
 #define KOIBL_MAX_IO 8
 #define KOIBL_BUF_WORDS 128          // tile-memory buffer shared by a step's outputs: sum of bounds
-#define KOIBL_WORKER_MAX_STAGES KOIBL_CELL_MAX_STAGES   // stages the worker caches in tile memory
-#define KOIBL_LOCAL_IO 4             // inputs or outputs per stage it caches
+#define KOIBL_LOCAL_IO 4             // inputs or outputs per stage on the tiles (KOIBL_STAGE_IO)
 
 
 // Queue kinds (milestone11.md): what the host chose for each input and
@@ -746,22 +749,30 @@ typedef struct koibl_io {
 
 typedef koibl_status (*koibl_step_fn)(void *state, koibl_io *io);
 
+// A stage's static words, as the tiles copy them (milestone14.md P5): two
+// 16-word halves, each on its own two lines. The first is what a test of
+// the stage reads (has_work, has_room): its ports. The second, what a step
+// adds: its function, State, output capacities (0 for an spsc port), and
+// per port (8 bits each) its queue's largest producer bound (in_max,
+// out_max) and its consumers' largest batch (out_b). kinds: as
+// koibl_io.kinds; coro: a blocking stage (step is koibl__coro_step).
+#define KOIBL__IMG_FIELDS \
+    int n_in, n_out; uint32_t kinds; \
+    koibl_mpmc *in[KOIBL_LOCAL_IO], *out[KOIBL_LOCAL_IO]; int bound[KOIBL_LOCAL_IO]; int img_p0; \
+    koibl_step_fn step; void *state; int coro; int cap[KOIBL_LOCAL_IO]; \
+    uint32_t in_max, out_max, out_b; int img_p1[6];
+typedef struct { KOIBL__IMG_FIELDS } koibl_stage_img;
+#define KOIBL__IMG_WORDS 32
+
 typedef struct koibl_rt_stage {
     volatile int claim;  int _p0[7];  // 0 free, 1 a worker has it
-    volatile int done;   int kinds; int tiles; int _p1[5];   // kinds: as koibl_io.kinds; tiles: koibl_desc_stage's
+    volatile int done;   int tiles; int batch; int _p1[5];   // tiles: koibl_desc_stage's
     volatile int pending;             // the stage's wait (low 16 bits, signed) and its
                                       // outputs closed with koibl_close (a bit each, above)
-    koibl_step_fn step;
-    void *state;                      // in DRAM; used in place
-    int n_in, n_out;
-    koibl_mpmc *in[KOIBL_MAX_IO];
-    koibl_mpmc *out[KOIBL_MAX_IO];
-    int bound[KOIBL_MAX_IO];
-    int batch;                        // preferred input batch: a first scan only runs the
-                                      // stage with this many ready (0 or 1: any); a second
-                                      // scan takes any input, so no work is ever left idle
     const volatile int32_t *watch;    // pending KOIBL__WAIT_WORD: runs once *watch != seen
     int32_t seen;
+    int _p2[5];
+    koibl_stage_img img;              // tile 0's setup writes it
 } koibl_rt_stage;
 
 typedef struct {
@@ -770,12 +781,6 @@ typedef struct {
     volatile int *done_count;         // DRAM word: instances finished
     int bulk;                         // 1: a stage runs only when all its inputs
                                       // are closed (one stage at a time, as on a GPU)
-#ifdef KOIBL_READY
-    volatile int *ready;              // the cell's ready mask; ready[1]: its waiting mask
-#define KOIBL__RT_READY(p) , (volatile int *)(p) + 1
-#else
-#define KOIBL__RT_READY(p)
-#endif
 #ifdef KOIBL_DEBUG_HANDLES
     volatile uint32_t *error;         // the descriptor's error word (KOIBL_ERR_HANDLE)
 #define KOIBL__RT_ERROR(p) , (p)
@@ -1688,40 +1693,34 @@ static inline uint32_t ring_slot(uint32_t p, uint32_t size) { return R_DATA + (p
  * ================================================================ */
 // koibl worker loop (see the step API above).
 //
-// Each worker copies the static part of every stage descriptor (step,
-// state, queues, bounds, capacities) into its own memory once, so a scan
-// only loads the words that change: a stage's done, claim and pending flags
-// and its queues' counters.
+// The cell's ready masks in DRAM say which stages may run (milestone14.md
+// P3-P5). A worker claims one, copies its descriptor's static words
+// (fetch) into DMEM, and runs a step; it keeps no table of the stages.
 #include "bsg_set_tile_x_y.h"   // bsg_x, bsg_y for bsg_fail()
 
 
 
 
 typedef struct {
-    koibl_rt_stage *s;                   // the DRAM descriptor (flags live there)
-    koibl_step_fn step;
-    void *state;
-    int n_in, n_out;
-    koibl_mpmc *in[KOIBL_LOCAL_IO], *out[KOIBL_LOCAL_IO];
-    int bound[KOIBL_LOCAL_IO], cap[KOIBL_LOCAL_IO];
-    int batch;
-    int coro;                           // a blocking stage (step: koibl__coro_step)
+    KOIBL__IMG_FIELDS                   // the stage's koibl_stage_img, copied (fetch)
+    koibl_rt_stage *s;                  // the DRAM descriptor (flags live there)
+    int j;                              // its number in the cell (its mask bit)
     int closed;                         // its closed outputs, as last read (bound 0 on each)
-    uint32_t kinds;                     // its ports' kinds (koibl_io.kinds); 0: every port mpmc
-#ifdef KOIBL_READY
-    uint32_t in_max, out_max;           // per port (8 bits each): its queue's largest producer bound
-    uint32_t out_b;                     // per output (8 bits each): its consumers' largest batch
-#endif
 } local_stage;
 
-static local_stage ls[KOIBL_WORKER_MAX_STAGES];       // this tile's memory
+// The running stage's descriptor (milestone14.md P5: no per-stage table in
+// DMEM), fetched from DRAM when the tile claims it; kept while the tile
+// runs it again (cl_j). pl: a polled stage's, for its test.
+static local_stage cl, pl;
+static int cl_j;
 static int pool[KOIBL_BUF_WORDS];
 // The step's koibl_io, at the same DMEM address on every tile: a blocking
 // stage keeps its io pointer while it moves between tiles.
 static koibl_io io;
 void *koibl__state;
 static local_stage *cur;                // the stage whose step is running (koibl_close)
-static uint32_t mine;                   // the stages this tile may run (their tile rectangles)
+static uint32_t mine0;                  // stages 0-31 this tile may run (their tile rectangles)
+static volatile int *mymask;            // all its words (the control block)
 // -DKOIBL_READY_STATS (milestone14.md P4): per tile, then summed into words 3-7
 // of the done_count line: rounds, claims, claims that ran no step, clears of
 // a bit (idle_bit), wake-ups (amoor on the ready word); the hb host prints them.
@@ -1731,22 +1730,32 @@ static uint32_t st_n[5];
 #else
 #define KOIBL__ST(k) ((void)0)
 #endif
-#ifdef KOIBL_READY
-// Ready masks (milestone14.md P3): bit j of the cell's ready word is ls[j].
+// Ready masks (milestone14.md P3, P5): bit j & 31 of ready word j >> 5 is
+// the cell's stage j.
 // A set bit says "test it"; the events that may make a stage runnable set
 // the bits of the stages they may wake, read from the atomics' old values
 // (as the x86 runtime, 4.3). Stages with an spsc, spill, drain or spmc port
 // (the bridges, host queues) are polled, and so are the stages waiting on a
 // word (koibl_yield_on), through the waiting word.
-static volatile int *rmask;              // the ready word; rmask[1]: the waiting word
-static uint32_t polled;                  // the stages this tile polls
-static uint32_t batched;                 // its stages with a batch: tested when it is idle (Q2)
+static volatile int *ctl;                // the control block (KOIBL__CTL_BYTES)
+static int nw;                           // its mask words
 static int rbulk;
-static inline void wake(uint32_t bits) { if (bits) { KOIBL__ST(4); koibl_amoor(rmask, (int)bits); } }
+static inline void wake_j(int j) { KOIBL__ST(4); koibl_amoor(ctl + 8 * (j >> 5) + 1, (int)(1u << (j & 31))); }
+// Stages lo..hi (r: lo | hi << 16; lo > hi: none).
+static void __attribute__((noinline, section(".text.koibl_hot.14"))) wake_r(uint32_t r) {
+    int lo = (int)(r & 0xffffu);
+    const int hi = (int)(r >> 16);
+    while (lo <= hi) {
+        const int w = lo >> 5, e = (w << 5) + 31 < hi ? (w << 5) + 31 : hi;
+        KOIBL__ST(4);
+        koibl_amoor(ctl + 8 * w + 1, (int)((0xffffffffu << (lo & 31)) & (0xffffffffu >> (31 - (e & 31)))));
+        lo = e + 1;
+    }
+}
 // The lowest set bit of v != 0. Not __builtin_ctz: without Zbb it calls
 // libgcc's __ctzsi2, out in the program's text, where it evicted the hot
 // runtime's lines from the I-cache (switch 0.99x to 1.30x of the scan as
-// the build moved it). A cell has at most 32 stages, in registers.
+// the build moved it).
 static inline __attribute__((always_inline)) int low_bit(uint32_t v) {
     int j = 0;
     while (!(v & 1u)) { v >>= 1; j++; }
@@ -1754,7 +1763,7 @@ static inline __attribute__((always_inline)) int low_bit(uint32_t v) {
 }
 // q's consumers may run (out of line, after the hot runtime: commit and pop
 // only test whether to call it).
-static void __attribute__((noinline, section(".text.koibl_hot.14"))) wake_c(koibl_mpmc *q) { wake(q->wk_c); }
+static inline void wake_c(koibl_mpmc *q) { wake_r(q->wk_c); }
 // ready on q went from old to old + n (a commit, or a pop's give-back; pops
 // in flight take it below 0): did it reach its consumers' batch b (Q2)? A
 // partial batch waits for an idle tile (poll). Bulk: only the close wakes.
@@ -1764,7 +1773,7 @@ static inline void wake_ready(koibl_mpmc *q, int old, int n, int b) {
 // Credits on q went from oc to oc + n: past a producer's bound? max: the
 // largest (local_stage.in_max, out_max, from wk_b); the smallest in wk_b.
 static void __attribute__((noinline, section(".text.koibl_cold"))) wake_p(koibl_mpmc *q, int oc, int n) {
-    if (oc + n >= (int)(q->wk_b & 255u)) wake(q->wk_p);
+    if (oc + n >= (int)(q->wk_b & 255u)) wake_r(q->wk_p);
 }
 static inline void wake_credits(koibl_mpmc *q, int oc, int n, int max) {
     if (__builtin_expect(n > 0 && oc < max, 0)) wake_p(q, oc, n);
@@ -1778,7 +1787,6 @@ static void __attribute__((noinline, section(".text.koibl_hot.14"))) commit_wake
     if (k) wake_ready(q, orr, k, KOIBL__OUT_B(cur, o));
     wake_credits(q, oc, n, KOIBL__OUT_MAX(cur, o));
 }
-#endif
 #ifdef KOIBL_DEBUG_HANDLES
 static volatile uint32_t *run_error;    // the descriptor's error word
 #endif
@@ -1942,11 +1950,7 @@ static KOIBL__COLD void spmc_commit(int o) {
         for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
         q->tail = t + n;                        // only this producer writes it
         koibl_fence();
-#ifdef KOIBL_READY
         wake_ready(q, koibl_amoadd(&q->ready, n), n, (int)(q->wk_b >> 16 & 255u));
-#else
-        koibl_amoadd(&q->ready, n);
-#endif
     }
     if (x->end > n) koibl_amoadd(&q->credits, x->end - n);   // its producer is polled
     x->t = t + n;
@@ -1979,16 +1983,12 @@ void KOIBL__COLD koibl__spmc_more(koibl_spmc_out *x) {
 
 // Reserves output o's bound again (koibl__emit_wait), whatever its kind.
 static inline int out_reserve(koibl_io *iop, int o) {   // spmc: through spsc_reserve
-#ifdef KOIBL_READY
     if (KOIBL_OUT_KIND(iop->kinds, o)) return spsc_reserve(o);
     int oc;
     koibl_mpmc *q = iop->out[o].mpmc.q;
     if (koibl_mpmc_reserve_w(q, iop->out[o].h.bound, &oc)) return 1;
     wake_credits(q, oc, iop->out[o].h.bound, KOIBL__OUT_MAX(cur, o));   // its give-back
     return 0;
-#else
-    return KOIBL_OUT_KIND(iop->kinds, o) ? spsc_reserve(o) : koibl_mpmc_reserve(iop->out[o].mpmc.q, iop->out[o].h.bound);
-#endif
 }
 
 // Up to max items from c: whole frames while they fit, and part of one only
@@ -2121,7 +2121,7 @@ static int has_room(local_stage *l) {
     return 1;
 }
 
-// Once per stage: out of the scan's I-cache sets.
+// Once per stage: out of the worker's I-cache sets.
 static void __attribute__((noinline, section(".text.koibl_cold"))) finish_stage(koibl_rt_graph *g, local_stage *l) {
     koibl_fence();                               // commits land before closing
     for (int o = 0; o < l->n_out; o++)
@@ -2129,9 +2129,7 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) finish_stage(
             if (KOIBL__SPSC(KOIBL_OUT_KIND(l->kinds, o))) spsc_close(l->out[o], KOIBL_OUT_KIND(l->kinds, o));
             else {
                 koibl_amoadd(&l->out[o]->open, -1);
-#ifdef KOIBL_READY
-                wake(l->out[o]->wk_c);
-#endif
+                wake_r(l->out[o]->wk_c);
             }
         }
     l->s->done = 1;
@@ -2145,13 +2143,9 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) finish_stage(
 static void __attribute__((noinline)) KOIBL__HOT(02) koibl__commit(int o) {
     if (__builtin_expect(KOIBL_OUT_KIND(io.kinds, o) != 0, 0)) { spsc_commit(o); return; }   // spsc, spmc
     koibl_mpmc_out *m = &io.out[o].mpmc;
-#ifdef KOIBL_READY
     int orr, oc;
     koibl_mpmc_commit_w(m->q, m->h.buf, m->h.count, m->h.bound, m->cap, &orr, &oc);
     if (__builtin_expect(orr < 255 || oc < 255, 0)) commit_wake(m->q, orr, m->h.count, oc, m->h.bound - m->h.count, o);
-#else
-    koibl_mpmc_commit(m->q, m->h.buf, m->h.count, m->h.bound, m->cap);
-#endif
 }
 
 // Another tile closed outputs of l (koibl_close): no room is reserved on them.
@@ -2161,42 +2155,32 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) closed_refres
         if (cl >> o & 1) l->bound[o] = 0;
 }
 
-#ifdef KOIBL_READY
 // Stage j starts or stops waiting on a word: its bit in the waiting word
 // (the claim's holder sets and clears it, as idle_bit; set exactly while its
 // pending word says it waits).
 static void __attribute__((noinline, section(".text.koibl_cold"))) wait_bit(int j, int waits) {
-    if (waits) koibl_amoor(rmask + 1, 1 << j);
-    else koibl_amoadd(rmask + 1, -(1 << j));
+    volatile int *w = ctl + 8 * (j >> 5) + 2;
+    const uint32_t b = 1u << (j & 31);
+    if (waits) koibl_amoor(w, (int)b);
+    else koibl_amoadd(w, (int)(0u - b));
 }
-#endif
 static inline __attribute__((always_inline)) void set_pending(local_stage *l) {
     if (io.pending == KOIBL__WAIT_WORD) { l->s->watch = io.watch; l->s->seen = io.seen; }
     // others read it after the claim's release fence
     l->s->pending = (int)((uint32_t)l->closed << 16 | ((uint32_t)io.pending & 0xffffu));
-#ifdef KOIBL_READY
     // from the pending word the step started with (pend_word)
     const int was = (int16_t)pend_word == KOIBL__WAIT_WORD, waits = io.pending == KOIBL__WAIT_WORD;
-    if (__builtin_expect(was != waits, 0)) wait_bit((int)(l - ls), waits);
-#endif
+    if (__builtin_expect(was != waits, 0)) wait_bit(l->j, waits);
 }
 
 // Gives back output o's room (an spsc output reserved none: only its producer writes).
 // -DKOIBL_READY: out of line (with its wake-up it made try_step's two loops
 // over the outputs ~300 bytes bigger), after the hot runtime.
-#ifdef KOIBL_READY
 static void __attribute__((noinline)) KOIBL__HOT(13) give_back(int o) {
-#else
-static inline void give_back(int o) {
-#endif
 #ifdef KOIBL_SPMC
     if (KOIBL_OUT_KIND(io.kinds, o) == KOIBL_KIND_SPMC) { koibl_mpmc_unreserve(io.out[o].spmc.q, io.out[o].spmc.end); return; }
 #endif
-#ifdef KOIBL_READY
     if (!KOIBL_OUT_KIND(io.kinds, o)) wake_credits(io.out[o].mpmc.q, koibl_mpmc_unreserve(io.out[o].mpmc.q, io.out[o].h.bound), io.out[o].h.bound, KOIBL__OUT_MAX(cur, o));
-#else
-    if (!KOIBL_OUT_KIND(io.kinds, o)) koibl_mpmc_unreserve(io.out[o].mpmc.q, io.out[o].h.bound);
-#endif
 }
 
 // One step for every kind: the spsc tests are a load and a branch each, and
@@ -2231,12 +2215,8 @@ static int try_step(koibl_rt_graph *g, local_stage *l) {
             if (!spsc_reserve(o)) break;
             continue;
         }
-#ifdef KOIBL_READY
         int oc;
         if (!koibl_mpmc_reserve_w(m->q, m->h.bound, &oc)) { wake_credits(m->q, oc, m->h.bound, KOIBL__OUT_MAX(l, o)); break; }
-#else
-        if (!koibl_mpmc_reserve(m->q, m->h.bound)) break;
-#endif
     }
     if (o < l->n_out) {                         // not enough room: undo, skip
         while (o-- > 0) give_back(o);
@@ -2263,65 +2243,50 @@ static int try_step(koibl_rt_graph *g, local_stage *l) {
     return 1;
 }
 
-// Once a run, out of line (cold): the stages this tile may run (their tile
-// rectangles); -DKOIBL_READY: those it polls, and each port's largest
-// producer bound.
-static void __attribute__((noinline, section(".text.koibl_cold"))) worker_init_more(koibl_rt_graph *g) {
-    mine = 0;
-#ifdef KOIBL_READY
-    polled = 0;
-    batched = 0;
-#endif
-    for (int j = 0; j < g->n; j++) {
-        koibl_rt_stage *s = &g->stages[j];
-        local_stage *l = &ls[j];
-#ifdef KOIBL_READY
-        l->in_max = l->out_max = l->out_b = 0;
-        for (int i = 0; i < l->n_in; i++)
-            if (!KOIBL_IN_KIND(l->kinds, i)) l->in_max |= (s->in[i]->wk_b >> 8 & 255u) << (8 * i);
-        for (int o = 0; o < l->n_out; o++)
-            if (!KOIBL_OUT_KIND(l->kinds, o)) {
-                const uint32_t b = s->out[o]->wk_b;
-                l->out_max |= (b >> 8 & 255u) << (8 * o);
-                l->out_b |= (b >> 16 & 255u) << (8 * o);
-            }
-        if (l->kinds) polled |= 1u << j;
-        if (l->batch > 1) batched |= 1u << j;
-#endif
-        const uint32_t t = (uint32_t)s->tiles, x = t & 255u, y = t >> 8 & 255u;
-        if (!t || ((uint32_t)__bsg_x >= x && (uint32_t)__bsg_x < x + (t >> 16 & 255u) &&
-                   (uint32_t)__bsg_y >= y && (uint32_t)__bsg_y < y + (t >> 24))) mine |= 1u << j;
-    }
-}
-
-// The worker's cache of each stage, once a run. (Inline: out of line it moved
-// the stage code onto other I-cache sets, and g1_koibl took 14% longer.)
-static inline __attribute__((always_inline)) void worker_init(koibl_rt_graph *g) {
-    if (g->n > KOIBL_WORKER_MAX_STAGES) bsg_fail();
-    for (int j = 0; j < g->n; j++) {
-        koibl_rt_stage *s = &g->stages[j];
-        local_stage *l = &ls[j];
-        l->s = s; l->step = s->step; l->state = s->state;
-        l->n_in = s->n_in; l->n_out = s->n_out;
-        l->batch = s->batch > 1 ? s->batch : 1;
-        l->coro = s->step == koibl__coro_step;
-        l->closed = 0;
-        l->kinds = (uint32_t)s->kinds;
-        if (l->n_in > KOIBL_LOCAL_IO || l->n_out > KOIBL_LOCAL_IO) bsg_fail();
-        int used = 0;
-        for (int i = 0; i < l->n_in; i++) l->in[i] = s->in[i];
-        for (int o = 0; o < l->n_out; o++) {
-            l->out[o] = s->out[o]; l->bound[o] = s->bound[o];
-            l->cap[o] = KOIBL__SPSC(KOIBL_OUT_KIND(l->kinds, o)) ? 0 : s->out[o]->cap;
-            used += l->bound[o];
+// Once a run, out of line (cold): this tile's words of the stages it may
+// run (their tile rectangles), in the control block.
+static void __attribute__((noinline, section(".text.koibl_cold"))) worker_init(koibl_rt_graph *g) {
+    const int id = __bsg_y * bsg_tiles_X + __bsg_x;
+    mymask = ctl + 8 * (nw + 1) + id * nw;
+    for (int w = 0; w < nw; w++) {
+        uint32_t m = 0;
+        for (int b = 0; b < 32 && 32 * w + b < g->n; b++) {
+            const uint32_t t = (uint32_t)g->stages[32 * w + b].tiles, x = t & 255u, y = t >> 8 & 255u;
+            if (!t || ((uint32_t)__bsg_x >= x && (uint32_t)__bsg_x < x + (t >> 16 & 255u) &&
+                       (uint32_t)__bsg_y >= y && (uint32_t)__bsg_y < y + (t >> 24))) m |= 1u << b;
         }
-        if (used > KOIBL_BUF_WORDS) bsg_fail();     // the stage's bounds are too big
+        mymask[w] = (int)m;
+        if (!w) mine0 = m;
     }
-    worker_init_more(g);
+    cl_j = -1;
 }
 
-#ifdef KOIBL_READY
-// Stage j (this tile holds its claim) made no progress: clear its bit and
+// Stage j's descriptor into l: the first half of its image (its ports,
+// what poll's test reads), or all of it (all = 1, for a step); and the
+// outputs it has closed (its pending word). Eight loads in flight, then
+// their stores (a store waits for its data): a round trip per eight words,
+// in a loop, since on a step's path its bytes cost more than the trips
+// (tests/switch, milestone14.md 4.6).
+static void __attribute__((noinline, section(".text.koibl_hot.14"))) fetch(local_stage *l, koibl_rt_stage *s, int j, int all) {
+    const uint32_t *src = (const uint32_t *)&s->img;
+    uint32_t *dst = (uint32_t *)l;
+    const int pend = s->pending, n = all ? KOIBL__IMG_WORDS - 8 : 16;   // the last 6 words are padding
+#pragma GCC unroll 1
+    for (int k = 0; k < n; k += 8) {
+        const uint32_t a0 = src[k], a1 = src[k + 1], a2 = src[k + 2], a3 = src[k + 3],
+                       a4 = src[k + 4], a5 = src[k + 5], a6 = src[k + 6], a7 = src[k + 7];
+        __asm__ __volatile__("" ::: "memory");
+        dst[k] = a0; dst[k + 1] = a1; dst[k + 2] = a2; dst[k + 3] = a3;
+        dst[k + 4] = a4; dst[k + 5] = a5; dst[k + 6] = a6; dst[k + 7] = a7;
+    }
+    if (all) { dst[24] = src[24]; dst[25] = src[25]; }   // out_max, out_b
+    l->s = s;
+    l->j = j;
+    l->closed = 0;
+    if ((uint32_t)pend >> 16) closed_refresh(l, (int)((uint32_t)pend >> 16));
+}
+
+// Stage l (this tile holds its claim) made no progress: clear its bit and
 // test it again. Only a claim's holder clears a bit and wakers only set
 // them, so a bit read set after the claim is still set at the amoadd, and
 // the amoadd clears exactly it. A wake-up between the step and the clear
@@ -2332,34 +2297,45 @@ static int __attribute__((noinline, section(".text.koibl_hot.14"))) runnable(koi
     koibl_io probe;
     return !l->s->done && has_work(g, l, &probe, 1) && has_room(l);
 }
-static void __attribute__((noinline, section(".text.koibl_hot.14"))) idle_bit(koibl_rt_graph *g, int j) {
-    local_stage *l = &ls[j];
+static void __attribute__((noinline, section(".text.koibl_hot.14"))) idle_bit(koibl_rt_graph *g, local_stage *l) {
     // still runnable by its own state (a yield, pending 1): the bit stays
     if (runnable(g, l)) return;
-    if (!((uint32_t)*rmask >> j & 1u)) return;
+    volatile int *r = ctl + 8 * (l->j >> 5) + 1;
+    const uint32_t b = 1u << (l->j & 31);
+    if (!((uint32_t)*r & b)) return;
     KOIBL__ST(3);
-    koibl_amoadd(rmask, -(1 << j));
+    koibl_amoadd(r, (int)(0u - b));
     koibl_fence();
-    if (runnable(g, l)) wake(1u << j);
+    if (runnable(g, l)) wake_j(l->j);
 }
 
 // The polled stages (any port of another kind, or waiting on a word: their
-// bit in the waiting word, which set_pending keeps): set the ready bit of
-// those that can run.
-static void __attribute__((noinline, section(".text.koibl_cold"))) poll(koibl_rt_graph *g, uint32_t p) {
-    while (p) {
-        const int j = low_bit(p);
-        p &= p - 1u;
-        local_stage *l = &ls[j];
-        if (!l->s->claim && runnable(g, l)) wake(1u << j);
+// bit in the waiting word, which set_pending keeps), and when the tile ran
+// nothing (ran 0) those with a batch (Q2): set the ready bit of those that
+// can run.
+static void __attribute__((noinline, section(".text.koibl_cold"))) poll(koibl_rt_graph *g, int ran) {
+    for (int w = 0; w < nw; w++) {
+        const volatile int *c = ctl + 8 * w;
+        const uint32_t v = (uint32_t)c[1], wv = (uint32_t)c[2], pol = (uint32_t)c[3], bat = (uint32_t)c[4];
+        const uint32_t m = (uint32_t)mymask[w] & ~v;   // and not already set
+        uint32_t p = (pol | wv | (ran ? 0u : bat)) & m;
+        while (p) {
+            const int j = 32 * w + low_bit(p);
+            p &= p - 1u;
+            koibl_rt_stage *s = &g->stages[j];
+            if (s->claim) continue;
+            fetch(&pl, s, j, 0);
+            if (runnable(g, &pl)) wake_j(j);
+        }
     }
 }
 
 // The scan over the set bits only: a bit says "maybe runnable", and stays set
-// while the stage runs; the claim keeps two tiles off one stage, as before.
+// while the stage runs; the claim keeps two tiles off one stage.
 int KOIBL__HOT(04) koibl_worker(koibl_rt_graph *g) {
-    rmask = g->ready;
+    ctl = g->done_count;
     rbulk = g->bulk;
+    nw = (int)KOIBL__CTL_W(g->n);
     worker_init(g);
 #ifdef KOIBL_DEBUG_HANDLES
     run_error = g->error;
@@ -2367,77 +2343,44 @@ int KOIBL__HOT(04) koibl_worker(koibl_rt_graph *g) {
     int ran_total = 0;
     uint32_t round = 0;
     for (;;) {
-        // one line: the done count, the ready word, the waiting word (three loads in flight)
-        const int done = *g->done_count;
-        uint32_t v = (uint32_t)rmask[0];
-        const uint32_t wv = (uint32_t)rmask[1];
+        // one line: the done count and the first ready word (loads in flight)
+        const int done = ctl[0];
+        uint32_t v = (uint32_t)ctl[1], m = mine0;
         if (done >= g->n) break;
-        const uint32_t p = (polled | wv) & mine & ~v;   // polled, and not already set
-        const uint32_t pb = batched & mine & ~v;        // partial batches: only when idle
-        v &= mine;
         int ran = 0;
-        while (v && !ran) {                       // downstream first
-            const int j = low_bit(v);
-            v &= v - 1u;
-            koibl_rt_stage *s = ls[j].s;
-            if (s->claim || koibl_amoswap(&s->claim, 1)) continue;   // another tile has it
-            io.pending = 0x7fff;                  // try_step leaves it so if no step ran
-            if (!s->done) ran = try_step(g, &ls[j]);
-            KOIBL__ST(1);
-            if (!ran) KOIBL__ST(2);
-            // A step that yielded (pending 1) can run again: its bit stays. One
-            // that now waits on an input or a word clears it while it holds the
-            // claim (else the next round claims it for nothing, which the scan's
-            // test before the claim never did); one that made no progress too.
-            if (ran ? io.pending >= 2 || io.pending == KOIBL__WAIT_WORD : io.pending != 1) idle_bit(g, j);
-            koibl_fence();
-            s->claim = 0;
+        for (int w = 0;;) {
+            v &= m;
+            while (v && !ran) {                   // downstream first
+                const int j = (w << 5) + low_bit(v);
+                v &= v - 1u;
+                koibl_rt_stage *s = &g->stages[j];
+                if (s->claim || koibl_amoswap(&s->claim, 1)) continue;   // another tile has it
+                if (j != cl_j) { fetch(&cl, s, j, 1); cl_j = j; }
+                io.pending = 0x7fff;              // try_step leaves it so if no step ran
+                if (!s->done) ran = try_step(g, &cl);
+                KOIBL__ST(1);
+                if (!ran) KOIBL__ST(2);
+                // A step that yielded (pending 1) can run again: its bit stays. One
+                // that now waits on an input or a word clears it while it holds the
+                // claim (else the next round claims it for nothing, which the scan's
+                // test before the claim never did); one that made no progress too.
+                if (ran ? io.pending >= 2 || io.pending == KOIBL__WAIT_WORD : io.pending != 1) idle_bit(g, &cl);
+                koibl_fence();
+                s->claim = 0;
+            }
+            if (ran || ++w >= nw) break;
+            v = (uint32_t)ctl[8 * w + 1];
+            m = (uint32_t)mymask[w];
         }
         ran_total += ran;
         KOIBL__ST(0);
-        if (!ran && (p | pb)) poll(g, p | pb);
-        else if (p && !(++round & 7u)) poll(g, p);
+        if (!ran || !(++round & 7u)) poll(g, ran);
     }
 #ifdef KOIBL_READY_STATS
-    for (int k = 0; k < 5; k++) { koibl_amoadd((volatile int *)g->done_count + 3 + k, (int)st_n[k]); st_n[k] = 0; }
+    for (int k = 0; k < 5; k++) { koibl_amoadd(ctl + 8 * nw + k, (int)st_n[k]); st_n[k] = 0; }
 #endif
     return ran_total;
 }
-#else
-int KOIBL__HOT(04) koibl_worker(koibl_rt_graph *g) {
-    worker_init(g);
-#ifdef KOIBL_DEBUG_HANDLES
-    run_error = g->error;
-#endif
-    int ran_total = 0;
-    while (*g->done_count < g->n) {
-        int ran = 0;
-        // pass 0 prefers full batches; pass 1 takes any work (work-conserving)
-        for (int pass = 0; pass < 2 && !ran; pass++)
-        for (int j = 0; j < g->n && !ran; j++) {
-            local_stage *l = &ls[j];
-            koibl_rt_stage *s = l->s;
-            if (s->done || s->claim || !(mine >> j & 1u)) continue;
-            koibl_io probe;
-            // work before room: an idle stage costs only its input test (an
-            // spsc output's room is remote loads, milestone11.md 4.13)
-            if (!has_work(g, l, &probe, pass ? 1 : l->batch) || !has_room(l)) continue;
-            if (koibl_amoswap(&s->claim, 1)) continue;               // another worker has it
-            if (!s->done) ran = try_step(g, l);
-            KOIBL__ST(1);
-            if (!ran) KOIBL__ST(2);
-            koibl_fence();
-            s->claim = 0;
-        }
-        ran_total += ran;
-        KOIBL__ST(0);
-    }
-#ifdef KOIBL_READY_STATS
-    for (int k = 0; k < 5; k++) { koibl_amoadd((volatile int *)g->done_count + 3 + k, (int)st_n[k]); st_n[k] = 0; }
-#endif
-    return ran_total;
-}
-#endif
 
 // Blocking stages (milestone6.md). A blocking stage is a coroutine. A step
 // resumes it, with this step's room reserved, until it waits: koibl_pop on an
@@ -2507,11 +2450,7 @@ __asm__(".pushsection .text.koibl_hot.00,\"ax\",@progbits\n"
 
 // -DKOIBL_READY: these four after the pop (09a-09d): the bigger worker had
 // pushed the pop's end round the 4 KB I-cache onto the coroutine switch.
-#ifdef KOIBL_READY
 #define KOIBL__HOT_Y(n, r) KOIBL__HOT(r)
-#else
-#define KOIBL__HOT_Y(n, r) KOIBL__HOT(n)
-#endif
 void KOIBL__HOT_Y(05, 09a) koibl__yield(void) {
     if (!running) bsg_fail();                   // a wait outside a blocking stage
     gen_bump();                                  // every wait: spans taken before it are stale
@@ -2617,16 +2556,12 @@ koibl_status KOIBL__HOT(01) koibl__coro_step(void *p, koibl_io *iop) {
 // closed input with head < tail is tried again.
 int __attribute__((noinline)) KOIBL__HOT(09) koibl__try_pop(koibl_io *iop, int i, int *out, int max) {
     if (__builtin_expect(KOIBL_IN_KIND(iop->kinds, i) != 0, 0)) return spsc_pop(iop->in[i].spsc.c, out, max);
-#ifdef KOIBL_READY
     koibl_mpmc *q = iop->in[i].mpmc.q;
     int oc, orr;
     const int n = koibl_mpmc_try_pop_w(q, out, max, &oc, &orr);
     if (n) wake_credits(q, oc, n, KOIBL__IN_MAX(cur, i));
     if (n < max && orr < 255) wake_ready(q, orr, max - n, (int)(q->wk_b >> 16 & 255u));   // its give-back
     return n;
-#else
-    return koibl_mpmc_try_pop(iop->in[i].mpmc.q, out, max);
-#endif
 }
 
 // spsc: once closed, one pop takes what is left (the tail is final).
@@ -2689,9 +2624,7 @@ KOIBL__COLD void koibl_close(koibl_io *iop, int o) {
     if (KOIBL__SPSC(KOIBL_OUT_KIND(iop->kinds, o))) spsc_close(l->out[o], KOIBL_OUT_KIND(iop->kinds, o));
     else {
         koibl_amoadd(&iop->out[o].mpmc.q->open, -1);
-#ifdef KOIBL_READY
-        wake(iop->out[o].mpmc.q->wk_c);
-#endif
+        wake_r(iop->out[o].mpmc.q->wk_c);
     }
     l->closed |= 1 << o;
     l->bound[o] = 0;
@@ -2825,10 +2758,9 @@ _Static_assert(sizeof(koibl_spsc) == KOIBL_SPSC_BYTES, "koibl.h descriptor: KOIB
 _Static_assert(sizeof(koibl_spill) == KOIBL_SPILL_BYTES, "koibl.h descriptor: KOIBL_SPILL_BYTES");
 _Static_assert(sizeof(koibl_mpmc) == KOIBL_MPMC_HEADER_BYTES, "koibl.h descriptor: KOIBL_MPMC_HEADER_BYTES");
 _Static_assert(__builtin_offsetof(koibl_mpmc, hwm) == KOIBL_MPMC_HWM_OFFSET, "koibl.h descriptor: KOIBL_MPMC_HWM_OFFSET");
-_Static_assert(KOIBL_LOCAL_IO >= KOIBL_STAGE_IO && KOIBL_WORKER_MAX_STAGES >= KOIBL_CELL_MAX_STAGES, "the worker caches fewer stages than a cell may have");
+_Static_assert(KOIBL_LOCAL_IO >= KOIBL_STAGE_IO, "the worker holds fewer ports than a stage may have");
 
 _Static_assert(KOIBL_BUF_WORDS == KOIBL_OUT_BUF_WORDS, "koibl.h descriptor: KOIBL_OUT_BUF_WORDS");
-_Static_assert(KOIBL_CELL_MAX_STAGES <= 32, "-DKOIBL_READY: a cell's stages are the bits of one mask word");
 
 #ifndef KOIBL_CUDA
 volatile int koibl_mbox[KOIBL_MB_WORDS] __attribute__((section(".dmem.koibl_mbox")));
@@ -2843,6 +2775,14 @@ koibl_status koibl__copy(void *s, koibl_io *io);               // bridges and ho
 // KOIBL_CORO_STACK.
 extern const uint32_t koibl__kind_stack[] __attribute__((weak));
 
+// A range of stages (lo | hi << 16; 0xffff: none) with stage i added.
+static uint32_t range_add(uint32_t r, uint32_t i) {
+    uint32_t lo = r & 0xffffu, hi = r >> 16;
+    if (lo == 0xffffu) lo = hi = i;
+    else { if (i < lo) lo = i; if (i > hi) hi = i; }
+    return lo | hi << 16;
+}
+
 // Tile 0: build the worker's stage table, initialize the queues, and give
 // each blocking stage its stack from the stack heap (milestone8.md 4.3): DMEM
 // mode when its need fits the coroutine area (KOIBL_CORO_DMEM), else DRAM
@@ -2853,7 +2793,6 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
     uint32_t heap = d->stack_heap, used = 0;
     const koibl_desc_queue *dq = (const koibl_desc_queue *)(uintptr_t)d->q;
     koibl_desc_stage *dsv = (koibl_desc_stage *)(uintptr_t)d->s;
-    if (d->n_stages > KOIBL_WORKER_MAX_STAGES) return KOIBL_ERR_KIND;
     for (uint32_t q = 0; q < d->n_queues; q++)
         if (dq[q].init & 1u) koibl_queue_init((koibl_mpmc *)dq[q].eva, dq[q].cap, dq[q].producers);
     for (uint32_t i = 0; i < d->n_stages; i++) {
@@ -2863,8 +2802,9 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
         else
         if (ds->kind >= (uint32_t)n_kinds) return KOIBL_ERR_KIND;
         else step = kinds[ds->kind];
-        koibl_rt_stage st = { .step = step, .state = (void *)ds->state,
-                             .n_in = ds->n_in, .n_out = ds->n_out, .batch = ds->batch, .tiles = (int)ds->tiles };
+        if (ds->n_in > KOIBL_LOCAL_IO || ds->n_out > KOIBL_LOCAL_IO) return KOIBL_ERR_KIND;
+        koibl_rt_stage st = { .img.step = step, .img.state = (void *)ds->state,
+                             .img.n_in = ds->n_in, .img.n_out = ds->n_out, .batch = ds->batch, .tiles = (int)ds->tiles };
         if (ds->tiles) {                   // a worker tile in its rectangle (tile t: t % width, t / width)
             const uint32_t x = ds->tiles & 255u, y = ds->tiles >> 8 & 255u, w = ds->tiles >> 16 & 255u, h = ds->tiles >> 24;
             uint32_t t = 0;
@@ -2885,51 +2825,57 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
             c->bytes = need;
             used += need;
             c->fn = (uint32_t)(uintptr_t)step;
-            st.step = koibl__coro_step;
-            st.state = c;
+            st.img.step = koibl__coro_step;
+            st.img.state = c;
         }
         for (uint32_t k = 0; k < ds->n_in; k++) {
-            st.in[k] = (koibl_mpmc *)dq[ds->in[k]].eva;
+            st.img.in[k] = (koibl_mpmc *)dq[ds->in[k]].eva;
 #ifdef KOIBL_SPMC
             const uint32_t ik = KOIBL_DESC_KIND(dq[ds->in[k]].init);
-            st.kinds |= (int)((ik == KOIBL_DESC_SPMC ? 0u : ik) << (4u * k));   // an spmc's consumers read an mpmc
+            st.img.kinds |= (int)((ik == KOIBL_DESC_SPMC ? 0u : ik) << (4u * k));   // an spmc's consumers read an mpmc
 #else
-            st.kinds |= (int)(KOIBL_DESC_KIND(dq[ds->in[k]].init) << (4u * k));
+            st.img.kinds |= (int)(KOIBL_DESC_KIND(dq[ds->in[k]].init) << (4u * k));
 #endif
         }
         for (uint32_t k = 0; k < ds->n_out; k++) {
-            st.out[k] = (koibl_mpmc *)dq[ds->out[k]].eva;
-            st.bound[k] = ds->bound[k];
-            st.kinds |= (int)(KOIBL_DESC_KIND(dq[ds->out[k]].init) << (KOIBL_KINDS_OUT + 4u * k));
+            st.img.out[k] = (koibl_mpmc *)dq[ds->out[k]].eva;
+            st.img.bound[k] = ds->bound[k];
+            st.img.kinds |= (int)(KOIBL_DESC_KIND(dq[ds->out[k]].init) << (KOIBL_KINDS_OUT + 4u * k));
         }
         // A host queue's ring is the stage's own spsc port (milestone11.md
         // P4): its State is the koibl_spsc, and the ring is in DRAM. Sends to
         // the host take frames of up to the step buffer's size; the host
         // sees items, not commits.
         if (ds->kind == KOIBL_KIND_RECV) {
-            st.n_in = 1;
-            st.in[0] = (koibl_mpmc *)ds->state;
-            st.kinds |= KOIBL_KIND_SPSC;
+            st.img.n_in = 1;
+            st.img.in[0] = (koibl_mpmc *)ds->state;
+            st.img.kinds |= KOIBL_KIND_SPSC;
         } else if (ds->kind == KOIBL_KIND_SEND) {
             const koibl_spsc *c = (const koibl_spsc *)ds->state;
-            st.n_out = 1;
-            st.out[0] = (koibl_mpmc *)ds->state;
-            st.bound[0] = c->size - 1u < (uint32_t)KOIBL_BUF_WORDS ? (int)c->size - 1 : KOIBL_BUF_WORDS;
-            st.kinds |= KOIBL_KIND_SPSC << KOIBL_KINDS_OUT;
+            st.img.n_out = 1;
+            st.img.out[0] = (koibl_mpmc *)ds->state;
+            st.img.bound[0] = c->size - 1u < (uint32_t)KOIBL_BUF_WORDS ? (int)c->size - 1 : KOIBL_BUF_WORDS;
+            st.img.kinds |= KOIBL_KIND_SPSC << KOIBL_KINDS_OUT;
         }
+        int room = 0;                      // its bounds share the step's buffer
+        for (int k = 0; k < st.img.n_out; k++) {
+            room += st.img.bound[k];
+            st.img.cap[k] = KOIBL__SPSC(KOIBL_OUT_KIND((uint32_t)st.img.kinds, k)) ? 0 : (int)dq[ds->out[k]].cap;
+        }
+        if (room > KOIBL_BUF_WORDS) return KOIBL_ERR_KIND;
+        st.img.coro = st.img.step == koibl__coro_step;
         rs[i] = st;
     }
     if (used > d->stack_heap_bytes) { d->stack_need = used; koibl_fence(); return KOIBL_ERR_STACKS; }
-#ifdef KOIBL_READY
-    // The ready masks (milestone14.md P3): bit i is stage i. Each mpmc queue
-    // of the cell (init bit 0: the table lists other cells' queues too) gets
-    // its consumers' and producers' bits and its producers' bounds, for the
-    // wake-ups; every bit starts set.
+    // The ready masks (milestone14.md P3, P5): bit i & 31 of word i >> 5 is
+    // stage i. Each mpmc queue of the cell (init bit 0: the table lists other
+    // cells' queues too) gets its consumers' and producers' ranges and its
+    // producers' bounds, for the wake-ups; every bit starts set.
     for (uint32_t q = 0; q < d->n_queues; q++) {
         const uint32_t k = KOIBL_DESC_KIND(dq[q].init);
         if ((dq[q].init & 1u) && (k == 0 || k == KOIBL_DESC_SPMC)) {
             koibl_mpmc *m = (koibl_mpmc *)dq[q].eva;
-            m->wk_c = 0; m->wk_p = 0; m->wk_b = 0xffu | 1u << 16;   // min 255, max 0, batch 1
+            m->wk_c = m->wk_p = 0xffffu; m->wk_b = 0xffu | 1u << 16;   // none; min 255, max 0, batch 1
         }
     }
     for (uint32_t i = 0; i < d->n_stages; i++) {
@@ -2940,7 +2886,7 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
             const uint32_t qk = KOIBL_DESC_KIND(e->init);
             if ((e->init & 1u) && (qk == 0 || qk == KOIBL_DESC_SPMC)) {
                 koibl_mpmc *m = (koibl_mpmc *)e->eva;
-                m->wk_c |= 1u << i;
+                m->wk_c = range_add(m->wk_c, i);
                 if (ds->batch > (m->wk_b >> 16 & 255u)) m->wk_b = (m->wk_b & 0xffffu) | (ds->batch & 255u) << 16;
             }
         }
@@ -2952,15 +2898,37 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
             uint32_t lo = m->wk_b & 255u, hi = m->wk_b >> 8 & 255u;
             if (ds->bound[k] < lo) lo = ds->bound[k];
             if (ds->bound[k] > hi) hi = ds->bound[k];
-            m->wk_p |= 1u << i;
+            m->wk_p = range_add(m->wk_p, i);
             m->wk_b = lo | hi << 8 | (m->wk_b & 0xff0000u);
         }
     }
-    ((volatile int *)d->done_count)[1] = (int)(d->n_stages >= 32 ? 0xffffffffu : (1u << d->n_stages) - 1u);
-    ((volatile int *)d->done_count)[2] = 0;
-#endif
+    // Each stage's ports: their queues' largest producer bound and batch
+    // (the wake-ups' thresholds), and the polled and batched masks.
+    volatile int *c = (volatile int *)d->done_count;
+    const uint32_t nw = KOIBL__CTL_W(d->n_stages);
+    for (uint32_t w = 0; w < nw; w++) {
+        const uint32_t n = d->n_stages - 32u * w;
+        c[8 * w + 1] = (int)(n >= 32 ? 0xffffffffu : (1u << n) - 1u);
+        c[8 * w + 2] = c[8 * w + 3] = c[8 * w + 4] = 0;
+    }
+    for (uint32_t i = 0; i < d->n_stages; i++) {
+        koibl_rt_stage *s = &rs[i];
+        const uint32_t kinds = (uint32_t)s->img.kinds;
+        uint32_t in_max = 0, out_max = 0, out_b = 0;
+        for (int k = 0; k < s->img.n_in; k++)
+            if (!KOIBL_IN_KIND(kinds, k)) in_max |= (s->img.in[k]->wk_b >> 8 & 255u) << (8 * k);
+        for (int k = 0; k < s->img.n_out; k++)
+            if (!KOIBL_OUT_KIND(kinds, k)) {
+                const uint32_t b = s->img.out[k]->wk_b;
+                out_max |= (b >> 8 & 255u) << (8 * k);
+                out_b |= (b >> 16 & 255u) << (8 * k);
+            }
+        s->img.in_max = in_max; s->img.out_max = out_max; s->img.out_b = out_b;
+        if (kinds) c[8 * (i >> 5) + 3] |= (int)(1u << (i & 31));
+        if (s->batch > 1) c[8 * (i >> 5) + 4] |= (int)(1u << (i & 31));
+    }
 #ifdef KOIBL_READY_STATS
-    for (int k = 3; k < 8; k++) ((volatile int *)d->done_count)[k] = 0;
+    for (uint32_t k = 0; k < 8; k++) c[8 * nw + k] = 0;
 #endif
     *(volatile int *)d->done_count = 0;
     d->steps = 0;
@@ -3003,7 +2971,7 @@ int koibl_kernel(uint32_t desc_eva) {
     KOIBL_TRACE(4);
     if (!d->error && __bsg_id < (int)d->workers) {
         koibl_rt_graph g = { d->n_stages, (koibl_rt_stage *)d->rt_stages,
-                            (volatile int *)d->done_count, d->bulk KOIBL__RT_READY(d->done_count) KOIBL__RT_ERROR(&d->error) };
+                            (volatile int *)d->done_count, d->bulk KOIBL__RT_ERROR(&d->error) };
         int steps = koibl_worker(&g);
         KOIBL_TRACE(5);
         koibl_amoadd((volatile int *)&d->steps, steps);
@@ -3034,7 +3002,7 @@ int koibl_device_main(koibl_step_fn const *kinds, int n_kinds) {
         int err = *koibl_tile_ptr(0, 0, &koibl_mbox[KOIBL_MB_ERROR]);
         if (!err && id < (int)d->workers) {
             koibl_rt_graph g = { d->n_stages, (koibl_rt_stage *)d->rt_stages,
-                                (volatile int *)d->done_count, d->bulk KOIBL__RT_READY(d->done_count) KOIBL__RT_ERROR(&d->error) };
+                                (volatile int *)d->done_count, d->bulk KOIBL__RT_ERROR(&d->error) };
             int steps = koibl_worker(&g);
             koibl_amoadd((volatile int *)&d->steps, steps);
         }
@@ -4800,9 +4768,8 @@ static uint32_t bp_layout(koibl_graph *g, koibl_run_opts opts, koibl_run_stats *
     d.n_queues = g->n_queues;
     d.bulk = opts.bulk;
     d.workers = opts.workers;
-    if (g->n_stages > KOIBL_CELL_MAX_STAGES) { fail(g, "too many stages in a cell (KOIBL_CELL_MAX_STAGES)"); st->error = (uint32_t)-1; return 0; }
-    d.rt_stages = alloc(KOIBL_RT_STAGE_BYTES * g->n_stages, 128);
-    d.done_count = alloc(32, 32);
+    d.rt_stages = alloc(KOIBL_RT_STAGE_BYTES * (g->n_stages ? g->n_stages : 1), 128);
+    d.done_count = alloc(KOIBL__CTL_BYTES(g->n_stages, opts.workers), 32);
     koibl_desc_queue *dq = calloc(g->n_queues ? g->n_queues : 1, sizeof *dq);
     koibl_desc_stage *dsv = calloc(g->n_stages ? g->n_stages : 1, sizeof *dsv);
     d.q = alloc(sizeof *dq * (g->n_queues ? g->n_queues : 1), 128);
@@ -5192,7 +5159,8 @@ uint64_t koibl_cycles(void) {
 //     interleavings come up;
 //   - KOIBL_X86_SERIAL=1: koibl_run is koibl_run_host, as before.
 //
-// KOIBL_CPU_READY=1 (milestone14.md P2): ready masks in place of the scan.
+// Ready masks (milestone14.md P2; the default since P5, as on the tiles;
+// KOIBL_CPU_READY=0 is the scan, for A/B):
 // Each stage is a bit in a mask word; a word holds one proto's instances in
 // one cell (or a cell's koibl_stage_new stages), downstream first. A set bit
 // says "maybe runnable": a worker scans the set bits as the scan does the
@@ -5718,7 +5686,7 @@ static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
     r->api = koibl_get_api();
     r->st = aligned_alloc(64, sizeof(cstage) * (size_t)(g->n_stages ? g->n_stages : 1));
     memset(r->st, 0, sizeof(cstage) * (size_t)(g->n_stages ? g->n_stages : 1));
-    r->ready = env_int("KOIBL_CPU_READY", 0);
+    r->ready = env_int("KOIBL_CPU_READY", 1);   // the default since milestone14.md P5; 0: the scan
     r->scan_stats = !r->ready && env_int("KOIBL_CPU_SCAN_STATS", 0);
     r->q = calloc(g->n_queues ? g->n_queues : 1, sizeof *r->q);
     for (int q = 0; q < g->n_queues; q++) {
@@ -6338,8 +6306,6 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         if (!used[c]) continue;
         koibl_desc *dc = &d[c];
         memset(dc, 0, sizeof *dc);
-        if (nvs[c] > KOIBL_CELL_MAX_STAGES)
-            return run_fail(g, "koibl_run: too many stages in a cell, with the bridges' added (KOIBL_CELL_MAX_STAGES, the tiles' stage cache)");
         desc_eva[c] = run_alloc(c, sizeof *dc, 128);
         koibl_desc_queue dq[nvq];
         koibl_desc_stage dsv[nvs[c] + 1];
@@ -6349,7 +6315,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         dc->n_queues = (uint32_t)nvq;
         dc->bulk = (uint32_t)opts.bulk;
         dc->workers = (uint32_t)opts.workers;
-        dc->done_count = run_alloc(c, 32, 32);
+        dc->done_count = run_alloc(c, KOIBL__CTL_BYTES(nvs[c], opts.workers), 32);
         for (int q = 0; q < nvq; q++) {
             if (vq[q].role >= 2)                // the drain's ports, in the producer's cell
                 dq[q] = c == vq[q].cell ? (koibl_desc_queue){ vq[q].eva, vq[q].cap, 1,
@@ -6416,8 +6382,8 @@ static void hb_collect(koibl_run_stats *st) {
         if (hb_d[c].error == KOIBL_ERR_HANDLE) koibl__puts("koibl: a stage used a span after a wait (KOIBL_DEBUG_HANDLES)\n");
         st->steps += hb_d[c].steps;
 #ifdef KOIBL_READY_STATS
-        uint32_t w[8];
-        dev_read(w, hb_d[c].done_count, sizeof w);
+        uint32_t w[8];                     // the counters' line (KOIBL__CTL_BYTES)
+        dev_read(w, hb_d[c].done_count + 32u * KOIBL__CTL_W(hb_d[c].n_stages) - 12u, sizeof w);
         printf("koibl stats cell %d: rounds=%u claims=%u empty=%u clears=%u wakes=%u steps=%u\n", c, w[3], w[4], w[5], w[6], w[7], hb_d[c].steps);
 #endif
     }

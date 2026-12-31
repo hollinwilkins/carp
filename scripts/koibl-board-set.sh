@@ -6,7 +6,7 @@
 #
 # OUT gets, per program, "== NAME : PASS|FAIL rc=N LOG" and its result
 # lines. Extra koiblcc flags for every program: KOIBL_SET_ARGS (e.g.
-# -DKOIBL_READY=1). The KV260 must be on (hb-arm.sh loads the firmware).
+# -DKOIBL_READY_STATS). The KV260 must be on (hb-arm.sh loads the firmware).
 set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:?usage: koibl-board-set.sh OUT [NAME...]}"; shift
