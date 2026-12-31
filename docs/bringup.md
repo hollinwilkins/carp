@@ -1956,3 +1956,4 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 - **Cost:** 93,310 LUTs (79.7%) against 78,277, so 1.9k LUTs per tile, and CLBs 97.5% used. WNS +11.94 ns.
 - **Firmware:** `HB_APP=manycore HB_FW=manycore2ck scripts/hb-board.sh package firmware`. hb-arm loads manycore2ck for the `_koibl` machine. The GP0 map and the machine header are the same as manycore2c's.
 - **The board set passes** on manycore2ck, with and without `-DKOIBL_HWSCHED`. Its switch alone costs 4–14% on memory-bound programs: every core packet passes through a FIFO. The unit's own effect ranges from 0.86 (switch) to 1.17 (kvg2-spread).
+- **H3b:** the switch's FIFOs now have a same-cycle bypass (`koibl_tile_bypass_fifo`). In cosim, koibl_tiles without the unit match stock tiles' cycles (switch 974 = 974, g1 stream within 2%). Not yet built into a bitstream.
