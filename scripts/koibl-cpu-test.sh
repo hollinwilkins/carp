@@ -3,7 +3,7 @@
 # each test built for the CPU runtime, run once as written (1-4 workers), then with
 # KOIBL_CPU_JITTER for several seeds and 2, 3 and 8 threads.
 #
-#   scripts/koibl-cpu-test.sh [TEST...]   (default: order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum ... handles handles-debug handles-misuse spmc spmc-on spill)
+#   scripts/koibl-cpu-test.sh [TEST...]   (default: order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum ... handles handles-debug handles-misuse spmc spmc-on spill protos)
 #
 # hostq also runs once on koibl_run_host (KOIBL_X86_SERIAL=1); hostq-small is
 # hostq with 24-word host rings, so they wrap and fill often.
@@ -14,7 +14,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTS=("$@")
-[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum backends pscan-J pscan-R pscan-L pscan-L-affine-slow pcat-C pcat-1 pcat-2 pcat-C-empty pcat-2-empty handles handles-debug handles-misuse spmc spmc-on spill)
+[[ ${#TESTS[@]} -gt 0 ]] || TESTS=(order g1_koibl yield kvg kvg2 kvg2-order hostq hostq-small hostq_idle prefix-sum backends pscan-J pscan-R pscan-L pscan-L-affine-slow pcat-C pcat-1 pcat-2 pcat-C-empty pcat-2-empty handles handles-debug handles-misuse spmc spmc-on spill protos)
 SEEDS="${SEEDS:-4}" SCENE="${SCENE:-shapes-16-256}"
 SD="$REPO/build/kvg/sweep/$SCENE"
 CC="$REPO/koibl/driver/koiblcc"

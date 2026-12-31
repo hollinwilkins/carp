@@ -75,7 +75,7 @@ From Claude:
 | Phase | What | Gate |
 |---|---|---|
 | P0 | No queue-slot limit: `koibl_desc` points to a queue array the host allocates in DRAM at the graph's size; the host's graph, layout and bridge arrays grow as needed (x86 runtime too). Independent of the rest, so it goes first | **Done** ([4.1](#41-p0-as-built)): x86 suite and board set pass (`scripts/koibl-board-set.sh`, `logs/m14-p0-set*.txt`); kvg D3 F3 across cells with the spill on, shapes-1024-512: 1,073M cycles (spill off, B40: 1,356M) |
-| P1 | Stage protos on the host and the x86 runtime: the grid, cell and tile rectangles, instance counts, per-instance copies of the state, the index macros, queue bindings by cell and instance, the binding patterns, validation. The old API as wrappers. The scan still schedules: each instance is a stage to it | The x86 suite passes unchanged; new tests for protos (instances, indexes, bindings, each binding pattern, refused placements) |
+| P1 | Stage protos on the host and the x86 runtime: the grid, cell and tile rectangles, instance counts, per-instance copies of the state, the index macros, queue bindings by cell and instance, the binding patterns, validation. The old API as wrappers. The scan still schedules: each instance is a stage to it | **Done** ([4.2](#42-p1-as-built)): the x86 suite passes unchanged, and `tests/protos` (indexes, `koibl_bind`, all four patterns, five refused placements) passes on x86 under jitter; on the board with P3 |
 | P2 | Ready masks on the x86 runtime: one mask per proto per cell, the tile rectangles, wake-ups, the bit as the claim. The deadlock watchdog and random interleavings run over it | The x86 suite passes, every test also under random interleavings |
 | P3 | Ready masks on the tiles, behind `-DKOIBL_READY`: the mask block in DRAM, take and fetch, wake on commit, pop, close and yield, each tile's proto word from the rectangles. The host lays out the masks and the per-proto descriptor arrays | The board set passes on manycore2c, one cell and two |
 | P4 | A/B against the scan: switch, g1, yield, prefix-sum, hostq_bench, kvg and kvg2 on one cell and two, with the hot runtime's order pinned (`KOIBL__HOT`). DMEM freed | The numbers decide whether masks become the default (§5) |
@@ -141,6 +141,16 @@ The macros read the running instance's context, which the tile fetched when it t
 
 A stage must still wait or yield rather than spin. With narrow tile rectangles, fewer tiles share a proto, so a stage that spins starves sooner.
 
+### 4.2 P1, as built
+
+- **Instances are ordinary stages.** A proto makes its instances once, when its cells and counts are fixed: at its first binding, at `koibl_proto_count` or `koibl_proto_stage`, or when a run starts. They go into `g->stages` in one block per grid cell, row-major, so every runtime runs them as it runs `koibl_stage_new`'s, and the scan still schedules them. Setting a proto's cells, tiles or counts after that is an error.
+- **Ports in binding order.** `koibl_proto_produce` and `koibl_proto_consume` attach an end to a queue made with `koibl_queue_new`, and `koibl_bind` makes the queue and attaches both. The patterns call `koibl_bind` in an order that gives every instance of a proto the same ports. Before a run, `koibl__prepare` refuses a proto whose instances ended with different ports.
+- **The indexes are a 32-byte header before each State** (`koibl_inst_info`): in DRAM on the tiles (`bp_layout`, `hb_layout`) and in host memory for `koibl_run_host` and the CPU runtime (`koibl__state_new`). The macros read `koibl_state()[-1]`, so they cost the scheduler nothing. A stage made with `koibl_stage_new` is instance 0 of 1 in its cell.
+- **Grids.** `koibl_graph_new` has the machine's cells in a row. On a machine with more than one cell, a grid with more cells than it has is refused. On x86 and BlackParrot (one cell), any grid runs: the cells are logical, so a program written for two cells is tested on x86 unchanged.
+- **Tiles per cell** come from the backend (`koibl_cell_tiles`): the tile group on hb, 2×2 on BlackParrot and on x86.
+- **The tile rectangle is recorded on each instance** (`koibl_stage.tiles`) and checked against the cell, but nothing enforces it until the masks (P2, P3).
+- **A pre-existing flake** (Q10): tests/order's concat deadlocks in about 1 in 100 jittered x86 runs, at d3a13a7 too (before M14). Every lane of the concat producers waits in `koibl_yield_on` while the reorder waits for their input.
+
 ### Layout in DRAM, per cell
 
 - **The mask block:** one word per proto in the cell, in priority order, aligned to the vcache's 32-byte lines (8 protos per line). More than 32 instances of a proto in a cell take further words.
@@ -193,3 +203,4 @@ Tile rectangles also help the I-cache. Today any tile may run any stage, and a f
 - **Q7. Waking consumers of a shared queue.** When several instances in a cell consume one queue, a commit can wake one of them or all of them. Waking one keeps spurious steps down. Waking all is simpler and can't miss. P2 tries both on x86.
 - **Q8. Queues to one instance.** Settled (*from user*): `koibl_bind` takes an instance index on either end (§2, §4).
 - **Q9. Default instance count.** The default is the number of tiles in a cell (*from user*). Where a proto's tile rectangle is smaller, more instances than tiles that may run them is allowed, since instances are coroutines, but it may not be what a program wants. P1 keeps the user's default and reports what the kvg rewrite shows.
+- **Q10. tests/order's concat under jitter.** It deadlocks in about 1 in 100 jittered x86 runs, before M14 too (§4.2). P2 replaces how `koibl_yield_on` wakes a stage and looks at this then.

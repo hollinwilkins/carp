@@ -951,6 +951,28 @@ void koibl_yield(void);
 void koibl_yield_on(const volatile int32_t *word, int32_t seen);
 #endif
 
+// A stage instance's indexes (milestone14.md): 32 bytes just before its
+// State, on the tiles and on a host, so koibl_state() finds them. cell is
+// the cell's index in the graph's grid, row-major (y * cells_w + x); inst
+// its index among the proto's instances in that cell; global its index
+// among all of them, cell by cell in that order. A stage made with
+// koibl_stage_new is instance 0 of 1.
+typedef struct {
+    uint32_t cell, cell_x, cell_y;
+    uint32_t inst, n_inst;
+    uint32_t global, n_global;
+    uint32_t _pad;
+} koibl_inst_info;
+#define KOIBL_INST_INFO_BYTES 32u
+static inline const koibl_inst_info *koibl__inst_info(void) { return (const koibl_inst_info *)koibl_state() - 1; }
+#define koibl_cell_index()      ((int)koibl__inst_info()->cell)
+#define koibl_cell_x()          ((int)koibl__inst_info()->cell_x)
+#define koibl_cell_y()          ((int)koibl__inst_info()->cell_y)
+#define koibl_instance_index()  ((int)koibl__inst_info()->inst)
+#define koibl_instance_count()  ((int)koibl__inst_info()->n_inst)
+#define koibl_global_index()    ((int)koibl__inst_info()->global)
+#define koibl_global_count()    ((int)koibl__inst_info()->n_global)
+
 /* ================================================================
  * Shared words
  * Words in koibl_alloc'd memory that several stage instances share (ticket
@@ -1018,6 +1040,56 @@ __host__ void koibl_place(koibl_stage *s, int cell);              // default cel
 __host__ koibl_dptr koibl_alloc_in(int cell, uint32_t bytes);     // in that cell's DRAM
 __host__ koibl_run_stats koibl_run(koibl_graph *g, koibl_run_opts opts);
 __host__ koibl_run_stats koibl_run_host(koibl_graph *g);
+
+// Stage protos (milestone14.md, *from user*): a graph has a grid of cells,
+// so many wide and high (koibl_graph_new: the machine's cells in a row). A
+// stage_proto is a stage function and its initial State, which koibl copies
+// for each instance. Its instances run in every cell of its cell rectangle
+// (default: the whole grid), so many per cell (default: the tiles in a
+// cell, koibl_cell_tiles), on the tiles of its tile rectangle (default: the
+// whole cell). A queue binds two ends, each a proto, a cell and an instance
+// (KOIBL_ANY: every instance of the proto in that cell); its consumers are
+// always in one cell. Ports are added in binding order, and every instance
+// of a proto must end with the same ports (koibl_run checks). The grid's
+// cells are the machine's, row-major (on x86 any grid runs, on one cell).
+typedef struct { int x, y, w, h; } koibl_rect;
+typedef struct { int x, y; } koibl_cell;
+typedef struct koibl_stage_proto koibl_stage_proto;
+#define KOIBL_ANY (-1)
+typedef struct { koibl_stage_proto *p; koibl_cell cell; int inst; } koibl_end;
+__host__ koibl_graph *koibl_graph_new_grid(int cells_w, int cells_h);
+__host__ void koibl_cell_tiles(int *x, int *y);        // a cell's tiles, wide and high
+__host__ koibl_stage_proto *koibl_stage_proto_new_(koibl_graph *g, koibl_any_fn fn, const void *state, uint32_t bytes);
+#define koibl_stage_proto_new(g, fn, ...) koibl_stage_proto_new_((g), (koibl_any_fn)(fn), __VA_ARGS__)
+__host__ void koibl_proto_cells(koibl_stage_proto *p, koibl_rect cells);
+__host__ void koibl_proto_tiles(koibl_stage_proto *p, koibl_rect tiles);
+__host__ void koibl_proto_instances(koibl_stage_proto *p, koibl_cell c, int n);
+__host__ void koibl_proto_batch(koibl_stage_proto *p, int n);
+// The instance count in cell c (0 outside the cell rectangle), and an
+// instance's stage (its State, koibl_state_read, after a run). Either fixes
+// the proto's cells and counts, as its first binding does.
+__host__ int koibl_proto_count(koibl_stage_proto *p, koibl_cell c);
+__host__ koibl_stage *koibl_proto_stage(koibl_stage_proto *p, koibl_cell c, int inst);
+// Binding: an end produces into or consumes from a queue made with
+// koibl_queue_new; koibl_bind makes the queue and binds both ends.
+__host__ void koibl_proto_produce(koibl_end e, koibl_queue *q, int bound);
+__host__ void koibl_proto_consume(koibl_end e, koibl_queue *q);
+__host__ koibl_queue *koibl_bind(koibl_graph *g, koibl_end from, koibl_end to, int cap, int bound);
+// Binding patterns: each makes ordinary bindings. The ends' inst is ignored
+// (each pattern says which instances it binds). They return the number of
+// queues made, into qs (which may be NULL), and 0 on an error.
+//   all:   every producer instance to every consumer instance, a queue each,
+//          row-major by producer instance
+//   each:  producer instance i to consumer instance i (equal counts)
+//   split: every producer instance gets one output per cell of `cells`, in
+//          row-major order, into a queue that every `to` instance in that
+//          cell consumes (one queue per producer instance and cell)
+//   merge: every producer instance in from.cell into one queue, consumed by
+//          to.inst (or every `to` instance in to.cell, KOIBL_ANY)
+__host__ int koibl_bind_all(koibl_graph *g, koibl_end from, koibl_end to, int cap, int bound, koibl_queue **qs);
+__host__ int koibl_bind_each(koibl_graph *g, koibl_end from, koibl_end to, int cap, int bound, koibl_queue **qs);
+__host__ int koibl_bind_split(koibl_graph *g, koibl_end from, koibl_stage_proto *to, koibl_rect cells, int cap, int bound, koibl_queue **qs);
+__host__ koibl_queue *koibl_bind_merge(koibl_graph *g, koibl_end from, koibl_end to, int cap, int bound);
 // The host as a stage (milestone7.md): koibl_host_stage gives the host its
 // place in g; koibl_produce and koibl_consume connect it to the queues it feeds
 // and reads. koibl_start launches g and returns the host's koibl_io, on which
@@ -2677,6 +2749,25 @@ struct koibl_stage {
     volatile int closed;         // in a host run: outputs closed with koibl_close (a bit each)
     koibl_status (*ifn)(void *, koibl_io *);   // a stage the run added (a host queue's send or recv)
     const char *iname;
+    struct koibl_stage_proto *proto;   // the proto it is an instance of (NULL: koibl_stage_new)
+    koibl_inst_info info;            // its indexes (koibl__prepare fills them for koibl_stage_new's)
+    koibl_rect tiles;                // the tiles of its cell that may run it (w 0: all)
+};
+
+// A stage proto (milestone14.md): its instances are made when its cells and
+// counts are fixed (its first binding, koibl_proto_count/_stage, or the run).
+struct koibl_stage_proto {
+    koibl_graph *g;
+    int idx;
+    int kind;
+    uint32_t state_bytes;
+    uint32_t *init;              // the initial State, copied per instance
+    int batch;
+    koibl_rect cells;            // in the graph's grid (w 0: the whole grid)
+    koibl_rect tiles;            // in a cell (w 0: the whole cell)
+    int *count;                  // per grid cell: instances (0: the default, tiles in a cell)
+    int made;                    // its instances exist: cells and counts are fixed
+    int *first;                  // per grid cell: its instance 0's index in g->stages (-1: none)
 };
 
 struct koibl_graph {
@@ -2691,6 +2782,9 @@ struct koibl_graph {
     koibl_stage host;             // the host stage (outside stages[]: never scheduled)
     int n_user;                  // stages the program made; a run may add more after them
     struct koibl__sess *sess;     // the last koibl_start's run
+    int grid_w, grid_h;          // cells wide and high (0: koibl_cells() by 1, fixed on first use)
+    struct koibl_stage_proto **protos;
+    int n_protos, proto_cap;
 };
 
 // Host coroutines (below) and blocking stages on a host.
@@ -2754,6 +2848,12 @@ void koibl__fail(koibl_graph *g, const char *msg) {
     if (g) g->error = 1;
 }
 
+// "koibl: error: WHO: MSG"
+static void koibl__failw(koibl_graph *g, const char *who, const char *msg) {
+    koibl__puts("koibl: error: "); koibl__puts(who); koibl__puts(": "); koibl__puts(msg); koibl__puts("\n");
+    if (g) g->error = 1;
+}
+
 koibl_graph *koibl_graph_new(void) {
     koibl_graph *g = calloc(1, sizeof *g);
     return g;
@@ -2800,16 +2900,23 @@ koibl_queue *koibl_queue_new(koibl_graph *g, int cap) {
     return q;
 }
 
-koibl_stage *koibl_stage_new_(koibl_graph *g, koibl_any_fn fn, const void *state, uint32_t bytes) {
+// fn's kind (its index in koibl__host_kinds), or -1.
+static int kind_of(koibl_graph *g, koibl_any_fn fn, uint32_t bytes, const char *who) {
     int kind = -1;
     for (int k = 0; k < koibl__n_kinds; k++)
         if (koibl__host_kinds[k].fn == fn) kind = k;
-    if (kind < 0) { koibl__fail(g, "koibl_stage_new: not a __stage__ function"); return NULL; }
+    if (kind < 0) { koibl__failw(g, who, "not a __stage__ function"); return -1; }
     // 0xffffffff: the stage's State is void *, so its size is unknown
     if (koibl__host_kinds[kind].state_bytes != 0xffffffffu && bytes != koibl__host_kinds[kind].state_bytes) {
         koibl__puts("koibl: stage "); koibl__puts(koibl__host_kinds[kind].name);
         koibl__fail(g, ": State size differs from the stage function's");
     }
+    return kind;
+}
+
+koibl_stage *koibl_stage_new_(koibl_graph *g, koibl_any_fn fn, const void *state, uint32_t bytes) {
+    const int kind = kind_of(g, fn, bytes, "koibl_stage_new");
+    if (kind < 0) return NULL;
     koibl_stage *s = koibl__stage_slot(g);
     *s = (koibl_stage){ .g = g, .idx = g->n_stages++, .kind = kind, .state_bytes = bytes,
                        .coro = (int)koibl__host_kinds[kind].coro };
@@ -2859,6 +2966,271 @@ void koibl_place(koibl_stage *s, int cell) {
     s->cell = cell;
 }
 
+// A host run's State for s: its instance info, then a copy of its initial
+// State (koibl_state()[-1] is the info, as on the tiles).
+void koibl__state_free(koibl_stage *s) {
+    if (s->host_state) free((char *)s->host_state - KOIBL_INST_INFO_BYTES);
+    s->host_state = NULL;
+}
+
+void koibl__state_new(koibl_stage *s) {
+    koibl__state_free(s);
+    uint32_t words = (s->state_bytes + 3) / 4;
+    char *b = calloc(1, KOIBL_INST_INFO_BYTES + 4u * (words ? words : 1));
+    memcpy(b, &s->info, sizeof s->info);
+    if (s->state_bytes) memcpy(b + KOIBL_INST_INFO_BYTES, s->init, s->state_bytes);
+    s->host_state = (uint32_t *)(b + KOIBL_INST_INFO_BYTES);
+}
+
+/* ------------------------------------------------------------ stage protos */
+
+// Stage protos (milestone14.md P1). A proto's instances are ordinary stages
+// in g->stages, made in one block per grid cell when its cells and counts
+// are fixed, so every runtime runs them as it runs koibl_stage_new's.
+
+static void grid_fix(koibl_graph *g) {
+    if (!g->grid_w) { g->grid_w = koibl_cells() > 0 ? koibl_cells() : 1; g->grid_h = 1; }
+}
+
+koibl_graph *koibl_graph_new_grid(int cells_w, int cells_h) {
+    if (cells_w < 1 || cells_h < 1) { koibl__fail(NULL, "koibl_graph_new_grid: the grid needs a cell"); return NULL; }
+    koibl_graph *g = koibl_graph_new();
+    g->grid_w = cells_w;
+    g->grid_h = cells_h;
+    return g;
+}
+
+static int rect_has(koibl_rect r, int x, int y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
+static koibl_rect proto_cells_of(const koibl_stage_proto *p) {
+    return p->cells.w ? p->cells : (koibl_rect){ 0, 0, p->g->grid_w, p->g->grid_h };
+}
+static int cell_in_grid(koibl_graph *g, koibl_cell c) { return c.x >= 0 && c.x < g->grid_w && c.y >= 0 && c.y < g->grid_h; }
+
+koibl_stage_proto *koibl_stage_proto_new_(koibl_graph *g, koibl_any_fn fn, const void *state, uint32_t bytes) {
+    const int kind = kind_of(g, fn, bytes, "koibl_stage_proto_new");
+    if (kind < 0) return NULL;
+    grid_fix(g);
+    const int nc = g->grid_w * g->grid_h;
+    koibl_stage_proto *p = calloc(1, sizeof *p);
+    *p = (koibl_stage_proto){ .g = g, .idx = g->n_protos, .kind = kind, .state_bytes = bytes };
+    uint32_t words = (bytes + 3) / 4;
+    p->init = calloc(words ? words : 1, 4);
+    if (state && bytes) memcpy(p->init, state, bytes);
+    p->count = calloc((size_t)nc, sizeof *p->count);
+    p->first = malloc((size_t)nc * sizeof *p->first);
+    for (int c = 0; c < nc; c++) p->first[c] = -1;
+    g->protos = (koibl_stage_proto **)koibl__grow((void **)g->protos, &g->proto_cap, g->n_protos);
+    g->protos[g->n_protos++] = p;
+    return p;
+}
+
+static int proto_fixed(koibl_stage_proto *p, const char *who) {
+    if (!p) { koibl__failw(NULL, who, "no proto"); return 1; }
+    if (!p->made) return 0;
+    koibl__failw(p->g, who, "the proto's instances are made (it is bound): set its cells, tiles and counts first");
+    return 1;
+}
+
+void koibl_proto_cells(koibl_stage_proto *p, koibl_rect r) {
+    if (proto_fixed(p, "koibl_proto_cells")) return;
+    koibl_graph *g = p->g;
+    if (r.w < 1 || r.h < 1 || r.x < 0 || r.y < 0 || r.x + r.w > g->grid_w || r.y + r.h > g->grid_h) {
+        koibl__fail(g, "koibl_proto_cells: the rectangle is empty or leaves the graph's grid");
+        return;
+    }
+    p->cells = r;
+}
+
+void koibl_proto_tiles(koibl_stage_proto *p, koibl_rect r) {
+    if (proto_fixed(p, "koibl_proto_tiles")) return;
+    int tx, ty;
+    koibl_cell_tiles(&tx, &ty);
+    if (r.w < 1 || r.h < 1 || r.x < 0 || r.y < 0 || r.x + r.w > tx || r.y + r.h > ty) {
+        koibl__fail(p->g, "koibl_proto_tiles: the rectangle is empty or leaves the cell (koibl_cell_tiles)");
+        return;
+    }
+    p->tiles = r;
+}
+
+void koibl_proto_instances(koibl_stage_proto *p, koibl_cell c, int n) {
+    if (proto_fixed(p, "koibl_proto_instances")) return;
+    koibl_graph *g = p->g;
+    if (!cell_in_grid(g, c) || !rect_has(proto_cells_of(p), c.x, c.y)) {
+        koibl__fail(g, "koibl_proto_instances: the cell is outside the proto's cell rectangle");
+        return;
+    }
+    if (n < 1) { koibl__fail(g, "koibl_proto_instances: a cell needs at least one instance"); return; }
+    p->count[c.y * g->grid_w + c.x] = n;
+}
+
+void koibl_proto_batch(koibl_stage_proto *p, int n) {
+    p->batch = n;
+    for (int c = 0; c < p->g->grid_w * p->g->grid_h; c++)
+        if (p->first[c] >= 0)
+            for (int i = 0; i < p->g->stages[p->first[c]]->info.n_inst; i++) p->g->stages[p->first[c] + i]->batch = n;
+}
+
+// p's instances in grid cell ci (0 outside its cell rectangle).
+static int proto_n(const koibl_stage_proto *p, int ci) {
+    const koibl_graph *g = p->g;
+    if (!rect_has(proto_cells_of(p), ci % g->grid_w, ci / g->grid_w)) return 0;
+    if (p->count[ci]) return p->count[ci];
+    int tx, ty;
+    koibl_cell_tiles(&tx, &ty);
+    return tx * ty;
+}
+
+// Makes p's instances, once: a block of stages per cell, row-major.
+static void proto_make(koibl_stage_proto *p) {
+    if (p->made) return;
+    p->made = 1;
+    koibl_graph *g = p->g;
+    const int nc = g->grid_w * g->grid_h;
+    int total = 0, global = 0;
+    for (int c = 0; c < nc; c++) total += proto_n(p, c);
+    for (int c = 0; c < nc; c++) {
+        const int n = proto_n(p, c);
+        if (!n) continue;
+        p->first[c] = g->n_stages;
+        for (int i = 0; i < n; i++) {
+            koibl_stage *s = koibl__stage_slot(g);
+            *s = (koibl_stage){ .g = g, .idx = g->n_stages++, .kind = p->kind, .state_bytes = p->state_bytes,
+                               .init = p->init, .batch = p->batch, .cell = c, .proto = p, .tiles = p->tiles,
+                               .coro = (int)koibl__host_kinds[p->kind].coro };
+            s->info = (koibl_inst_info){ (uint32_t)c, (uint32_t)(c % g->grid_w), (uint32_t)(c / g->grid_w),
+                                         (uint32_t)i, (uint32_t)n, (uint32_t)global++, (uint32_t)total, 0 };
+        }
+    }
+}
+
+int koibl_proto_count(koibl_stage_proto *p, koibl_cell c) {
+    if (!p || !cell_in_grid(p->g, c)) return 0;
+    proto_make(p);
+    return proto_n(p, c.y * p->g->grid_w + c.x);
+}
+
+koibl_stage *koibl_proto_stage(koibl_stage_proto *p, koibl_cell c, int inst) {
+    const int n = koibl_proto_count(p, c);
+    if (inst < 0 || inst >= n) { koibl__fail(p ? p->g : NULL, "koibl_proto_stage: no such instance"); return NULL; }
+    return p->g->stages[p->first[c.y * p->g->grid_w + c.x] + inst];
+}
+
+// e's instances: their first index in g->stages and how many (0 on an error).
+static int end_insts(koibl_end e, koibl_queue *q, const char *who, int *first) {
+    if (!e.p || !q) { koibl__failw(e.p ? e.p->g : NULL, who, "no proto or no queue"); return 0; }
+    koibl_graph *g = e.p->g;
+    if (q->g != g) { koibl__failw(g, who, "the queue is in another graph"); return 0; }
+    const int n = koibl_proto_count(e.p, e.cell);
+    if (!n) { koibl__failw(g, who, "the proto has no instances in that cell"); return 0; }
+    if (e.inst != KOIBL_ANY && (e.inst < 0 || e.inst >= n)) {
+        koibl__failw(g, who, "no such instance in that cell");
+        return 0;
+    }
+    *first = e.p->first[e.cell.y * g->grid_w + e.cell.x] + (e.inst == KOIBL_ANY ? 0 : e.inst);
+    return e.inst == KOIBL_ANY ? n : 1;
+}
+
+void koibl_proto_produce(koibl_end e, koibl_queue *q, int bound) {
+    int first, n = end_insts(e, q, "koibl_proto_produce", &first);
+    for (int i = 0; i < n; i++) koibl_produce(e.p->g->stages[first + i], q, bound);
+}
+
+void koibl_proto_consume(koibl_end e, koibl_queue *q) {
+    int first, n = end_insts(e, q, "koibl_proto_consume", &first);
+    for (int i = 0; i < n; i++) koibl_consume(e.p->g->stages[first + i], q);
+}
+
+koibl_queue *koibl_bind(koibl_graph *g, koibl_end from, koibl_end to, int cap, int bound) {
+    koibl_queue *q = koibl_queue_new(g, cap);
+    if (!q) return NULL;
+    koibl_proto_produce(from, q, bound);
+    koibl_proto_consume(to, q);
+    return q;
+}
+
+// The patterns: ordinary bindings, in an order that gives every instance of
+// a proto the same ports.
+int koibl_bind_all(koibl_graph *g, koibl_end from, koibl_end to, int cap, int bound, koibl_queue **qs) {
+    const int na = koibl_proto_count(from.p, from.cell), nb = koibl_proto_count(to.p, to.cell), e0 = g->error;
+    if (!na || !nb) { koibl__fail(g, "koibl_bind_all: a proto has no instances in its cell"); return 0; }
+    int k = 0;
+    for (int a = 0; a < na; a++)
+        for (int b = 0; b < nb; b++) {
+            koibl_queue *q = koibl_bind(g, (koibl_end){ from.p, from.cell, a }, (koibl_end){ to.p, to.cell, b }, cap, bound);
+            if (qs) qs[k] = q;
+            k++;
+        }
+    return g->error && !e0 ? 0 : k;
+}
+
+int koibl_bind_each(koibl_graph *g, koibl_end from, koibl_end to, int cap, int bound, koibl_queue **qs) {
+    const int na = koibl_proto_count(from.p, from.cell), nb = koibl_proto_count(to.p, to.cell), e0 = g->error;
+    if (!na || na != nb) { koibl__fail(g, "koibl_bind_each: the two cells' instance counts differ (or are 0)"); return 0; }
+    for (int i = 0; i < na; i++) {
+        koibl_queue *q = koibl_bind(g, (koibl_end){ from.p, from.cell, i }, (koibl_end){ to.p, to.cell, i }, cap, bound);
+        if (qs) qs[i] = q;
+    }
+    return g->error && !e0 ? 0 : na;
+}
+
+int koibl_bind_split(koibl_graph *g, koibl_end from, koibl_stage_proto *to, koibl_rect cells, int cap, int bound, koibl_queue **qs) {
+    const int na = koibl_proto_count(from.p, from.cell), e0 = g->error;
+    if (!na || !to) { koibl__fail(g, "koibl_bind_split: no producer instances, or no consumer proto"); return 0; }
+    if (cells.w < 1 || cells.h < 1 || cells.x < 0 || cells.y < 0 || cells.x + cells.w > g->grid_w || cells.y + cells.h > g->grid_h) {
+        koibl__fail(g, "koibl_bind_split: the rectangle is empty or leaves the graph's grid");
+        return 0;
+    }
+    int k = 0;
+    for (int a = 0; a < na; a++)
+        for (int y = cells.y; y < cells.y + cells.h; y++)
+            for (int x = cells.x; x < cells.x + cells.w; x++) {
+                koibl_queue *q = koibl_bind(g, (koibl_end){ from.p, from.cell, a }, (koibl_end){ to, { x, y }, KOIBL_ANY }, cap, bound);
+                if (qs) qs[k] = q;
+                k++;
+            }
+    return g->error && !e0 ? 0 : k;
+}
+
+koibl_queue *koibl_bind_merge(koibl_graph *g, koibl_end from, koibl_end to, int cap, int bound) {
+    from.inst = KOIBL_ANY;
+    return koibl_bind(g, from, to, cap, bound);
+}
+
+// Before a run (koibl__check): the grid fixed, every proto's instances
+// made, koibl_stage_new's stages given their indexes, and the protos'
+// placements checked.
+static int koibl__prepare(koibl_graph *g) {
+    grid_fix(g);
+    for (int i = 0; i < g->n_protos; i++) proto_make(g->protos[i]);
+    if (koibl_cells() > 1 && g->grid_w * g->grid_h > koibl_cells()) {
+        koibl__fail(g, "the graph's grid has more cells than the machine");
+        return 0;
+    }
+    for (int i = 0; i < g->n_stages; i++) {
+        koibl_stage *s = g->stages[i];
+        if (s->proto) continue;
+        s->info = (koibl_inst_info){ (uint32_t)s->cell, (uint32_t)(s->cell % g->grid_w), (uint32_t)(s->cell / g->grid_w), 0, 1, 0, 1, 0 };
+    }
+    for (int i = 0; i < g->n_protos; i++) {
+        koibl_stage_proto *p = g->protos[i];
+        koibl_stage *s0 = NULL;
+        for (int c = 0; c < g->grid_w * g->grid_h; c++) {
+            if (p->first[c] < 0) continue;
+            for (int k = 0; k < proto_n(p, c); k++) {
+                koibl_stage *s = g->stages[p->first[c] + k];
+                if (!s0) { s0 = s; continue; }
+                int same = s->n_in == s0->n_in && s->n_out == s0->n_out;
+                for (int o = 0; same && o < s->n_out; o++) same = s->bound[o] == s0->bound[o];
+                if (!same) {
+                    koibl__failw(g, koibl__host_kinds[p->kind].name, "the stage proto's instances have different ports (inputs, outputs or bounds)");
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 // Downstream first: reverse topological order. Returns 0 on a cycle.
 int koibl__order_stages(koibl_graph *g, int *order) {
     const int N = g->n_stages + 1;
@@ -2888,7 +3260,7 @@ int koibl__order_stages(koibl_graph *g, int *order) {
 }
 
 int koibl__check(koibl_graph *g) {
-    if (g->error) return 0;
+    if (g->error || !koibl__prepare(g)) return 0;
     if (g->has_host) {
         koibl_stage *h = &g->host;
         for (int o = 0; o < h->n_out; o++)
@@ -3199,10 +3571,7 @@ int koibl__rh_start(struct koibl__rh *rh, koibl_graph *g, int bulk) {
     }
     for (int i = 0; i < g->n_stages; i++) {
         koibl_stage *s = g->stages[i];
-        uint32_t words = (s->state_bytes + 3) / 4;
-        free(s->host_state);
-        s->host_state = calloc(words ? words : 1, 4);
-        memcpy(s->host_state, s->init, s->state_bytes);
+        koibl__state_new(s);
         s->closed = 0;
         koibl__coro_reset(s);
     }
@@ -3674,6 +4043,7 @@ static koibl_status koibl__hsend(void *p, koibl_io *io) {
 // in host memory, after the program's stages; S's rings are the same rings.
 void koibl__hm_setup(struct koibl__sess *S) {
     koibl_graph *g = S->g;
+    if (!koibl__prepare(g)) koibl__abort();        // the protos' instances first: the added stages go after them
     koibl_stage *h = &g->host;
     const uint32_t size = KOIBL_HOST_RING_WORDS;
     g->n_user = g->n_stages;
@@ -3709,7 +4079,7 @@ void koibl__hm_teardown(struct koibl__sess *S) {
         koibl_stage *s = g->stages[k];
         free((void *)((koibl__hstate *)s->init)->ring);
         free(s->init);
-        free(s->host_state);
+        koibl__state_free(s);
     }
     g->n_stages = g->n_user;
 }
@@ -3728,6 +4098,7 @@ void koibl__hm_teardown(struct koibl__sess *S) {
 
 void koibl__dev_setup(struct koibl__sess *S, uint32_t (*ring_new)(koibl_queue *q, int fed, uint32_t words, int *cell)) {
     koibl_graph *g = S->g;
+    if (!koibl__prepare(g)) koibl__abort();        // the protos' instances first: the added stages go after them
     koibl_stage *h = &g->host;
     const uint32_t size = KOIBL_HOST_RING_WORDS;
     g->n_user = g->n_stages;
@@ -3974,6 +4345,7 @@ static int n_bufs;
 static uint32_t buf_next = BUF_BASE;
 
 int koibl_cells(void) { return 1; }
+void koibl_cell_tiles(int *x, int *y) { *x = 2; *y = 2; }   // the board's 2x2 tiles
 koibl_dptr koibl_alloc_in(int cell, uint32_t bytes) { (void)cell; return koibl_alloc(bytes); }
 
 koibl_dptr koibl_alloc(uint32_t bytes) {
@@ -4078,7 +4450,8 @@ static uint32_t bp_layout(koibl_graph *g, koibl_run_opts opts, koibl_run_stats *
     }
     for (int i = 0; i < g->n_stages; i++) {
         koibl_stage *s = g->stages[order[i]];
-        s->state_eva = alloc(s->state_bytes ? s->state_bytes : 4, 128);
+        s->state_eva = alloc(KOIBL_INST_INFO_BYTES + (s->state_bytes ? s->state_bytes : 4), 128) + KOIBL_INST_INFO_BYTES;
+        window_write(s->state_eva - KOIBL_INST_INFO_BYTES, &s->info, sizeof s->info);   // koibl_state()[-1]
         koibl_desc_stage *ds = &dsv[i];
         ds->kind = (uint32_t)s->kind;
         ds->state = s->state_eva;
@@ -4329,6 +4702,7 @@ typedef struct koibl__backend_ops {
     void (*state_read)(koibl_stage *s, void *dst, uint32_t bytes);
     uint32_t (*queue_hwm)(koibl_queue *q);
     uint64_t (*cycles)(void);
+    int (*cell_tiles)(void);                     // a cell's tiles: x | y << 16
 } koibl__backend_ops;
 
 struct koibl_api {
@@ -4759,10 +5133,7 @@ static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
     for (int i = 0; i < g->n_stages; i++) {
         koibl_stage *s = g->stages[order[i]];
         cstage *c = &r->st[i];
-        uint32_t words = (s->state_bytes + 3) / 4;
-        free(s->host_state);
-        s->host_state = calloc(words ? words : 1, 4);
-        memcpy(s->host_state, s->init, s->state_bytes);
+        koibl__state_new(s);
         s->closed = 0;
         koibl__coro_reset(s);
         c->s = s;
@@ -4891,10 +5262,12 @@ koibl_io *koibl_start(koibl_graph *g, koibl_run_opts opts) {
 #undef bufs
 #undef n_bufs
 
+static int koibl__cpu_cell_tiles(void) { return 2 | 2 << 16; }   // a worker thread t is tile (t % 2, t / 2 % 2)
+
 static const koibl__backend_ops koibl__cpu_ops = {
     koibl_backend_cpu, "cpu", NULL, NULL, koibl__cpu_cells, koibl__cpu_alloc_in, koibl__cpu_host_ptr,
     koibl__cpu_write, koibl__cpu_read, koibl__cpu_run, koibl__cpu_start, koibl__cpu_state_read,
-    koibl__cpu_queue_hwm, koibl__cpu_cycles,
+    koibl__cpu_queue_hwm, koibl__cpu_cycles, koibl__cpu_cell_tiles,
 };
 
 #ifdef KOIBL_WITH_HB
@@ -5382,7 +5755,9 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         }
         for (int i = 0; i < nvs[c]; i++) {
             vstage *v = &vs[c][i];
-            uint32_t eva = run_alloc(c, v->state_bytes ? v->state_bytes : 4, 128);
+            uint32_t eva = run_alloc(c, KOIBL_INST_INFO_BYTES + (v->state_bytes ? v->state_bytes : 4), 128) + KOIBL_INST_INFO_BYTES;
+            const koibl_inst_info info = v->src ? v->src->info : (koibl_inst_info){ (uint32_t)c, 0, 0, 0, 1, 0, 1, 0 };
+            dev_write(eva - KOIBL_INST_INFO_BYTES, &info, sizeof info);   // koibl_state()[-1]
             if (v->src) v->src->state_eva = eva;
             dev_write(eva, v->init, v->state_bytes);
             dsv[i] = v->d;
@@ -5635,10 +6010,12 @@ static void koibl__hb_deinit(koibl_api *api) {
 #undef bufs
 #undef n_bufs
 
+static int koibl__hb_cell_tiles(void) { return hb_tgx | hb_tgy << 16; }
+
 static const koibl__backend_ops koibl__hb_ops = {
     koibl_backend_hb, "hb", koibl__hb_init, koibl__hb_deinit, koibl__hb_cells, koibl__hb_alloc_in, koibl__hb_host_ptr,
     koibl__hb_write, koibl__hb_read, koibl__hb_run, koibl__hb_start, koibl__hb_state_read,
-    koibl__hb_queue_hwm, koibl__hb_cycles,
+    koibl__hb_queue_hwm, koibl__hb_cycles, koibl__hb_cell_tiles,
 };
 #endif /* KOIBL_WITH_HB */
 
@@ -5765,6 +6142,7 @@ static koibl_run_opts koibl__run_defaults(koibl_api *api, koibl_run_opts o) {
     return o;
 }
 int koibl_cells(void) { return koibl_get_api()->ops->cells(); }
+void koibl_cell_tiles(int *x, int *y) { const int t = koibl_get_api()->ops->cell_tiles(); *x = t & 0xffff; *y = t >> 16; }
 koibl_dptr koibl_alloc_in(int cell, uint32_t bytes) { return koibl_get_api()->ops->alloc_in(cell, bytes); }
 koibl_dptr koibl_alloc(uint32_t bytes) { return koibl_get_api()->ops->alloc_in(0, bytes); }
 void *koibl__host_ptr(koibl_dptr d) { return koibl_get_api()->ops->host_ptr(d); }
