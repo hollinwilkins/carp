@@ -300,7 +300,9 @@ Steps under about 650 cycles weren't measured. A steal has fixed costs (the ask,
 
 **Cost:** 96 LUTs and 90 FFs a tile (7,030 and 2,414, out of context). The bitstream has 86,862 LUTs (74.2%), 93.8% of the CLBs, and +5.5 ns of slack at 40 MHz (it was 85,530, 94% and +7.4 ns).
 
-**Not done:** koibl on it, choosing victims by load, stealing by the hardware itself while a tile is idle, and a stage whose ring is in DRAM.
+**Added for koibl's stages** (M16): a give-back that carries a new wait, a store to 0x8520 + 4 × context. A blocking stage doesn't stop where its old wait was, so the thief must say what it waits for now. The bitstream then has 86,991 LUTs (74.3%) and +6.5 ns of slack.
+
+**Not done:** choosing victims by load, stealing by the hardware itself while a tile is idle, and a stage whose ring is in DRAM.
 
 ## What changes in milestone 15
 

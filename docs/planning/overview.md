@@ -133,7 +133,7 @@ The KV260's A53 drives the tiles through bsg_replicant's cuda-lite runtime (`boa
 
 ### 3.14 M16: koibl on hardware contexts
 
-*From user*: "I want two versions of koibl.h", one for the stock machine and one for ours, the new one "under a macro guard". `-DKOIBL_HWCTX` runs koibl's stages in design D's contexts (R19) and its queues on lanes. Plan and measurements: [milestone16.md](milestone16.md).
+*From user*: "I want two versions of koibl.h", one for the stock machine and one for ours, the new one "under a macro guard". `-DKOIBL_HWCTX` runs koibl's stages in design D's contexts (R19) and its queues on lanes, also between cells, and idle tiles steal steps. The board set takes 0.75× vanilla's cycles (geometric mean). Plan and measurements: [milestone16.md](milestone16.md).
 
 ### 3.13 M15: koibl's scheduler in RTL
 

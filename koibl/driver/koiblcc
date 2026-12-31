@@ -241,6 +241,10 @@ tcc koibl_stacks.o "$TILE/koibl_stacks.c"
 # (Makefile.builddefs:28-47, 184-194). A kernel: as riscv.mk's, crt.o and
 # cuda-lite's main first, the stack at 0xffc.
 DRAM_SIZE=$((BANK * GX * 4 * 2)) VC_SIZE=$((GX * VSET * VWAY * VLINE * 4 * 2)) SP=0x00001000 ELF=main.riscv
+# -DKOIBL_HWCTX: without the stage calls the program doesn't use, so that the
+# contexts' hot code and the stages fit in the 4 KB I-cache (koibl.h KOIBL__CTX).
+GC=()
+[[ " ${DEFS[*]:-} " == *" -DKOIBL_HWCTX "* ]] && GC=(-Wl,--gc-sections -Wl,-e,_start -Wl,-u,koibl_kernel -Wl,-u,koibl_ctx_met -Wl,-u,koibl_bridge_arena)
 OBJS=(koibl_worker.o "$NAME.koibl.dev.o" koibl_main.o koibl_bridge.o koibl_stacks.o)
 if ((CUDA)); then
     DRAM_SIZE=$((BANK * GX * 4)) VC_SIZE=$((GX * VSET * VWAY * VLINE * 4)) SP=0x00000ffc ELF=kernel.riscv
@@ -250,7 +254,7 @@ fi
 (cd "$TILE" && run "$HB_GCC" -T "$REPO/koibl/driver/koibl-tile.ld" \
     -Wl,--defsym,bsg_group_size=$((TX * TY)) -Wl,--defsym,_bsg_elf_dram_size=$DRAM_SIZE \
     -Wl,--defsym,_bsg_elf_vcache_size=$VC_SIZE -Wl,--defsym,_bsg_elf_stack_ptr=$SP \
-    -Wl,--defsym,koibl_sp=$SP -Wl,--no-check-sections \
+    -Wl,--defsym,koibl_sp=$SP -Wl,--no-check-sections ${GC[@]+"${GC[@]}"} \
     "${OBJS[@]}" "${LIB_OBJS[@]}" \
     -o "$ELF" -nostdlib -march=rv32imaf -nostartfiles -ffast-math -lc -lm -lgcc $( ((CUDA)) || echo crt.o)) >> "$TILE/build.log" 2>&1 ||
     { cat "$TILE/build.log" >&2; echo "koiblcc: tile link failed" >&2; exit 1; }

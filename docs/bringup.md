@@ -1965,3 +1965,12 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 - **Run:** `scripts/hb-arm.sh run PROG -DKOIBL_HWCTX`, or `KOIBL_SET_ARGS=-DKOIBL_HWCTX scripts/koibl-board-set.sh OUT`. The firmware is `manycore2ctx`.
 - **The board set passes,** 15 of 15, and so does the new `tests/ctxmix`.
 - **I-cache placement again:** the first version had `koibl__try_pop` and yield's stage code on the same lines, one of three reasons it ran 1.6× slower than vanilla. The contexts' code now comes first and the stages right after it.
+
+#### B47. Host placement, lanes across cells, and stealing for koibl's stages (M16 steps 2–3, 2026-12-31)
+
+[milestone16.md](planning/milestone16.md) §2–5.
+
+- **New bitstream,** still firmware `manycore2ctx`: a thief can give a context back with a new wait. 86,991 LUTs (74.3%), +6.5 ns of slack at 40 MHz. The unit test passes on the board (`rtl/koibl_ctx/board.sh run ctx`).
+- **The board set passes,** 15 of 15, at 0.75× vanilla (geometric mean). `tests/ctxsteal` is new.
+- **Host switches** (environment; `HB_ENV=` for hb-arm.sh): `KOIBL_HWCTX_MAP=1` prints the placement, `KOIBL_HWCTX_NONE=1` leaves all stages to the workers, `KOIBL_HWCTX_NOSTEAL=1` turns stealing off, `KOIBL_HWCTX_DUMP=SECONDS` prints every context of a run that hangs.
+- **Run it more than once.** Stealing depends on timing, and two of its problems showed in only some runs (g1 across cells: 78 or 128 cycles an item). One run a program is not enough here.

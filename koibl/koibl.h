@@ -164,18 +164,21 @@
 // -DKOIBL_HWCTX: the version for our HammerBlade (rtl/koibl_ctx: eight
 // hardware contexts a tile and eight queue counters, lanes, a context;
 // docs/research/r19-one-cycle-scheduling.md, design D). Without it, koibl
-// runs on the stock machine. Tile 0's setup gives each blocking stage whose
-// queues all stay in its cell a home, one context of one tile (1-7), while
-// contexts and tile memory last; the stage lives there for the whole run,
-// and a wait is one instruction: the hardware runs the tile's first context
-// whose lanes are ready. A queue with one consumer instance, all of whose
-// ends are such stages, has no counts in DRAM: each producer has a ring of
-// its own and a lane at each end (items at the consumer, room at the
-// producer). The rings are in the consumer's tile memory, or in the
+// runs on the stock machine. Each blocking stage gets a home, one context of
+// one tile (1-7), while contexts and tile memory last, and a wait there is
+// one instruction: the hardware runs the tile's first context whose lanes
+// are ready. In a cell with more such stages than tiles, a tile with nothing
+// to run takes a waiting stage's next steps from another tile, if the
+// stage's tile rectangle allows it (ctx_run_away). A queue with one consumer
+// instance, all of whose ends are such stages, has no counts in DRAM: each
+// producer has a ring of its own and a lane at each end (items at the
+// consumer, room at the producer). The rings are in the consumer's tile memory, or in the
 // koibl_mpmc's slots when they don't fit, and hold the queue's capacity
 // between them; a queue between cells needs no bridge then. The host decides
-// all this (hctx_plan; in its environment KOIBL_HWCTX_MAP=1 prints it, and
-// KOIBL_HWCTX_NONE=1 leaves every stage to the workers).
+// all this (hctx_plan; in its environment KOIBL_HWCTX_MAP=1 prints it,
+// KOIBL_HWCTX_NONE=1 leaves every stage to the workers, KOIBL_HWCTX_NOSTEAL=1
+// keeps every stage on its tile, and KOIBL_HWCTX_DUMP=SECONDS prints the
+// contexts of a run that hangs).
 // koibl_queue_hwm of such a queue is 0 without -DKOIBL_HWCTX_HWM (it costs
 // a few instructions a commit), and always between cells. Other queues
 // stay koibl_mpmcs; lane 7, the stage's bell, stands for them: who
@@ -198,6 +201,7 @@
 #define KOIBL__BELL 7                // a context's lane for its koibl_mpmc ports
 #define KOIBL__LANE_EPA 0x8400u      // lane i's word in a tile
 #define KOIBL__LANE_CLOSE 0x80000000u
+#define KOIBL__STEAL_EPA 0x8500u     // a load takes one of a tile's lendable contexts; a store at + 32 + 4 * context gives it back
 #define KOIBL__CSRW(csr, v) __asm__ __volatile__("csrw " #csr ", %0" :: "rK"(v) : "memory")
 #define KOIBL__CSRR(csr) ({ uint32_t v_; __asm__ __volatile__("csrr %0, " #csr : "=r"(v_) :: "memory"); v_; })
 // The wait, and the context switch: until one of the lanes in bits 0-7 and
@@ -226,7 +230,7 @@ typedef struct {
     uint32_t mem, bytes;             // its context's memory, in that tile
     uint32_t n_lanes;                // from lane 0
     koibl_ctx_lane lane[KOIBL__BELL];
-    uint32_t _pad;
+    uint32_t share;                  // the tiles that may run its steps too (CSR 0x7d8, in the tile group), or 0
 } koibl_ctx_home;
 // Cells with lanes between them wait for each other before anything runs
 // (koibl_desc.ctx_sync; 0: none): each stores seq to flag[] of the others,
@@ -320,7 +324,7 @@ typedef struct {
     uint32_t s;            // koibl_desc_stage[n_stages], downstream first, in DRAM
 #ifdef KOIBL_HWCTX
     uint32_t ctx_homes, ctx_sync;   // koibl_ctx_home[n_stages], and a koibl_ctx_sync or 0
-    uint32_t _pad3;
+    uint32_t ctx_steal;             // the tiles that look for other tiles' stages to run, or 0
 #else
     uint32_t _pad3[3];
 #endif
@@ -859,14 +863,21 @@ typedef struct { koibl_out_head h; koibl_mpmc *q; int t, cap, lim, end; } koibl_
 typedef struct koibl_io {
 #ifdef KOIBL_HWCTX
     uint32_t sp, tp;                 // a new context's (first: koibl__ctx_entry loads them)
-    int ctx, j;                      // its context * 8 (its lanes' numbers; 0: the worker's), its stage
+    int ctx, j;                      // its context * 8 (its lanes' numbers; 0: the worker's; negative while it runs on another tile), its stage
     uint32_t omask;                  // its open outputs on lanes, a bit per lane (n_in + o)
     int omq, closed;                 // its open koibl_mpmc outputs, and its closed ones: a bit each
 #endif
     int n_in, n_out;
     int final;                       // every input is closed and empty: flush
+#ifdef KOIBL_HWCTX
+    union {
+        int pending;                 // the worker's (below)
+        int lend;                    // a context's: above 0, another tile may run it from its next waits on (ctx_flush)
+    };
+#else
     int pending;                     // set by the step: it holds buffered work and
                                      // can run again without new input
+#endif
     uint32_t kinds;                  // each port's kind (KOIBL_IN_KIND, KOIBL_OUT_KIND)
     union { koibl_mpmc_in mpmc; koibl_spsc_in spsc KOIBL__LANE_IN; } in[KOIBL_MAX_IO];
 #ifndef KOIBL_HWCTX
@@ -874,11 +885,27 @@ typedef struct koibl_io {
 #endif
     int coro;                        // a blocking stage: koibl_pop and koibl_emit wait
     int popped;                      // items popped this step
+#ifdef KOIBL_HWCTX
+    union { int emitted; int epoch; };      // a context's: how many times it ran on another tile
+#else
     int emitted;                     // items committed during this step (a blocking stage)
+#endif
     int held;                        // outputs whose room is reserved (a bit each)
+#ifdef KOIBL_HWCTX
+    union { int wait; int share; };  // a context's: the bytes of its memory if other tiles may run it, else 0
+#else
     int wait;                        // a blocking stage's wait, as `pending` (KOIBL__WAIT_WORD)
+#endif
+#ifdef KOIBL_HWCTX
+    union { const volatile int32_t *watch; int fixed; };   // a context's: it waits, and can't be lent
+#else
     const volatile int32_t *watch;   // wait KOIBL__WAIT_WORD: the word, and what it held
+#endif
+#ifdef KOIBL_HWCTX
+    union { int32_t seen; uint32_t away; }; // a context's, while it runs on another tile: its lanes' address
+#else
     int32_t seen;
+#endif
 #ifdef KOIBL_DEBUG_HANDLES
     uint32_t gen;                    // waits and steps so far (koibl_out_span, koibl_out_wrote)
 #endif
@@ -1061,7 +1088,7 @@ static inline void koibl_queue_init(koibl_mpmc *q, int cap, int producers) {
 // number of steps this worker ran.
 int koibl_worker(koibl_rt_graph *g);
 #ifdef KOIBL_HWCTX
-void koibl__ctx_build(koibl_rt_graph *g, const koibl_ctx_home *homes);
+void koibl__ctx_build(koibl_rt_graph *g, const koibl_ctx_home *homes, uint32_t steal);
 #endif
 // A blocking stage's step: resumes it (a koibl_coro) until it waits.
 koibl_status koibl__coro_step(void *coro, koibl_io *io);
@@ -2014,7 +2041,7 @@ static volatile uint32_t *run_error;    // the descriptor's error word
 // run, not with the stages. And the contexts' koibl_mpmc ports start where
 // each function shares sets with its counterpart for lanes, pop with pop and
 // commit with commit (g1_koibl: 10-15% against other places).
-#define KOIBL__WK_SET "0x3e0"
+#define KOIBL__WK_SET "0x3f0"
 #define KOIBL__MQ_SET "0x0b8"
 __asm__(".weak koibl_wk_set\n    .set koibl_wk_set, " KOIBL__WK_SET "\n"
         ".weak koibl_mq_set\n    .set koibl_mq_set, " KOIBL__MQ_SET "\n");    // for koibl-tile.ld
@@ -2620,6 +2647,17 @@ void *koibl__ctx_state[8];
 static koibl_rt_graph *ctx_g;
 static int ctx_steps;                    // waits of this tile's contexts, for the run's step count
 static uint32_t ctx_tp;                  // crt.S's tp, for a new context
+static uint32_t ctx_last;                // when this tile's last step ended (ctx_flush)
+static int ctx_long;                     // how many waits of this tile's stages may be lendable (KOIBL__LEND_SHIFT)
+static uint32_t ctx_thief_sp, ctx_back;  // context 0 while it runs another tile's stage, and the wait it gives that back at
+static uint32_t ctx_steal_on;            // tiles that may run each other's stages (koibl_desc.ctx_steal), or 0
+static uint32_t ctx_next, ctx_next_c;    // what context 0 runs next: a stage's home and context there (0: nothing)
+#define KOIBL__LEND_SHIFT 11             // a step of 2048 cycles pays for one lendable wait (~120 cycles)
+#define KOIBL__LEND_MAX 4096
+#define KOIBL__LEND_FIRST 64             // a run's first waits: nobody knows yet
+void koibl__coro_switch(uint32_t *save, uint32_t sp);
+void koibl__ctx_lend(koibl_io *o, uint32_t mask);
+void koibl__ctx_lend_word(koibl_io *o, const volatile int32_t *word, int32_t seen);
 static koibl_coro *running;              // the coroutine the worker is running (below)
 static void ctx_main(koibl_io *o);
 
@@ -2646,7 +2684,20 @@ static inline void lane_kick(uint32_t peer, uint32_t n) {
     if (peer < 64u) KOIBL__CSRW(0x7d6, n | peer << 16);
     else *(volatile uint32_t *)(uintptr_t)peer = n;
 }
-static inline void bell_take(void) {
+// Lane l of o's context, here or (away) on its home tile.
+static KOIBL__COLD uint32_t ctx_lane(const koibl_io *o, int l) {
+    return o->ctx > 0 ? lane_count(l) : *(volatile uint32_t *)(uintptr_t)(o->away + 4u * (uint32_t)l);
+}
+static inline void ctx_take(const koibl_io *o, int l, uint32_t n) {
+    if (o->ctx > 0) lane_add((uint32_t)(o->ctx + l), 0u - n);
+    else *(volatile uint32_t *)(uintptr_t)(o->away + 4u * (uint32_t)l) = (0u - n) & 0xffffu;
+}
+static KOIBL__COLD void bell_take_away(const koibl_io *o) {
+    const uint32_t b = ctx_lane(o, KOIBL__BELL) & 0xffffu;
+    if (b) ctx_take(o, KOIBL__BELL, b);
+}
+static inline void bell_take(const koibl_io *o) {
+    if (o->ctx < 0) { bell_take_away(o); return; }
     const uint32_t b = KOIBL__CSRR(0x7c7) & 0xffffu;
     if (b) KOIBL__CSRW(0x7c7, b);
 }
@@ -2659,6 +2710,151 @@ static void KOIBL__CTX_MQ ring_bells(const volatile uint32_t *m) {
                 if (b & 1u) lane_kick(lane_peer(t, c << 3 | KOIBL__BELL), 1);
     }
 }
+/* A stage's steps on another tile than its home (work stealing: unit
+ * koibl_ctx, docs/planning/milestone16.md). At a wait nothing of a stage is
+ * left on its tile but its registers and its koibl_io: its state and its
+ * stack are in DRAM, what it emitted is committed. So a wait that may be
+ * lent (lend) saves the registers on the stack first, and an idle tile's
+ * context 0 (ctx_steal) takes the context, copies the koibl_io to the same
+ * address in its own memory, where the stage's frames expect it (the host
+ * gives such stages addresses of their own in the cell), and goes on with
+ * the stage until it waits for something that isn't there. Then the
+ * koibl_io goes home, and the context back with that wait.
+ *
+ * A lendable wait costs ~120 cycles, any other 2-15, so a tile's steps pay
+ * for them by their length (ctx_flush). A tile must not block its own
+ * stages with one it took: if one of them waits and can't be lent (fixed),
+ * context 0 declines, and rings its bell, which every such wait listens to,
+ * so that it waits again, lendable (ctx_ask). */
+static KOIBL__COLD int ctx_ready_away(const koibl_io *o, uint32_t mask) {
+    for (int k = 0; k < o->n_out; k++)
+        if (KOIBL_OUT_KIND(o->kinds, k) == KOIBL_KIND_LANE && (mask >> (8 + o->out[k].lane.ln) & 1u) &&
+            (int)(ctx_lane(o, o->out[k].lane.ln) & 0xffffu) < o->out[k].h.bound) return 0;
+    if (!(mask & 255u)) return 1;
+    for (int l = 0; l < 8; l++)
+        if (mask >> l & 1u) {
+            const uint32_t c = ctx_lane(o, l);
+            if ((c & 0xffffu) || c >> 31) return 1;
+        }
+    return 0;
+}
+static int ctx_ask(uint32_t t);
+// Would a yield of context 0 give the tile to one of its own stages? The
+// contexts don't preempt each other, so that may be for the rest of the run,
+// while a stage taken from an idle tile waits here. A stage that can't be
+// lent counts as ready; for the others, the tile asks itself as a thief does.
+static KOIBL__COLD int ctx_own_ready(void) {
+    for (uint32_t c = 1; c < 8; c++)
+        if (koibl__ctx_io[c] && koibl__ctx_io[c]->fixed) return 1;
+    volatile uint32_t *const s = (volatile uint32_t *)bsg_remote_ptr(__bsg_x, __bsg_y, KOIBL__STEAL_EPA);
+    koibl_fence();                                   // the unit lends a context once the tile has no request in flight
+    const uint32_t got = *s;
+    if (!(got >> 31)) return 0;
+    s[got & 7u] = 0;                                 // back as it was
+    return 1;
+}
+static KOIBL__COLD void ctx_wait_slow(koibl_io *o, uint32_t mask) {
+    if (o->ctx > 0) { koibl__ctx_lend(o, mask | 1u << 16); return; }
+    KOIBL__ST(2);
+    if (ctx_ready_away(o, mask) && !ctx_own_ready()) return;       // on, here
+    ctx_back = mask;
+    koibl__coro_switch(&o->sp, ctx_thief_sp);        // to ctx_run_away; comes back at home, or on another thief
+}
+// The wait of a stage that other tiles may run. Not lendable, it waits for
+// one thing at a time (its inputs, then each output's room), or its bell.
+static void KOIBL__CTX(3a) ctx_wait_shared(koibl_io *o, uint32_t mask) {
+    do {
+        if (o->lend) { ctx_wait_slow(o, mask); return; }
+        const uint32_t any = mask & 255u, all = mask & (0u - mask), part = any ? any : all >> 8;
+        o->fixed = 1;
+        KOIBL__CTX_WAIT(mask ? part | 1u << KOIBL__BELL : 0);
+        o->fixed = 0;
+        const uint32_t b = KOIBL__CSRR(0x7c7) & 0xffffu;
+        if (b) {
+            KOIBL__CSRW(0x7c7, b);
+            if (any >> KOIBL__BELL) return;      // a koibl_mpmc's: the caller looks again
+            o->lend = ctx_long;
+            continue;
+        }
+        mask = any ? mask & ~255u : mask & ~all;
+    } while (mask);
+}
+// koibl_yield_on's wait, once it takes a while: at home lendable, the
+// registers saved once. A thief looks for other work between its looks at
+// the word, and drops this for it.
+static KOIBL__COLD void ctx_wait_word(koibl_io *o, const volatile int32_t *word, int32_t seen) {
+    if (o->ctx > 0) { koibl__ctx_lend_word(o, word, seen); return; }
+    const uint32_t me = (uint32_t)(__bsg_y * bsg_tiles_X + __bsg_x);
+    for (uint32_t t = me; *word == seen;) {
+        if (++t >= ctx_steal_on) t = 0;
+        if (t == me ? ctx_own_ready() : ctx_ask(t)) {
+            ctx_back = 0;
+            koibl__coro_switch(&o->sp, ctx_thief_sp);
+            return;
+        }
+    }
+}
+// What follows must run at home.
+static KOIBL__COLD void ctx_go_home(koibl_io *o) {
+    if (o->ctx > 0) return;
+    ctx_back = KOIBL__LANE_CLOSE;                    // a yield there, not lendable
+    koibl__coro_switch(&o->sp, ctx_thief_sp);
+}
+// Every wait of a stage in a context.
+static inline __attribute__((always_inline)) void ctx_wait(koibl_io *o, uint32_t mask) {
+    if (o->share) ctx_wait_shared(o, mask);
+    else KOIBL__CTX_WAIT(mask);
+}
+// koibl__ctx_lend(o, mask): the registers on the stack, in koibl__coro_switch's
+// frame, then the wait. If another tile ran the stage meanwhile (epoch), the
+// registers are now what it left at o->sp, else still here.
+#define KOIBL__CTX_EPOCH "120"           // koibl_io.epoch's offset
+_Static_assert(__builtin_offsetof(koibl_io, epoch) == 120, "KOIBL__CTX_EPOCH");
+_Static_assert(__builtin_offsetof(koibl_io, sp) == 0, "koibl__ctx_lend");
+#define KOIBL__SAVED_REGS \
+        "    sw ra, 0(sp)\n sw s0, 4(sp)\n sw s1, 8(sp)\n sw s2, 12(sp)\n" \
+        "    sw s3, 16(sp)\n sw s4, 20(sp)\n sw s5, 24(sp)\n sw s6, 28(sp)\n" \
+        "    sw s7, 32(sp)\n sw s8, 36(sp)\n sw s9, 40(sp)\n sw s10, 44(sp)\n" \
+        "    sw s11, 48(sp)\n fsw fs0, 52(sp)\n fsw fs1, 56(sp)\n fsw fs2, 60(sp)\n" \
+        "    fsw fs3, 64(sp)\n fsw fs4, 68(sp)\n fsw fs5, 72(sp)\n fsw fs6, 76(sp)\n" \
+        "    fsw fs7, 80(sp)\n fsw fs8, 84(sp)\n fsw fs9, 88(sp)\n fsw fs10, 92(sp)\n" \
+        "    fsw fs11, 96(sp)\n"
+#define KOIBL__LOAD_REGS \
+        "    lw ra, 0(sp)\n lw s0, 4(sp)\n lw s1, 8(sp)\n lw s2, 12(sp)\n" \
+        "    lw s3, 16(sp)\n lw s4, 20(sp)\n lw s5, 24(sp)\n lw s6, 28(sp)\n" \
+        "    lw s7, 32(sp)\n lw s8, 36(sp)\n lw s9, 40(sp)\n lw s10, 44(sp)\n" \
+        "    lw s11, 48(sp)\n flw fs0, 52(sp)\n flw fs1, 56(sp)\n flw fs2, 60(sp)\n" \
+        "    flw fs3, 64(sp)\n flw fs4, 68(sp)\n flw fs5, 72(sp)\n flw fs6, 76(sp)\n" \
+        "    flw fs7, 80(sp)\n flw fs8, 84(sp)\n flw fs9, 88(sp)\n flw fs10, 92(sp)\n" \
+        "    flw fs11, 96(sp)\n"
+__asm__(".pushsection .text.koibl_wk.00,\"ax\",@progbits\n"
+        ".globl koibl__ctx_lend\n.type koibl__ctx_lend, @function\n"
+        "koibl__ctx_lend:\n"
+        "    addi sp, sp, -112\n" KOIBL__SAVED_REGS
+        "    sw sp, 0(a0)\n"
+        "    lw a2, " KOIBL__CTX_EPOCH "(a0)\n"
+        "    fence\n"                           // the hardware lends it only once the tile has no request in
+        "    csrw 0x7d0, a1\n"                  // flight, which a long step after this may never have
+        "    lw a3, " KOIBL__CTX_EPOCH "(a0)\n"
+        "    beq a2, a3, 1f\n"
+        "2:  lw sp, 0(a0)\n" KOIBL__LOAD_REGS
+        "1:  addi sp, sp, 112\n"
+        "    ret\n"
+        ".globl koibl__ctx_lend_word\n"
+        "koibl__ctx_lend_word:\n"               // (o, word, seen): lendable turns until *word != seen
+        "    addi sp, sp, -112\n" KOIBL__SAVED_REGS
+        "    sw sp, 0(a0)\n"
+        "    lw a4, " KOIBL__CTX_EPOCH "(a0)\n"
+        "    li a5, 0x10000\n"
+        "    fence\n"
+        "3:  csrw 0x7d0, a5\n"
+        "    lw a3, " KOIBL__CTX_EPOCH "(a0)\n"
+        "    bne a3, a4, 2b\n"
+        "    lw t0, 0(a1)\n"
+        "    beq t0, a2, 3b\n"
+        "    j 1b\n"
+        ".size koibl__ctx_lend, .-koibl__ctx_lend\n"
+        ".popsection\n");
 // Every stage is done: the workers asleep on their bells look again.
 static KOIBL__COLD void ctx_all_done(void) {
     for (uint32_t t = 0; t < (uint32_t)(bsg_tiles_X * bsg_tiles_Y); t++) lane_kick(lane_peer(t, KOIBL__BELL), 1);
@@ -2704,9 +2900,9 @@ static void KOIBL__CTX(2) ctx_commit(koibl_io *o, int k) {
     }
     koibl_fence();
     lane_kick(x->peer, n);
-    lane_add((uint32_t)(o->ctx + x->ln), 0u - n);
+    ctx_take(o, x->ln, n);
 #ifdef KOIBL_HWCTX_HWM                          // koibl_queue_hwm of a queue on lanes
-    { const int used = (int)(mask + 1u - (lane_count(x->ln) & 0xffffu)); if (used > x->hwm) x->hwm = (int16_t)used; }
+    { const int used = (int)(mask + 1u - (ctx_lane(o, x->ln) & 0xffffu)); if (used > x->hwm) x->hwm = (int16_t)used; }
 #endif
     p = (p + n) & mask;
     x->pos = p;
@@ -2716,6 +2912,14 @@ static void KOIBL__CTX(2) ctx_commit(koibl_io *o, int k) {
 // Before a wait: every output's items are committed, and no koibl_mpmc room is held.
 static void KOIBL__CTX(3) ctx_flush(koibl_io *o) {
     ctx_steps++;
+    if (o->share) {                              // long steps pay for lendable waits
+        const uint32_t now = KOIBL__CSRR(0x7d4);
+        int l = ctx_long + (int)((now - ctx_last) >> KOIBL__LEND_SHIFT);
+        ctx_last = now;
+        if (l > KOIBL__LEND_MAX) l = KOIBL__LEND_MAX;
+        if (o->ctx > 0) o->lend = l;
+        ctx_long = l ? l - 1 : 0;
+    }
 #ifdef KOIBL_DEBUG_HANDLES
     o->gen++;
 #endif
@@ -2723,23 +2927,23 @@ static void KOIBL__CTX(3) ctx_flush(koibl_io *o) {
 }
 static KOIBL__CTX_MQ void ctx_room_mq(koibl_io *o) {
     for (;;) {
-        bell_take();                             // before the test: a later bell ends the wait below
+        bell_take(o);                            // before the test: a later bell ends the wait below
         int k, left = 0;
         // plain loads first: a reservation that fails gives credits back,
         // which rings its own bell too
         for (k = 0; k < o->n_out; k++)
             if ((o->omq >> k & 1) && o->out[k].mpmc.q->credits < o->out[k].h.bound) left = 1;
-        if (left) { KOIBL__CTX_WAIT(1u << KOIBL__BELL); continue; }
+        if (left) { ctx_wait(o, 1u << KOIBL__BELL); continue; }
         for (k = 0; k < o->n_out; k++)
             if ((o->omq >> k & 1) && !ctx_mq_reserve(o, k)) break;
         if (k == o->n_out) return;
         while (k-- > 0) if (o->omq >> k & 1) ctx_mq_commit(o, k);   // count 0: gives it back
-        KOIBL__CTX_WAIT(0);                       // another tile was faster: try again after the others
+        ctx_wait(o, 0);                           // another tile was faster: try again after the others
     }
 }
 // After a wait: every open output has its bound free.
-static inline void ctx_room(koibl_io *o) {
-    if (o->omask) KOIBL__CTX_WAIT(o->omask << 8);
+static void KOIBL__CTX(3b) ctx_room(koibl_io *o) {
+    if (o->omask) ctx_wait(o, o->omask << 8);
     if (o->omq) ctx_room_mq(o);
 }
 
@@ -2747,13 +2951,13 @@ static inline void ctx_room(koibl_io *o) {
 // now. Its count grows by whole commits, so once `left` items are taken the
 // stage is between two commits, and only there may another producer's
 // items come (koibl_emit_n: a record stays together).
-static inline __attribute__((always_inline)) int lane_next(koibl_lane_in *x) {
+static inline __attribute__((always_inline)) int lane_next(const koibl_io *o, koibl_lane_in *x, const int away) {
     uint32_t live = x->live;
     int l = x->cur;
     for (int k = x->n; k > 0; k--) {
         if (++l == x->base + x->n) l = x->base;
         if (!(live >> l & 1u)) continue;
-        const uint32_t c = lane_count(l);
+        const uint32_t c = away ? ctx_lane(o, l) : lane_count(l);
         if (c & 0xffffu) { x->cur = l; return (int)(c & 0xffffu); }
         if (c >> 31) x->live = live &= ~(1u << l);   // closed after its last items
     }
@@ -2769,13 +2973,11 @@ static KOIBL__CTX_MQ int ctx_mq_pop(koibl_io *o, int i, int *out, int max) {
     return n;
 }
 // Up to max items from input i, without waiting.
-int KOIBL__CTX(0) koibl__try_pop(koibl_io *o, int i, int *out, int max) {
-    if (!o->ctx) return koibl__wk_try_pop(o, i, out, max);
-    if (KOIBL_IN_KIND(o->kinds, i) != KOIBL_KIND_LANE) return ctx_mq_pop(o, i, out, max);
+static inline __attribute__((always_inline)) int ctx_lane_pop(koibl_io *o, int i, int *out, int max, const int away) {
     koibl_lane_in *x = &o->in[i].lane;
     int left = x->left;
     if (!left) {
-        left = lane_next(x);
+        left = lane_next(o, x, away);
         if (!left) return 0;
     }
     const int n = left < max ? left : max;
@@ -2793,9 +2995,17 @@ int KOIBL__CTX(0) koibl__try_pop(koibl_io *o, int i, int *out, int max) {
     for (; j < n; j++) { out[j] = ring[p]; p = (p + 1u) & mask; }
     s->pos = p;
     __asm__ __volatile__("" ::: "memory");        // the values are here before their room goes back
-    lane_add((uint32_t)(o->ctx + x->cur), 0u - (uint32_t)n);
+    if (away) ctx_take(o, x->cur, (uint32_t)n);
+    else lane_add((uint32_t)(o->ctx + x->cur), 0u - (uint32_t)n);
     lane_kick(s->peer, (uint32_t)n);
     return n;
+}
+static KOIBL__COLD int ctx_pop_away(koibl_io *o, int i, int *out, int max) { return ctx_lane_pop(o, i, out, max, 1); }
+int KOIBL__CTX(0) koibl__try_pop(koibl_io *o, int i, int *out, int max) {
+    if (!o->ctx) return koibl__wk_try_pop(o, i, out, max);
+    if (KOIBL_IN_KIND(o->kinds, i) != KOIBL_KIND_LANE) return ctx_mq_pop(o, i, out, max);
+    if (o->ctx < 0) return ctx_pop_away(o, i, out, max);
+    return ctx_lane_pop(o, i, out, max, 0);
 }
 // Input i was empty: may it still get items (0: it is closed and drained)?
 // Then *m gets the lanes that tell. A koibl_mpmc: as closed_pop, 2 while a
@@ -2812,12 +3022,12 @@ static KOIBL__CTX_MQ int ctx_mq_pop_wait(koibl_io *o, int i, int *out, int max) 
     int n;
     ctx_flush(o);
     for (;;) {
-        bell_take();
+        bell_take(o);
         const int open = ctx_mq_open(o, i);       // open before ready
         uint32_t m = 0;
         n = ctx_mq_pop(o, i, out, max);
         if (n || !ctx_more(o, i, open, &m)) break;
-        if (m) KOIBL__CTX_WAIT(m | o->omask << 8);
+        if (m) ctx_wait(o, m | o->omask << 8);
     }
     ctx_room(o);
     return n;
@@ -2829,7 +3039,7 @@ int KOIBL__CTX(1) koibl__pop_wait(koibl_io *o, int i, int *out, int max) {
     ctx_flush(o);
     int n;
     do {
-        KOIBL__CTX_WAIT(o->in[i].lane.live | o->omask << 8);
+        ctx_wait(o, o->in[i].lane.live | o->omask << 8);
         n = koibl__try_pop(o, i, out, max);
     } while (!n && o->in[i].lane.live);
     if (o->omq) ctx_room(o);
@@ -2839,7 +3049,7 @@ int KOIBL__CTX(7) koibl_pop_any(koibl_io *o, int *in, int *out, int max) {
     if (!o->ctx) return koibl__wk_pop_any(o, in, out, max);
     int flushed = 0, n = 0;
     for (;;) {
-        bell_take();
+        bell_take(o);
         uint32_t m = 0;
         int more = 0;
         for (int i = 0; i < o->n_in; i++) {
@@ -2850,7 +3060,7 @@ int KOIBL__CTX(7) koibl_pop_any(koibl_io *o, int *in, int *out, int max) {
         }
         if (n || !more) break;
         if (!flushed) { ctx_flush(o); flushed = 1; }
-        if (m) KOIBL__CTX_WAIT(m | o->omask << 8);
+        if (m) ctx_wait(o, m | o->omask << 8);
     }
     if (flushed) ctx_room(o);
     return n;
@@ -2872,7 +3082,8 @@ void KOIBL__CTX(4) koibl__emit_wait(koibl_io *o, int k, int n) {
     o->gen++;
 #endif
     if (KOIBL_OUT_KIND(o->kinds, k) == KOIBL_KIND_LANE) {
-        if ((int)(lane_count(o->out[k].lane.ln) & 0xffffu) >= o->out[k].h.bound) return;
+        const int l = o->out[k].lane.ln;
+        if ((int)((o->ctx > 0 ? lane_count(l) : ctx_lane(o, l)) & 0xffffu) >= o->out[k].h.bound) return;
     } else if (ctx_mq_reserve(o, k)) return;
     ctx_flush(o);
     ctx_room(o);
@@ -2881,12 +3092,15 @@ void KOIBL__CTX(6) koibl_yield(void) {
     if (running) { koibl__wk_yield(); return; }
     koibl_io *o = koibl__ctx_io[koibl__self()];
     ctx_flush(o);
-    KOIBL__CTX_WAIT(0);                           // once a round of the ready contexts
+    ctx_wait(o, 0);                               // once a round of the ready contexts
     ctx_room(o);
 }
 static KOIBL__COLD void ctx_yield_on(koibl_io *o, const volatile int32_t *word, int32_t seen) {
     ctx_flush(o);
-    while (*word == seen) KOIBL__CTX_WAIT(0);
+    for (int k = 0; *word == seen; k++) {
+        if (o->share && k >= 4) ctx_wait_word(o, word, seen);
+        else KOIBL__CTX_WAIT(0);
+    }
     ctx_room(o);
 }
 
@@ -2931,6 +3145,7 @@ static KOIBL__COLD __attribute__((used)) void ctx_main(koibl_io *o) {
     ctx_room(o);
     ((void (*)(void *, koibl_io *))(uintptr_t)c->fn)(state, o);
     ctx_flush(o);
+    ctx_go_home(o);
     koibl_fence();
     for (int k = 0; k < o->n_out; k++)
         if (!(o->closed >> k & 1)) ctx_close_out(o, k);
@@ -2959,10 +3174,13 @@ static void lane_open(uint32_t id, uint32_t thr, int input) { KOIBL__CSRW(0x7c8,
 _Static_assert(__builtin_offsetof(koibl_io, out) == KOIBL__CTX_IO_BASE, "KOIBL__CTX_IO_BASE");
 _Static_assert(sizeof ((koibl_io *)0)->out[0] == KOIBL__CTX_OUT_BYTES, "KOIBL__CTX_OUT_BYTES");
 _Static_assert(sizeof(koibl_lane_sub) == KOIBL__CTX_SUB_BYTES, "KOIBL__CTX_SUB_BYTES");
-KOIBL__COLD void koibl__ctx_build(koibl_rt_graph *g, const koibl_ctx_home *homes) {
+KOIBL__COLD void koibl__ctx_build(koibl_rt_graph *g, const koibl_ctx_home *homes, uint32_t steal) {
     const uint32_t me = (uint32_t)(__bsg_y * bsg_tiles_X + __bsg_x);
     ctx_g = g;
     ctx_steps = 0;
+    ctx_steal_on = steal;
+    ctx_long = KOIBL__LEND_FIRST;
+    ctx_next = 0;
     __asm__("mv %0, tp" : "=r"(ctx_tp));
     for (int c = 1; c < 8; c++) koibl__ctx_io[c] = 0;
     koibl__ctx_io[0] = &io;
@@ -2983,6 +3201,11 @@ KOIBL__COLD void koibl__ctx_build(koibl_rt_graph *g, const koibl_ctx_home *homes
         o->ctx = (int)id;
         o->j = j;
         o->coro = 1;
+        if (h->share) {                                    // o->lend: its first flush sets it
+            const uint32_t org = (uint32_t)__bsg_grp_org_x | (uint32_t)__bsg_grp_org_y << 6;
+            KOIBL__CSRW(0x7d8, (h->share + (org | org << 12)) | (home & 7u) << 24 | 1u << 31);
+            o->share = (int)h->bytes;
+        } else KOIBL__CSRW(0x7d8, (home & 7u) << 24);
         uint32_t lanes = 0;                                // ports on lanes: input k bit k, output k bit 8 + k
         for (int l = 0; l < (int)h->n_lanes; l++) {
             const uint32_t p = h->lane[l].port;
@@ -3039,12 +3262,118 @@ static KOIBL__COLD void ctx_spawn_all(void) {
     for (uint32_t c = 1; c < 8; c++)
         if (koibl__ctx_io[c]) KOIBL__CSRW(0x7d2, ((uint32_t)(uintptr_t)koibl__ctx_entry & 0xffffffu) | c << 24);
 }
-// The worker's loop on a tile that has only contexts to run: asleep until every stage is done.
-static KOIBL__COLD void ctx_sleep(koibl_rt_graph *g) {
+// Context 0 runs the stage in context c of the tile at home (its memory's
+// address here) until it waits, and gives it back: the steal was granted.
+static KOIBL__COLD void ctx_words(volatile int *to, const volatile int *from, uint32_t n) {
+    uint32_t w = 0;
+    for (; w + 4u <= n; w += 4u) {               // four loads in flight
+        const int v0 = from[w], v1 = from[w + 1], v2 = from[w + 2], v3 = from[w + 3];
+        to[w] = v0; to[w + 1] = v1; to[w + 2] = v2; to[w + 3] = v3;
+    }
+    for (; w < n; w++) to[w] = from[w];
+}
+static uint32_t ctx_from(uint32_t home, uint32_t peer) { return peer < 64u ? home + KOIBL__LANE_EPA + 4u * peer : peer; }
+static KOIBL__COLD void ctx_run_away(uint32_t home, uint32_t c) {
+    koibl_io *const o = *(koibl_io *volatile *)(uintptr_t)(home + (uint32_t)(uintptr_t)&koibl__ctx_io[c]);
+    void *const state = *(void *volatile *)(uintptr_t)(home + (uint32_t)(uintptr_t)&koibl__ctx_state[c]);
+    volatile int *const there = (volatile int *)(uintptr_t)(home + (uint32_t)(uintptr_t)o);
+    ctx_words((int *)o, there, (uint32_t)there[__builtin_offsetof(koibl_io, share) / 4] / 4u);
+    // what is local to the home, seen from here
+    volatile int *ring[KOIBL_MAX_IO];
+    for (int i = 0; i < o->n_in; i++)
+        if (KOIBL_IN_KIND(o->kinds, i) == KOIBL_KIND_LANE)
+            for (int k = 0; k < o->in[i].lane.n; k++) {
+                koibl_lane_sub *s = &o->in[i].lane.sub[k];
+                if ((uint32_t)(uintptr_t)s->ring < 0x1000u) s->ring = (volatile int *)(uintptr_t)(home + (uint32_t)(uintptr_t)s->ring);
+                s->peer = ctx_from(home, s->peer);
+            }
+    for (int k = 0; k < o->n_out; k++)
+        if (KOIBL_OUT_KIND(o->kinds, k) == KOIBL_KIND_LANE) {
+            koibl_lane_out *x = &o->out[k].lane;
+            ring[k] = x->ring;
+            if ((uint32_t)(uintptr_t)x->ring < 0x1000u) {
+                x->ring = (volatile int *)(uintptr_t)(home + (uint32_t)(uintptr_t)x->ring);
+                if (x->h.buf != x->pool) x->h.buf = (int *)(uintptr_t)(home + (uint32_t)(uintptr_t)x->h.buf);
+            }
+            x->peer = ctx_from(home, x->peer);
+        }
+    o->away = home + KOIBL__LANE_EPA + 4u * (uint32_t)o->ctx;
+    o->ctx = -o->ctx;
+    o->lend = 1;
+    koibl__ctx_io[0] = o;
+    koibl__ctx_state[0] = state;
+    ctx_last = KOIBL__CSRR(0x7d4);
+    koibl__coro_switch(&ctx_thief_sp, o->sp);
+    koibl__ctx_io[0] = &io;
+    // back: what a step changes
+    o->ctx = -o->ctx;
+    o->epoch++;
+    ctx_words(there, (int *)o, KOIBL__CTX_IO_BASE / 4u);
+    koibl_io *const h = (koibl_io *)(uintptr_t)there;
+    for (int i = 0; i < o->n_in; i++)
+        if (KOIBL_IN_KIND(o->kinds, i) == KOIBL_KIND_LANE)
+            for (int k = 0; k < o->in[i].lane.n; k++) {
+                const koibl_lane_sub *s = &o->in[i].lane.sub[k];
+                ((koibl_lane_sub *)(uintptr_t)(home + (uint32_t)(uintptr_t)s))->pos = s->pos;
+            }
+    for (int k = 0; k < o->n_out; k++) {
+        if (KOIBL_OUT_KIND(o->kinds, k) == KOIBL_KIND_LANE) {
+            koibl_lane_out *x = &o->out[k].lane;
+            if (x->h.buf != x->pool) x->h.buf = (int *)ring[k] + (x->h.buf - (int *)x->ring);
+            h->out[k].lane.h = x->h;
+            h->out[k].lane.pos = x->pos;
+            h->out[k].lane.hwm = x->hwm;
+        } else ctx_words((volatile int *)&h->out[k], (int *)&o->out[k], KOIBL__CTX_OUT_BYTES / 4u);
+    }
+    koibl_fence();
+    *(volatile uint32_t *)(uintptr_t)(home + KOIBL__STEAL_EPA + 32u + 4u * c) = ctx_back;
+}
+// The worker's loop on a tile that has only contexts to run: asleep until
+// every stage is done, or, where stages may run on other tiles, looking for
+// one whenever this tile has had nothing to run for a while.
+// Has tile t a stage for context 0 to run? Then it is lent, to ctx_next.
+static KOIBL__COLD int ctx_ask(uint32_t t) {
+    const uint32_t home = (uint32_t)bsg_remote_ptr(t % (uint32_t)bsg_tiles_X, t / (uint32_t)bsg_tiles_X, 0);
+    const uint32_t got = *(volatile uint32_t *)(uintptr_t)(home + KOIBL__STEAL_EPA);
+    KOIBL__ST(0);
+    if (!(got >> 31)) return 0;
+    int fixed = 0;
+    for (uint32_t c = 1; c < 8; c++)
+        if (koibl__ctx_io[c] && koibl__ctx_io[c]->fixed) { fixed = 1; lane_add(c << 3 | KOIBL__BELL, 1); }
+    if (fixed) {                                 // not yet: back as it was
+        if (ctx_long < 8) ctx_long = 8;
+        *(volatile uint32_t *)(uintptr_t)(home + KOIBL__STEAL_EPA + 4u * (got & 7u)) = 0;
+        return 0;
+    }
+    ctx_next = home;
+    ctx_next_c = got & 7u;
+    return 1;
+}
+static KOIBL__COLD void ctx_sleep(koibl_rt_graph *g, uint32_t tiles) {
+    uint32_t idle = 64, t = (uint32_t)(__bsg_y * bsg_tiles_X + __bsg_x);
+    const uint32_t me = t;
     for (;;) {
-        bell_take();
+        const uint32_t b = KOIBL__CSRR(0x7c7) & 0xffffu;
+        if (b) KOIBL__CSRW(0x7c7, b);
         if (ctl[0] >= g->n) return;
-        KOIBL__CTX_WAIT(1u << KOIBL__BELL);
+        if (!ctx_steal_on) { KOIBL__CTX_WAIT(1u << KOIBL__BELL); continue; }
+        do {
+            KOIBL__CTX_WAIT(1u << 17 | (idle >> 2) << 18);
+            for (uint32_t k = 1; k < tiles; k++) {
+                if (++t >= tiles) t = 0;
+                if (t == me) continue;
+                if (!ctx_ask(t)) continue;
+                while (ctx_next) {
+                    const uint32_t home = ctx_next;
+                    ctx_next = 0;
+                    KOIBL__ST(1);
+                    ctx_run_away(home, ctx_next_c);
+                }
+                idle = 32;
+                break;
+            }
+            idle = idle < 512u ? 2u * idle : 1020u;
+        } while (!(KOIBL__CSRR(0x7c7) & 0xffffu));
     }
 }
 #endif /* KOIBL_HWCTX */
@@ -3063,7 +3392,13 @@ int KOIBL__HOT(04) koibl_worker(koibl_rt_graph *g) {
     uint32_t round = 0;
 #ifdef KOIBL_HWCTX
     ctx_spawn_all();
-    if (!mine_any) { ctx_sleep(g); return ctx_steps; }
+    if (!mine_any) {
+        ctx_sleep(g, ctx_steal_on);
+#ifdef KOIBL_READY_STATS                         // here rounds: asks of other tiles; claims: steals; empty: waits of stolen stages
+        for (int k = 0; k < 5; k++) { koibl_amoadd(ctl + 8 * nw + k, (int)st_n[k]); st_n[k] = 0; }
+#endif
+        return ctx_steps;
+    }
 #endif
 #ifdef KOIBL_HWSCHED
     // the unit takes a stage (claimed in its home's ready word, marked in
@@ -3832,7 +4167,7 @@ int koibl_kernel(uint32_t desc_eva) {
     if (run) {
         g = (koibl_rt_graph){ d->n_stages, (koibl_rt_stage *)d->rt_stages,
                               (volatile int *)d->done_count, d->bulk KOIBL__RT_ERROR(&d->error) };
-        koibl__ctx_build(&g, (const koibl_ctx_home *)(uintptr_t)d->ctx_homes);
+        koibl__ctx_build(&g, (const koibl_ctx_home *)(uintptr_t)d->ctx_homes, d->ctx_steal);
         for (int c = 1; c < 8; c++) if (koibl__ctx_io[c]) guard = (volatile uint32_t *)(uintptr_t)KOIBL__CTX_MEM_HI;
         if (guard) *guard = 0x5afeu;
     }
@@ -7368,6 +7703,17 @@ static uint32_t hctx_alloc(hctx_tile *t, int bridged, uint32_t bytes) {
     if (t->top + bytes <= KOIBL__CTX_MEM_HI) { t->top += bytes; return t->top - bytes; }
     return 0;
 }
+// A context's memory: below KOIBL__CTX_MEM_HI while there is room, else in the arena.
+static uint32_t hctx_io(hctx_tile *t, int bridged, uint32_t bytes) {
+    if (t->top + bytes <= KOIBL__CTX_MEM_HI) { t->top += bytes; return t->top - bytes; }
+    return hctx_alloc(t, bridged, bytes);
+}
+static int hctx_fits(const hctx_tile *t, int bridged, uint32_t bytes) { hctx_tile u = *t; return hctx_io(&u, bridged, bytes) != 0; }
+static uint32_t hctx_bytes(const koibl_stage *s, const int *np) {   // a stage's context's memory
+    uint32_t subs = 0;
+    for (int k = 0; k < s->n_in; k++) { const int n = np[s->in[k]->idx]; subs += n < KOIBL__BELL ? (uint32_t)n : KOIBL__BELL; }
+    return KOIBL__CTX_IO_BYTES(s->n_out) + subs * KOIBL__CTX_SUB_BYTES;
+}
 static uint32_t hctx_peer(int c0, int home0, int c, int home, int lane) {   // that lane, seen from home0 in cell c0
     const uint32_t id = (uint32_t)(home & 7) << 3 | (uint32_t)lane;
     if (c == c0 && home >> 3 == home0 >> 3) return id;
@@ -7409,6 +7755,16 @@ static void hctx_plan(koibl_graph *g, const int *order, koibl_run_opts opts, con
         hctx_tile mem[MAX_CELLS][KOIBL__CTX_TILES];
         int cnt[MAX_CELLS][KOIBL__CTX_TILES], next[MAX_CELLS] = { 0 };
         memset(cnt, 0, sizeof cnt);
+        // Stages may run on other tiles than their homes if the cell has more
+        // of them than tiles, and each one's memory gets a place that no
+        // other of the cell's has, on any tile.
+        uint32_t need[MAX_CELLS] = { 0 };
+        int homes[MAX_CELLS] = { 0 }, steal[MAX_CELLS];
+        for (int i = 0; i < ns; i++) if (!ban[i]) { homes[g->stages[i]->cell]++; need[g->stages[i]->cell] += hctx_bytes(g->stages[i], np); }
+        for (int c = 0; c < MAX_CELLS; c++)
+            // (with room left for rings: a quarter of the arena)
+            steal[c] = T > 1 && homes[c] > T && !getenv("KOIBL_HWCTX_NOSTEAL") &&
+                       need[c] <= KOIBL__CTX_MEM_HI - ((ctx_dmem_end + 15u) & ~15u) + (bridged[c] ? 0u : KOIBL_BRIDGE_BYTES * 3u / 4u);
         for (int c = 0; c < MAX_CELLS; c++)
             for (int t = 0; t < (int)KOIBL__CTX_TILES; t++) mem[c][t] = (hctx_tile){ (ctx_dmem_end + 15u) & ~15u, 0 };
         memset(lane_q, 0, (size_t)nq);
@@ -7419,25 +7775,30 @@ static void hctx_plan(koibl_graph *g, const int *order, koibl_run_opts opts, con
             memset(p, 0, sizeof *p);
             p->home = -1;
             if (ban[i]) continue;
-            uint32_t subs = 0;
-            for (int k = 0; k < s->n_in; k++) { const int n = np[s->in[k]->idx]; subs += n < KOIBL__BELL ? (uint32_t)n : KOIBL__BELL; }
-            const uint32_t io = KOIBL__CTX_IO_BYTES(s->n_out), bytes = io + subs * KOIBL__CTX_SUB_BYTES;
+            const uint32_t io = KOIBL__CTX_IO_BYTES(s->n_out), bytes = hctx_bytes(s, np);
             const int c = s->cell;
             int best = -1;
             for (int k = 0; k < T; k++) {
                 const int t = (next[c] + k) % T, x = t % hb_tgx, y = t / hb_tgx;
                 if (s->tiles.w > 0 && !(x >= s->tiles.x && x < s->tiles.x + s->tiles.w && y >= s->tiles.y && y < s->tiles.y + s->tiles.h)) continue;
-                if (cnt[c][t] == 7 || mem[c][t].top + bytes > KOIBL__CTX_MEM_HI) continue;
+                if (cnt[c][t] == 7 || !hctx_fits(&mem[c][t], bridged[c], bytes)) continue;
                 if (best < 0 || cnt[c][t] < cnt[c][best]) best = t;
             }
             if (best < 0) continue;
-            p->h.mem = mem[c][best].top;
+            for (int t = 0; t < (int)KOIBL__CTX_TILES; t++)      // steal: all tiles give the same address
+                if (t == best || steal[c]) { const uint32_t a = hctx_io(&mem[c][t], bridged[c], bytes); if (t == best) p->h.mem = a; }
             p->h.bytes = bytes;
             p->sub = p->h.mem + io;
-            mem[c][best].top += bytes;
             p->home = best << 3 | ++cnt[c][best];
             p->nl = s->n_in + s->n_out;
             next[c] = (best + 1) % T;
+        }
+        for (int i = 0; i < ns; i++) {                     // who may be lent: all, for a stage alone on its tile shares it with those the tile takes
+            const koibl_stage *s = g->stages[i];
+            hctx *p = &hp[i];
+            if (p->home < 0 || !steal[s->cell]) continue;
+            const koibl_rect q = s->tiles.w > 0 ? s->tiles : (koibl_rect){ 0, 0, hb_tgx, hb_tgy };
+            p->h.share = (uint32_t)q.x | (uint32_t)q.y << 6 | (uint32_t)(q.x + q.w - 1) << 12 | (uint32_t)(q.y + q.h - 1) << 18 | 1u << 31;
         }
         for (int pass = 0; pass < 2; pass++)               // queues between cells first: they need tile memory
             for (int q = 0; q < nq; q++) {
@@ -7536,6 +7897,47 @@ static void hctx_plan(koibl_graph *g, const int *order, koibl_run_opts opts, con
         }
     }
     free(ban); free(np); free(nc);
+}
+#endif
+
+#ifdef KOIBL_HWCTX
+// KOIBL_HWCTX_DUMP=SECONDS: a run that takes longer (a hang) prints each
+// context's koibl_io and lanes, and ends the program.
+#include <signal.h>
+#include <unistd.h>
+static struct { int n; struct { int idx, cell, home; uint32_t mem, bytes; const char *name; } s[64]; } hctx_dbg;
+static uint32_t hctx_peek(int c, int tile, uint32_t local) {
+    int gx, gy;
+    tile_xy(c, tile, &gx, &gy);
+    const hb_mc_npa_t a = global_npa(global_addr(gx, gy, local));
+    uint32_t v = 0;
+    hb_check(hb_mc_manycore_read32(dev.mc, &a, &v), "read32");
+    return v;
+}
+static void hctx_dump(int sig) {
+    (void)sig;
+    for (int i = 0; i < hctx_dbg.n; i++) {
+        const int c = hctx_dbg.s[i].cell, t = hctx_dbg.s[i].home >> 3, x = hctx_dbg.s[i].home & 7;
+        printf("koibl ctx dump: stage %d %s cell %d tile %d context %d\n   io:", hctx_dbg.s[i].idx, hctx_dbg.s[i].name, c, t, x);
+        for (uint32_t w = 0; w < hctx_dbg.s[i].bytes / 4u; w++) printf(" %x", hctx_peek(c, t, hctx_dbg.s[i].mem + 4u * w));
+        printf("\n   lanes:");
+        for (uint32_t l = 0; l < 8; l++) printf(" %x", hctx_peek(c, t, KOIBL__LANE_EPA + 4u * (8u * (uint32_t)x + l)));
+        printf("\n");
+    }
+    fflush(stdout);
+    _exit(3);
+}
+static void hctx_dump_after(unsigned seconds, koibl_graph *g, const int *order, const hctx *hp) {
+    hctx_dbg.n = 0;
+    for (int oi = 0; oi < g->n_stages && hctx_dbg.n < 64; oi++) {
+        const int i = order[oi];
+        if (hp[i].home < 0) continue;
+        hctx_dbg.s[hctx_dbg.n].idx = i; hctx_dbg.s[hctx_dbg.n].cell = g->stages[i]->cell; hctx_dbg.s[hctx_dbg.n].home = hp[i].home;
+        hctx_dbg.s[hctx_dbg.n].mem = hp[i].h.mem; hctx_dbg.s[hctx_dbg.n].bytes = hp[i].h.bytes;
+        hctx_dbg.s[hctx_dbg.n++].name = koibl__stage_name(g->stages[i]);
+    }
+    signal(SIGALRM, hctx_dump);
+    alarm(seconds);
 }
 #endif
 
@@ -7840,6 +8242,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
                 const hctx *p = &hp[vs[c][i].src->idx];
                 if (p->home < 0) continue;
                 hv[i] = p->h;
+                if (p->h.share) dc->ctx_steal = (uint32_t)(opts.workers < (int)KOIBL__CTX_TILES ? opts.workers : (int)KOIBL__CTX_TILES);
                 for (int l = 0; l < (int)p->h.n_lanes; l++)
                     if (p->slots[l]) hv[i].lane[l].ring += vq[p->slots[l] - 1].eva + KOIBL_MPMC_HEADER_BYTES;
             }
@@ -7881,7 +8284,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
             const hctx *p = &hp[order[oi]];
             printf("koibl ctx: stage %d %s cell %d", s->idx, koibl__stage_name(s), s->cell);
             if (p->home < 0) { printf(": worker\n"); continue; }
-            printf(": tile %d context %d, %u lanes,", p->home >> 3, p->home & 7, p->h.n_lanes);
+            printf(": tile %d context %d%s at %x+%u, %u lanes,", p->home >> 3, p->home & 7, p->h.share ? " (lent)" : "", p->h.mem, p->h.bytes, p->h.n_lanes);
             for (int k = 0; k < s->n_in + s->n_out; k++) {
                 const koibl_queue *q = k < s->n_in ? s->in[k] : s->out[k - s->n_in];
                 printf(" %s%d%s", k < s->n_in ? "in q" : "out q", q->idx, lane_q[q->idx] ? "" : " (DRAM)");
@@ -7889,6 +8292,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
             printf("\n");
         }
     }
+    if (getenv("KOIBL_HWCTX_DUMP")) hctx_dump_after((unsigned)atoi(getenv("KOIBL_HWCTX_DUMP")), g, order, hp);
     free(hp); free(lane_q);
 #endif
     return st;
