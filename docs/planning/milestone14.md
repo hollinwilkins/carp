@@ -1,4 +1,4 @@
-# Milestone 14: ready masks in DRAM, no stage table in tile memory
+# Milestone 14: stage protos, and ready masks in DRAM in place of the tiles' stage table
 
 Status: **planned** (2026-12-30). Everything below is *from Claude* unless marked otherwise. *From user:* Claude makes the milestones' decisions and reports them at the end. Labels are explained in [overview.md](overview.md).
 
@@ -13,89 +13,167 @@ Status: **planned** (2026-12-30). Everything below is *from Claude* unless marke
 
 ## 1. Goal
 
-*From user* (2026-12-30), on the worker's stage cache (`local_stage ls[12]`, 1,200 of the 4,096 bytes of DMEM on every tile, bringup.md B40): "This is really expensive to store this in each tile." "I think we need to get rid of the table from tile memory entirely. What about an array of ready-to-run stages in DRAM?" "Eventually we will want to pin stage types to tiles. So make it a mask per stage type in each cell."
+*From user* (2026-12-30), on the worker's stage cache (`local_stage ls[12]`, 1,200 of the 4,096 bytes of DMEM on every tile, bringup.md B40): "This is really expensive to store this in each tile." "I think we need to get rid of the table from tile memory entirely. What about an array of ready-to-run stages in DRAM?" "Eventually we will want to pin stage types to tiles. So make it a mask per stage type in each cell." "Make sure to remove the limit on queue slots, as that is not needed."
 
-Today each worker copies every stage's static descriptor into its DMEM once per run, then scans all of them between steps (`koibl_worker`, `has_work`, `has_room`). M14 replaces the scan with **ready masks in DRAM**. A tile takes a ready stage from a mask, loads that one stage's descriptor, runs a step and keeps nothing per stage.
+*From user*, on how stages are placed:
+
+> I think we should redesign scheduling stages on tiles, here is how I propose it should work:
+> - For each graph, define stages as a function + host args. Call this a stage_proto.
+> - Define how many cells high/wide a graph will be.
+> - For each stage_proto, use a cell mask to define where that stage can run.
+> - For each tile, allow an additional, optional mask to define where a stage_proto can run. Defaults to all tiles in the cell.
+> - Use the combination to determine where stages can run
+
+And on the questions that raised:
+
+> 1. It means A [one or more instances in every cell of the mask]. Per cell, allow configuring how many instances of the stage can run. Default to max number of tiles in a cell.
+> 2. Sure, I was imagining this would still be one argument on the device side, that just gets the initial state from the host, but is copied per instance. We need a way to get a stage instance's cell index, instance index within a cell, and global index. Maybe these are function calls, or additional arguments to a stage. I prefer function calls or macros.
+> 3. When you bind a queue between two stage_protos across cells, you need to define which two cells are involved. So you can never have consumers spanning multiple cells.
+> 4. Sure [koibl_run refuses a placement where a proto can't run]
+> 5. Rectangles, no bitmasks
+
+Today each stage is made one at a time (`koibl_stage_new`, `koibl_place` for its cell), and each worker copies every stage's static descriptor into its DMEM once per run, then scans all of them between steps (`koibl_worker`, `has_work`, `has_room`). M14 makes two changes:
+- **Stage protos.** A graph has a grid of cells. A stage_proto is a function plus its initial state, with a rectangle of cells and a rectangle of tiles where it runs, and a number of instances per cell.
+- **Ready masks in DRAM.** One mask per proto in each cell replaces the scan. A tile takes a ready instance from a mask its tile rectangle allows, loads that one instance's descriptor, runs a step and keeps nothing per stage.
 
 Done when:
-1. No per-stage table is left in tile memory: DMEM holds only the running stage's context.
-2. The 12-stage limit per cell (`KOIBL_WORKER_MAX_STAGES`) is gone.
-3. **There is no limit on queue slots** (*from user*: "Make sure to remove the limit on queue slots, as that is not needed"). `KOIBL_MAX_QUEUES` goes: the host sizes the descriptor's queue array, its own graph and its layout arrays for the graph it has, and the bridges' added queues (bringup.md B40: 3 per bridged queue with the spill) never fail a run. The stage descriptors are sized the same way, so `KOIBL_MAX_STAGES` goes too.
-4. kvg D4 F4 runs across the two cells of manycore2c, the config B40 couldn't run.
-5. Every program passes on x86 (with random interleavings) and on manycore2c. Cycles are reported against the scan (M13/B40), so wins and losses are known.
-6. A later phase pins stage types to tiles, with stealing.
+1. Programs build graphs from stage protos on a grid of cells, with cell and tile rectangles and instance counts. A stage finds its indexes through macros.
+2. No per-stage table is left in tile memory: DMEM holds only the running stage's context.
+3. The 12-stage limit per cell (`KOIBL_WORKER_MAX_STAGES`) is gone.
+4. There is no limit on queue slots. `KOIBL_MAX_QUEUES` goes: the host sizes the descriptor's queue array, its own graph and its layout arrays for the graph it has, so the bridges' added queues (bringup.md B40: 3 per bridged queue with the spill) never fail a run. The stage descriptors are sized the same way, so `KOIBL_MAX_STAGES` goes too.
+5. kvg, written with protos, runs D4 F4 across the two cells of manycore2c, the config B40 couldn't run.
+6. Every program passes on x86 (with random interleavings) and on manycore2c. Cycles are reported against the scan (M13/B40), so wins and losses are known.
 
 ## 2. Decisions this milestone starts from
 
-- **Masks, not a FIFO of stage numbers.** This is the user's "array of ready-to-run stages", stored as bits:
+From the user (§1):
+- **A stage_proto is a function plus host args.** On the device it is still one argument, the stage's state. The host gives the initial state once, and koibl copies it for each instance.
+- **A graph has a grid of cells**, so many wide and so many high. Rectangles refer to that grid, not to the machine, and the graph's grid must fit the machine's cells.
+- **A cell rectangle per proto.** The proto has instances in every cell of the rectangle.
+- **Instances per cell are configurable.** The default is the number of tiles in a cell.
+- **A tile rectangle per proto**, optional, in tile coordinates within a cell. It limits which tiles may run the proto's instances. The default is the whole cell.
+- **Indexes through macros or function calls:** the instance's cell, its index within the cell and its global index.
+- **A queue binds two protos in two named cells**, the producer cell and the consumer cell, which may be the same. A queue's consumers are never in more than one cell.
+- **`koibl_run` refuses a placement that can't run** (§4, validation).
+- **Rectangles, not bitmasks**, for cells and tiles.
+- **No limit on queue slots.**
+
+From Claude:
+- **Ready masks, not a FIFO of stage numbers.** This is the user's "array of ready-to-run stages", stored as bits:
   - Setting a bit that is already set does nothing, so several producers waking one consumer need no "already queued" flag.
   - Find-first-set gives priority. Today's scan order is downstream first, which drains queues before they fill and keeps bounded queues small. A FIFO would lose that.
-  - One `amoand` both takes and claims a stage (below).
-- **One mask per stage type in each cell** (*from user*). A stage type is a step function, and the host's bridge kinds (send, recv, drain) are types too. Bit *i* of type *t*'s mask in cell *c* is the *i*-th instance of *t* placed in *c*. Types are numbered downstream first, and instances in creation order.
-- **The bit is the claim.** A stage whose bit is clear is either not runnable or running, so no second tile can take it. A wake-up that arrives while it runs sets the bit again, and the stage runs once more after the current step, possibly finding nothing to do. This replaces the `claim` word and its `amoswap`.
-- **The scan stays as the default until the A/B (P3) says otherwise.** The masks are built behind `-DKOIBL_READY`.
+  - One `amoand` both takes and claims an instance (§4).
+- **One mask per proto in each cell** (*from user*: "a mask per stage type in each cell"). Bit *i* of proto *p*'s mask in cell *c* is *p*'s instance *i* in *c*. Protos are numbered downstream first. The host's bridge kinds (send, recv, drain) are protos too, with one instance in their cell.
+- **The tile rectangle is a hard limit:** a tile never runs a proto outside it. That is the pinning the first plan had as a later phase, now given by the program. There is no stealing outside the rectangle.
+- **The bit is the claim.** An instance whose bit is clear is either not runnable or running, so no second tile can take it. A wake-up that arrives while it runs sets the bit again, and the instance runs once more after the current step, possibly finding nothing to do. This replaces the `claim` word and its `amoswap`.
+- **The old API stays as a wrapper.** `koibl_stage_new` makes a proto with one instance, and `koibl_place(s, c)` sets its cell rectangle to the one cell `c`. Queues between such stages bind those cells. Every current test runs unchanged.
+- **The scan stays the default until the A/B (P4) says otherwise.** The masks are built behind `-DKOIBL_READY`.
 
 ## 3. Phases
 
 | Phase | What | Gate |
 |---|---|---|
-| P0 | No queue-slot limit: `koibl_desc` points to a queue array the host allocates in DRAM at the graph's size; the host's graph, layout and bridge arrays grow as needed (x86 runtime too). Independent of the masks, so it goes first | The x86 suite and the board set pass; kvg D3 F3 across cells with the spill on (B40: 36 > 32) |
-| P1 | The protocol on the x86 runtime (`koibl_run` on threads): masks per type per cell, wake-ups, the bit as the claim. The deadlock watchdog and random interleavings run over it. | The x86 suite passes, with every test also under random interleavings |
-| P2 | The tile runtime, behind `-DKOIBL_READY`: the mask block in DRAM, take and fetch, wake on commit, pop, close and yield. The host lays out the masks and the per-type descriptor arrays. | The board set passes on manycore2c, one cell and two |
-| P3 | A/B against the scan: switch, g1, yield, prefix-sum, hostq_bench, kvg and kvg2 on one cell and two, with the hot runtime's order pinned (`KOIBL__HOT`). DMEM freed. | The numbers decide whether masks become the default (§5) |
-| P4 | Masks become the default. `ls[]`, `KOIBL_WORKER_MAX_STAGES` and `KOIBL_MAX_STAGES` go (stage descriptors sized like P0's queues). kvg D4 F4 across cells. | Done-when items 1–4 |
-| P5 | Types pinned to tiles: a tile serves a set of types and steals from the rest only after its own masks stay empty. The host or `koibl_place` chooses the sets. | Measured against P4. Watch the I-cache: a pinned type keeps its code resident (the 4 KB I-cache, bringup.md B38) |
+| P0 | No queue-slot limit: `koibl_desc` points to a queue array the host allocates in DRAM at the graph's size; the host's graph, layout and bridge arrays grow as needed (x86 runtime too). Independent of the rest, so it goes first | The x86 suite and the board set pass; kvg D3 F3 across cells with the spill on (B40: 36 > 32) |
+| P1 | Stage protos on the host and the x86 runtime: the grid, cell and tile rectangles, instance counts, per-instance copies of the state, the index macros, queue bindings by cell, validation. The old API as wrappers. The scan still schedules: each instance is a stage to it | The x86 suite passes unchanged; new tests for protos (instances, indexes, bindings, refused placements) |
+| P2 | Ready masks on the x86 runtime: one mask per proto per cell, the tile rectangles, wake-ups, the bit as the claim. The deadlock watchdog and random interleavings run over it | The x86 suite passes, every test also under random interleavings |
+| P3 | Ready masks on the tiles, behind `-DKOIBL_READY`: the mask block in DRAM, take and fetch, wake on commit, pop, close and yield, each tile's proto word from the rectangles. The host lays out the masks and the per-proto descriptor arrays | The board set passes on manycore2c, one cell and two |
+| P4 | A/B against the scan: switch, g1, yield, prefix-sum, hostq_bench, kvg and kvg2 on one cell and two, with the hot runtime's order pinned (`KOIBL__HOT`). DMEM freed | The numbers decide whether masks become the default (§5) |
+| P5 | Masks become the default. `ls[]`, `KOIBL_WORKER_MAX_STAGES` and `KOIBL_MAX_STAGES` go. kvg rewritten with protos (draw and fine as two protos, D and F as instance counts). kvg D4 F4 across cells, and a run with tile rectangles that pin draw and fine apart | Done-when items 1–5 |
 | P6 | Docs: bringup, overview, R-notes | — |
 
 ## 4. Design
 
+### The host API (sketch; names settle in P1)
+
+```c
+koibl_graph *g = koibl_graph_new_grid(2, 1);                  // cells wide, high
+draw_t init = { ... };                                        // copied per instance
+koibl_stage_proto *draw = koibl_stage_proto_new(g, kvg_draw, &init, sizeof init);
+koibl_proto_cells(draw, (koibl_rect){ 0, 0, 1, 1 });          // cell rectangle: x, y, w, h
+koibl_proto_tiles(draw, (koibl_rect){ 0, 0, 2, 1 });          // optional; default the whole cell
+koibl_proto_instances(draw, 0, 0, 4);                         // cell (0,0): 4 instances; default: tiles in a cell
+koibl_queue *q = koibl_bind(g, draw, (koibl_cell){ 0, 0 },    // producer proto and cell
+                               fine, (koibl_cell){ 1, 0 }, 256);   // consumer proto and cell, capacity
+```
+
+- **Instances.** Each instance gets its own copy of the initial state, in its cell's DRAM. The host can read an instance's state after the run (`koibl_state_read` with an instance).
+- **The global index** numbers instances cell by cell, in row-major order over the grid, then by index within the cell.
+- **Queues.** A binding's producers are the producer proto's instances in the producer cell, and its consumers the consumer proto's instances in the consumer cell. Any consumer instance in that cell may take any item. The same cell is an ordinary queue. Two cells are a bridge, as today. To partition across cells, a producer has one output per consumer cell.
+
+### On the device
+
+```c
+void kvg_fine(void *state, koibl_io *io) {
+    fine_t *s = state;                  // this instance's copy
+    int c = koibl_cell_index();         // the instance's cell, row-major in the graph's grid
+    int i = koibl_instance_index();     // its index within the cell
+    int g = koibl_global_index();       // its index among all the proto's instances
+    int n = koibl_instance_count();     // the proto's instances in this cell
+    ...
+}
+```
+
+The macros read the running instance's context, which the tile fetched when it took the instance (in `koibl_io`, as `koibl_stage_io()` is found today). There are also `koibl_cell_x()`, `koibl_cell_y()` and `koibl_global_count()`.
+
+### Validation (`koibl_run`)
+
+`koibl_run` refuses a graph when:
+- a proto's cell rectangle leaves the graph's grid, or its tile rectangle leaves the cell, or either is empty;
+- a cell's instance count is below 1;
+- a binding's producer cell is outside the producer proto's cell rectangle, or its consumer cell outside the consumer's;
+- the graph's grid doesn't fit the machine's cells.
+
+A stage must still wait or yield rather than spin. With narrow tile rectangles, fewer tiles share a proto, so a stage that spins starves sooner.
+
 ### Layout in DRAM, per cell
 
-- **The mask block:** one word per type in the cell, in priority order, aligned to the vcache's 32-byte lines (8 types per line). More than 32 instances of a type in a cell take further words.
-- **Per type:** the descriptor array for its instances, indexed by bit number. Each descriptor holds the static fields the cache holds today (step, state, ports, bounds, capacities, batch, kinds) and the flags that change (done, pending), in one 128-byte block so a fetch is one round trip of pipelined loads.
+- **The mask block:** one word per proto in the cell, in priority order, aligned to the vcache's 32-byte lines (8 protos per line). More than 32 instances of a proto in a cell take further words.
+- **Per proto:** the descriptor array for its instances in the cell, indexed by bit number. Each descriptor holds the static fields the cache holds today (step, state, ports, bounds, capacities, batch, kinds), the instance's indexes, and the flags that change (done, pending), in one 128-byte block, so a fetch is one round trip of pipelined loads.
+- **Each tile's proto word:** at start, each tile works out from the tile rectangles which protos it may run. It keeps the result in DMEM: one bit per proto, a few words at most.
 
 ### Taking work
 
-1. Load the cell's mask words. They are independent non-blocking loads, so all of them cost one round trip.
-2. Pick the first type with a nonzero word in this tile's order (for now, priority order; with P5, its own types first), and in that word the lowest set bit.
-3. `amoand` that word with the bit cleared. If the returned old value had the bit set, the stage is this tile's. If not, another tile took it: go back to step 1.
-4. Fetch the stage's descriptor, test it (`has_work`/`has_room` as today, as a check now rather than a search), and run a step.
-5. After the step, commit, then fence, then re-test. If the stage can still run, set its bit again. A source does this after every step until it finishes.
+1. Load the mask words of the protos this tile may run. They are independent non-blocking loads, so they cost one round trip together.
+2. Pick the first proto with a nonzero word, in priority order, and in that word the lowest set bit.
+3. `amoand` that word with the bit cleared. If the returned old value had the bit set, the instance is this tile's. If not, another tile took it: go back to step 1.
+4. Fetch the instance's descriptor, test it (`has_work`/`has_room` as today, as a check now rather than a search), and run a step.
+5. After the step, commit, then fence, then re-test. If the instance can still run, set its bit again. A source does this after every step until it finishes.
 
 ### Who sets a bit
 
 | Event | Bit set | How the setter knows |
 |---|---|---|
-| A commit makes a queue reach its consumer's batch, or any input count for a stage with batch 1 | The consumer's | The `amoadd` on `ready` returns the old count |
-| A pop frees room for a producer that is waiting on a full output | The producer's | The producer's `pending` word says it waits on room (read by the consumer) |
-| A close | Every consumer of the queue | Always |
+| A commit makes a queue reach its consumers' batch, or any input count for batch 1 | One consumer instance's in the consumer cell (the lowest whose bit is clear and that isn't done), or all of them (Q7) | The `amoadd` on `ready` returns the old count |
+| A pop frees room for producers that wait on a full output | The waiting producers' | Their `pending` words say they wait on room |
+| A close | Every consumer instance of the queue | Always |
 | A bridge ring's commit (send, a direct producer, the drain) | recv's, or the direct consumer's | As for a commit |
 | `koibl_yield` | Its own, after the step | Always: a yield means run again |
 | `koibl_yield_on(word, seen)` | Open: the writer of `word` is user code (Q3) | — |
 
-Bulk mode sets each stage's bit when all its inputs are closed, which is the same rule as a close.
+Bulk mode sets each instance's bit when all its inputs are closed, which is the same rule as a close.
 
 ### Tile memory
 
-DMEM keeps the running stage's descriptor (128 B) and the `koibl_io` block it already has. Of today's 1,200 B, about 1,070 come back. With P5, a tile running the same stage again may keep its descriptor resident and skip the fetch (Q5).
+DMEM keeps the running instance's descriptor (128 B), the tile's proto word and the `koibl_io` block it already has. Of today's 1,200 B, about 1,060 come back. A tile running the same instance again may keep its descriptor resident and skip the fetch (Q5).
 
-### Pinning (P5)
-
-A tile's type set is a mask over the cell's types. It reads its own types' words first and the rest only after K empty rounds, with K tuned. Pinning a type such as kvg's fine to the tiles of cell 1 keeps that type's code in those tiles' I-caches, where today any tile may run any stage and a full refill of the 4 KB I-cache costs about 4,400 cycles (bringup.md, phase 3's I-cache notes).
+Tile rectangles also help the I-cache. Today any tile may run any stage, and a full refill of the 4 KB I-cache costs about 4,400 cycles (bringup.md, phase 3's I-cache notes). A tile limited to one or two protos keeps their code resident.
 
 ## 5. Measurements
 
 - Cycles, scan against masks, one cell and two: switch, g1_koibl (stream, bulk), yield w1, prefix-sum, hostq_bench, kvg D2 F2 and D4 F2, kvg2.
 - Per step: atomics and DRAM round trips (take, fetch, set again), from the tile trace or counters.
 - DMEM: data and bss end, and the free bytes, from koiblcc's stack report.
-- After P4: kvg D4 F4 across cells, against B40's best 8-tile runs.
-- Masks become the default (P4) if no program in the board set is more than 3% slower than the scan, outside what the I-cache placement checks explain. Otherwise P3 finds the cost first, and the plan is revised.
+- After P5: kvg D4 F4 across cells, against B40's best 8-tile runs, and with tile rectangles that keep draw and fine on separate tiles.
+- Masks become the default (P5) if no program in the board set is more than 3% slower than the scan, outside what the I-cache placement checks explain. Otherwise P4 finds the cost first, and the plan is revised.
 
 ## 6. Open questions
 
-- **Q1. Contention.** Every tile's atomics hit one mask line in one vcache bank. At 4 tiles per cell this should be fine. P3 measures it, and larger cells may need a line per tile group.
+- **Q1. Contention.** Every tile's atomics hit one mask line in one vcache bank. At 4 tiles per cell this should be fine. P4 measures it, and larger cells may need a line per group of tiles.
 - **Q2. Batches.** Today's scan has two passes: full batches first, then any work. With masks, a bit is set when `ready` reaches the batch, so a partial batch needs a second rule: set the bit when no other bit is set in the cell, or when the input closes.
-- **Q3. `koibl_yield_on`.** The watched word is written by user code, which doesn't know whose bit to set. The options are a per-cell "polled" mask whose stages are re-tested on every empty round, as the scan does today, or a `koibl_notify(word)` the writer calls.
+- **Q3. `koibl_yield_on`.** The watched word is written by user code, which doesn't know whose bit to set. The options are a per-cell "polled" mask whose instances are re-tested on every empty round, as the scan does today, or a `koibl_notify(word)` the writer calls.
 - **Q4. The host's queues.** Can the ARM's or BlackParrot's writes to a host queue set a bit with an atomic? If not, the host's recv stages stay polled, like Q3.
-- **Q5. Fetch cost.** One round trip per step against a switch of 425–600 cycles. Keeping the last stage's descriptor resident when it runs again may save most of it.
+- **Q5. Fetch cost.** One round trip per step, against a switch of 425–600 cycles. Keeping the last instance's descriptor resident when it runs again may save most of it.
 - **Q6. Sleep.** Idle tiles spin on the mask line at first. `lr.w.aq` works on a tile's own DMEM, so sleeping would need the setter to also store a wake word into an idle tile's DMEM.
+- **Q7. Waking consumers of a shared queue.** When several instances in a cell consume one queue, a commit can wake one of them or all of them. Waking one keeps spurious steps down. Waking all is simpler and can't miss. P2 tries both on x86.
+- **Q8. Queues to one instance.** kvg's draw sends each strip to the fine instance that owns its tile row, and fine merges draws in order from a queue per draw instance. With a binding's consumers shared by every instance in the cell, that needs either a binding per instance (a proto per fine instance, or an instance index in the binding) or a different kvg. P1 decides, with kvg as the test.
+- **Q9. Default instance count.** The default is the number of tiles in a cell (*from user*). Where a proto's tile rectangle is smaller, more instances than tiles that may run them is allowed, since instances are coroutines, but it may not be what a program wants. P1 keeps the user's default and reports what the kvg rewrite shows.
