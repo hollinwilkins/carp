@@ -26,13 +26,16 @@
 // The memory port: one request outstanding. op: 0 load, 1 store, 2 amoor,
 // 3 amoand, 4 amoadd; atomics answer with the old value.
 //
-// A take, as §4.0: done count; then home words, each word w: load ready,
-// running and allow; candidates ready & ~running & allow, lowest first;
+// A take, as §4.0: home words, each word w: load ready, running and allow
+// (word 0's allow row is kept after its first load, until the next
+// configuration store: allow rows don't change during a run); candidates ready & ~running & allow, lowest first;
 // claim with amoand(ready, ~bit) (lost if the bit was already clear); mark
 // with amoor(running, bit), and if the running bit was set, give the ready
 // bit back (amoor ready, amoor summary). Home empty: amoand(summary, ~me),
 // look at home again (amoor(summary, me) when it holds candidates), then
 // load the summary and steal from the tiles after me whose bit is set.
+// Only when that finds nothing is the done count loaded: -2 if every stage
+// is done, else -1 (so a take that finds work costs no load of it).
 module koibl_sched_c
   #(parameter int tiles_p = 16)        // the most tiles a cell can have
   (input                clk_i
@@ -90,6 +93,8 @@ module koibl_sched_c
   logic [tw_lp-1:0] h_r;
   logic fin_r;
   logic [31:0] reply_r;
+  logic [31:0] allow_c [tiles_p];                // allow[v][0], once loaded
+  logic [tiles_p-1:0] allow_cv;
 
   wire [31:0] mem_rdata = mem_data_i;
 
@@ -153,17 +158,23 @@ module koibl_sched_c
   endfunction
 
   wire mem_go = mem_v_o & mem_ready_i;
+
+  // the candidates of a word: ready and not running (r), and allowed (a)
+  task automatic allowed(input logic [31:0] r, input logic [31:0] a);
+    cand_r <= r & a;
+    if (phase_r == 2'd1 && !set_back_r && (r & a) != 0) begin
+      set_back_r <= 1'b1;
+      st_r <= s_sum_set;                                  // home holds work again: the summary bit back
+    end
+    else st_r <= s_pick;
+  endtask
   wire resp = waiting_r & mem_v_i;
 
   // after a victim's words are done: the next step of the take
   task automatic next_victim();
     if (phase_r == 2'd0) st_r <= s_sum_clr;
     else if (phase_r == 2'd1) st_r <= s_sum_ld;
-    else if (d_r + 1'b1 >= tiles_r) begin               // nothing anywhere
-      reply_r <= 32'hffff_ffff;
-      stat_r[4] <= stat_r[4] + 32'd1;
-      st_r <= s_reply;
-    end
+    else if (d_r + 1'b1 >= tiles_r) st_r <= s_done_ld;  // nothing anywhere: done, or -1
     else begin
       d_r <= d_r + 1'b1;
       st_r <= s_pick;                                   // s_pick with cand 0 and w == words: picks the victim
@@ -180,6 +191,7 @@ module koibl_sched_c
       stride_r <= '0; words_r <= '0; n_r <= '0; me_r <= '0; tiles_r <= '0;
       for (int k = 0; k < 5; k++) stat_r[k] <= '0;
       reply_r <= '0;
+      allow_cv <= '0;
     end
     else begin
       if (mem_go) waiting_r <= 1'b1;
@@ -188,10 +200,16 @@ module koibl_sched_c
         s_idle: if (v_i) begin
           reply_r <= 32'd0;
           if (!w_i) begin
-            if (addr_i == 8'd0) st_r <= s_done_ld;
+            if (addr_i == 8'd0) begin                     // take: home first
+              v_r <= me_r; w_r <= '0; phase_r <= 2'd0; d_r <= '0; set_back_r <= 1'b0;
+              st_r <= (words_r == 16'd0) ? s_pick : s_rd;
+              cand_r <= '0;
+            end
             else begin reply_r <= cfg_read(addr_i); st_r <= s_reply; end
           end
-          else unique case (addr_i)
+          else begin
+            if (addr_i >= 8'd8) allow_cv <= '0;          // a configuration store: the allow rows may move
+            unique case (addr_i)
             8'd1: begin
               slot_r <= data_i[15:0]; h_r <= data_i[16 +: tw_lp]; fin_r <= data_i[25];
               st_r <= data_i[24] ? s_rel_ready : s_rel_run;
@@ -211,29 +229,27 @@ module koibl_sched_c
               st_r <= s_reply;
             end
             default: st_r <= s_reply;
-          endcase
+            endcase
+          end
         end
 
         s_reply: if (yumi_i) st_r <= s_idle;
 
         // ---------------------------------------------------------- take
         s_done_ld: if (resp) begin
-          if (mem_rdata == 32'(n_r)) begin reply_r <= 32'hffff_fffe; st_r <= s_reply; end
-          else begin
-            v_r <= me_r; w_r <= '0; phase_r <= 2'd0; d_r <= '0; set_back_r <= 1'b0;
-            st_r <= (words_r == 16'd0) ? s_pick : s_rd;
-            cand_r <= '0;
-          end
+          if (mem_rdata == 32'(n_r)) reply_r <= 32'hffff_fffe;
+          else begin reply_r <= 32'hffff_ffff; stat_r[4] <= stat_r[4] + 32'd1; end
+          st_r <= s_reply;
         end
         s_rd: if (resp) begin rd_r <= mem_rdata; st_r <= s_run; end
-        s_run: if (resp) begin rd_r <= rd_r & ~mem_rdata; st_r <= s_allow; end
+        s_run: if (resp) begin
+          rd_r <= rd_r & ~mem_rdata;
+          if (w_r == 16'd0 && allow_cv[v_r]) allowed(rd_r & ~mem_rdata, allow_c[v_r]);
+          else st_r <= s_allow;
+        end
         s_allow: if (resp) begin
-          cand_r <= rd_r & mem_rdata;
-          if (phase_r == 2'd1 && !set_back_r && (rd_r & mem_rdata) != 0) begin
-            set_back_r <= 1'b1;
-            st_r <= s_sum_set;                                  // home holds work again: the summary bit back
-          end
-          else st_r <= s_pick;
+          if (w_r == 16'd0) begin allow_c[v_r] <= mem_rdata; allow_cv[v_r] <= 1'b1; end
+          allowed(rd_r, mem_rdata);
         end
         s_pick: begin
           if (cand_r != 0) st_r <= s_claim;
@@ -272,7 +288,7 @@ module koibl_sched_c
         s_sum_ld: if (resp) begin
           sum_r <= mem_rdata;
           phase_r <= 2'd2; d_r <= 1; w_r <= words_r; cand_r <= '0;
-          if (tiles_r <= 1) begin reply_r <= 32'hffff_ffff; stat_r[4] <= stat_r[4] + 32'd1; st_r <= s_reply; end
+          if (tiles_r <= 1) st_r <= s_done_ld;
           else st_r <= s_pick;
         end
 

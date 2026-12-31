@@ -43,8 +43,8 @@ static uint32_t allow_addr(int me, int v, int w) { return ALLOW + (me * TILES + 
 static bool allowed(int me, int v, int slot) { return mem[allow_addr(me, v, slot / 32)] >> (slot % 32) & 1; }
 
 // ------------------------------------------------------------ the reference
+// The done count only when nothing is found: -2 if every stage is done.
 static uint32_t ref_take(int me) {
-    if (mem[DONE] == (uint32_t)N) return 0xfffffffeu;
     auto from = [&](int v) -> int {
         for (int w = 0; w < W; w++) {
             const uint32_t c = mem[ready_addr(v, w)] & ~mem[run_addr(v, w)] & mem[allow_addr(me, v, w)];
@@ -65,7 +65,7 @@ static uint32_t ref_take(int me) {
         const int v = (me + d) % TILES;
         if ((s >> v & 1) && (j = from(v)) >= 0) return (uint32_t)j | (uint32_t)v << 16;
     }
-    return 0xffffffffu;
+    return mem[DONE] == (uint32_t)N ? 0xfffffffeu : 0xffffffffu;
 }
 static void ref_release(uint32_t x) {
     const int slot = x & 0xffff, h = x >> 16 & 0xff;
@@ -346,10 +346,18 @@ static void run_exact(long n) {
     }
     for (int me = 0; me < TILES; me++)                 // let go of everything
         for (uint32_t s : held[me]) { holder[s >> 16][s & 0xffff] = -1; one(me, true, 1, s); }
-    // -2 once every stage has finished
+    // -2 once every stage has finished and nothing is ready: takes hand out
+    // what is still ready (released without a rerun) and then answer -2
     const uint32_t d = mem[DONE];
     mem[DONE] = (uint32_t)N;
-    for (int me = 0; me < TILES; me++) if (one(me, false, 0, 0) != 0xfffffffeu) FAIL("exact: no -2 on %d with done == n", me);
+    for (int me = 0; me < TILES; me++) {
+        uint32_t r = 0;
+        for (int k = 0; k <= TILES * W * 32 && (r = one(me, false, 0, 0)) < 0xfffffffeu; k++) {
+            holder[r >> 16][r & 0xffff] = -1;
+            one(me, true, 1, r);
+        }
+        if (r != 0xfffffffeu) FAIL("exact: no -2 on %d with done == n (%x)", me, r);
+    }
     mem[DONE] = d;
 }
 
