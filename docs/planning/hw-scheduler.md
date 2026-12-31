@@ -8,7 +8,7 @@ Status: **proposed** (2026-12-30), not yet a numbered milestone. Everything belo
 - [2. Decisions this starts from](#2-decisions-this-starts-from)
 - [3. Phases](#3-phases)
 - [4. Design: the scheduler unit](#4-design-the-scheduler-unit)
-- [5. Design sketch: the queue counter unit](#5-design-sketch-the-queue-counter-unit)
+- [5. Design sketch: the queue counter cache](#5-design-sketch-the-queue-counter-cache)
 - [6. Testing](#6-testing)
 - [7. Measurements](#7-measurements)
 - [8. Open questions](#8-open-questions)
@@ -46,7 +46,7 @@ A unit on the mesh doesn't make a round trip any shorter: it is reached through 
 ## 2. Decisions this starts from
 
 - **The scheduler unit first, the queue unit second.** The scheduler unit is bit vectors and a priority encoder, the simplest RTL here, and it removes the code that P4 showed is costly. The queue counter unit (§5) is harder (ordering, reorder windows), and it waits for the scheduler unit's numbers.
-- **Queue data stays in DRAM, and the number of queues stays unlimited.** Only state and counters move into RTL; a queue the unit has no room for keeps the software protocol (Q7). Bulk mode's queues hold 14k items, and on-chip memory can't hold them. On-chip queues, where a push is a store and a pop is a load, are not planned.
+- **Queue data stays in DRAM, and the number of queues stays unlimited.** Only state and counters move into RTL. The queue unit is a cache of counters whose home is each queue's header in DRAM (*from user*: "I think a counter cache is the way to go"; Q7), so it holds the queues in use, not every queue. Bulk mode's queues hold 14k items, and on-chip memory can't hold them. On-chip queues, where a push is a store and a pop is a load, are not planned.
 - **The software path stays.** koibl runs on x86, with BlackParrot as the host, and on bitstreams without the unit. The unit is a build option, `-DKOIBL_HWSCHED`, as `-DKOIBL_READY` was. The x86 runtime gets a C model of the unit, so the protocol runs under the random interleavings of `scripts/koibl-cpu-test.sh`.
 - **Simulation is allowed for this work** (*from user*). The unit is tested alone in Verilator, then inside a one-cell and a two-cell manycore in the zynq-parrot cosim, before any bitstream (§6). Board runs stay the final check.
 - **No edits inside zynq-parrot or its submodules.** The unit's RTL lives in this repo (for example `rtl/koibl_sched/`). The hetero socket entry and the machine changes go in `patches/`, as the other upstream changes do.
@@ -60,7 +60,7 @@ A unit on the mesh doesn't make a round trip any shorter: it is reached through 
 | H1 | The scheduler unit's RTL, and its C model in the x86 runtime (`KOIBL_CPU_HWSCHED=1`). A Verilator testbench of the unit alone runs random operation sequences against the C model | The unit and the model agree on 10^6 random operations, with every operation interleaved; the x86 suite passes on the model under jitter |
 | H2 | Into the manycore through `bsg_manycore_hetero_socket` (a new type, for example 1, replacing one tile of each cell). The tile runtime under `-DKOIBL_HWSCHED`. Cosim: one cell, then two | The board set's programs pass in cosim, one cell and across cells. The hot path's size is measured with `layout.sh` |
 | H3 | Bitstream (manycore2c with the unit) and the board set, A/B against P4's table and H0's | Reported cycles, utilization (LUTs, FFs, BRAMs) and timing at 40 MHz |
-| H4 | The queue counter unit (§5), the same way: model, unit testbench, cosim, bitstream | As H1–H3 |
+| H4 | The queue counter cache (§5), the same way: model (with a small cache, so misses and evictions run in every x86 test), unit testbench, cosim, bitstream. First blocking on a miss; non-blocking later if the numbers ask for it | As H1–H3, plus a program with more queues than entries (kvg D4 F4 across cells, or a synthetic chain) passing with evictions |
 | H5 | Sleep: a take that finds nothing holds its reply until a bit is set (Q3) | Idle tiles stop polling; no deadlock in cosim with every tile asleep and the host waking one |
 
 ## 4. Design: the scheduler unit
@@ -120,18 +120,38 @@ This replaces the worker loop's mask code, the claim and its release, `idle_bit`
 - **Polled stages** (spsc, spill, drain and spmc ports, and `koibl_yield_on`'s waiting word) are tested by idle tiles, as now. A `polled[N]` vector in the unit, which a take returns only when nothing else is ready, is the next step.
 - **The crossing rules** (wake when `ready` crosses the consumers' batch, when credits cross a producer's bound) stay in software until the queue unit (§5) sees the counters itself.
 
-## 5. Design sketch: the queue counter unit
+## 5. Design sketch: the queue counter cache
 
-The queue counters (credits, tail, ready, head, open) move into the unit, next to the ready bits. The data stays in DRAM slots.
+The queue counters (credits, tail, ready, head, open) move into the unit, next to the ready bits, as a cache. Each queue's home is its header in DRAM; the unit holds the counters of the queues in use (*from user*: "I think a counter cache is the way to go"). The data stays in DRAM slots. There is no limit on queues, as after M14.
 
-- **reserve(q, n):** takes n credits and returns the ticket t, or −1 when there is no room.
-- **commit(q, t, n):** the producer writes slots t to t + n − 1 in DRAM, fences, then commits. `ready` advances over the committed tickets in order.
-- **pop(q, k):** returns a head ticket and a count; the consumer reads the slots.
-- **free(q, t, n):** returns the credits once the slots are read.
+### Operations
+
+Tiles name a queue by its cell-local index i, in the request's address (`OP_BASE + op << k | i`), since a load carries no data and a queue's DRAM address doesn't fit beside the operation. The unit finds the queue's header through a table of header addresses (the descriptor's queue array, which tile 0's setup points it at).
+
+- **reserve(i, n):** takes n credits and returns the ticket t, or −1 when there is no room.
+- **commit(i, t, n):** the producer writes slots t to t + n − 1 in DRAM, fences, then commits. `ready` advances over the committed tickets in order.
+- **pop(i, k):** returns a head ticket and a count, packed in one word; the consumer reads the slots.
+- **free(i, t, n):** returns the credits once the slots are read.
+- **close(i):** one producer fewer (`open`); at zero, the consumers wake.
+- **flush:** at a run's end (or when the host asks) the unit writes every dirty entry back to its header, so the host's reads (`hwm`, the counters after a run) see the same values as today.
 - **The sequence words go away.** They exist only because software can't make reserve, write and publish one step (bringup.md B27). The unit orders every operation on a queue.
-- **The wake-ups move into hardware.** The unit sees every crossing (ready reaching the consumers' batch, credits returning past a producer's bound, a close), so it sets the ready bits itself. `commit_wake`, `wake_ready`, `wake_credits`, the `wk_*` fields and the 8-bit bound caches go.
-- **The hard part:** commits and frees that arrive out of ticket order (several producers or consumers on one queue). The unit has to hold them until the gap closes, which takes a small per-queue window of pending records (Q4).
-- **On the tiles:** `koibl__commit`, `koibl__try_pop`, the pop and emit slow paths and their wake code shrink to a few operations each. Together with the scheduler unit, the hot path should fit in 4 KB with room for the stages' own code.
+- **The wake-ups move into hardware.** The unit sees every crossing (ready reaching the consumers' batch, credits returning past a producer's bound, a close), so it sets the ready bits itself. `commit_wake`, `wake_ready`, `wake_credits`, the `wk_*` fields and the 8-bit bound caches go. The wake data (the consumers' and producers' stage ranges, the batch, the bounds) is part of the cached entry.
+
+### The cache
+
+- **An entry** is one queue: its index (the tag), the five counters, the wake data, the reorder window (below) and a dirty bit, about 300 bits. C entries; 64 to 256 are one or two block RAMs, or part of an UltraRAM (288 Kbit). Associativity is Q8.
+- **The header in DRAM** becomes one 32-byte line holding all of it, written and read by the unit only. Today the counters sit on separate lines to spread the tiles' atomics over vcache banks; with one owner, one line is one round trip.
+- **A miss:** the unit loads the header line through its own port on the network (the endpoint's outgoing requests, as a tile's remote loads), evicting a victim entry first if it's dirty (a store of its line). Each miss costs a DRAM round trip or two, more than the ~16 cycles of an operation that hits, so the hit rate on the programs we have is the number to watch. H4 starts **blocking**: an operation that misses holds the unit until its entry is in. A non-blocking version (a few outstanding misses, other queues served meanwhile) comes only if blocking costs too much.
+- **Victims:** least recently used, never an entry with pending reorder records, never one with a miss outstanding.
+- **Across cells:** each queue has one owner, the unit of the cell that initializes it (today's `init & 1`). Tiles of another cell send operations to that unit across the pods. A wake for consumers in another cell is a packet to their cell's scheduler unit.
+
+### The hard part: order
+
+Commits and frees can arrive out of ticket order (several producers or consumers on one queue). The unit holds them in a small per-entry window of pending (t, n) records until the gap closes (Q4). A full window makes the operation's reply wait. An entry with records pending is not evicted.
+
+### On the tiles
+
+`koibl__commit`, `koibl__try_pop`, the pop and emit slow paths and their wake code shrink to a few operations each. Together with the scheduler unit, the hot path should fit in 4 KB with room for the stages' own code.
 
 ## 6. Testing
 
@@ -152,17 +172,16 @@ The queue counters (credits, tail, ready, head, open) move into the unit, next t
 
 ## 8. Open questions
 
-- **Q1. The cell shape.** Replacing a tile costs a quarter of a 2×2 cell. The options:
-  - a 3×2 pod with five tiles and the unit, if it fits (manycore2c's 8 tiles and 8 vcaches use the 4×2 machine's fit);
-  - one unit shared by both cells, at one round trip across the pods for the far cell;
-  - the unit on the vcache row instead of a tile position, if the socket allows it.
+- **Q1. The cell shape** (*from user*: "Why do we lose one of four tiles per cell?"). The loss comes from the simplest placement, not from the unit. A cell (a pod) is a rectangle of tile positions. Each position's socket holds a vanilla core or another module, and the network reaches nothing but these positions and the vcache rows. A 2×2 cell has four positions, so the unit in one leaves three cores. The unit is much smaller than a vanilla core with its FPU, I-cache and DMEM, so the options that keep four cores are about routing, not area:
+  - **A 3×2 (or 2×3) cell:** five cores and the unit in six positions, the unit taking the place a core would. It needs a new machine file and a fit check: manycore2c's 8 tiles and 8 vcaches use the 4×2 machine's fit, and 10 positions with 9 sockets of logic are untried.
+  - **On the vcache row:** an extra node beside the vcaches, at the cell's edge. That changes bsg_manycore's pod structure (its routers and its vcache rows), so it is a bigger patch than a socket type.
+  - **Outside the manycore, through the host link** (the path the ARM's requests take). That needs no manycore change, but every operation then crosses the I/O router and the bridge to the PL, far more than ~16 cycles, which would undo the gain.
+  - **One unit shared by both cells:** one position lost in total, not one per cell; the far cell pays a round trip across the pods.
+  - H2 starts with the socket in one position of a 2×2 cell, which is only a parameter in the machine, to get the unit working, and measures three cores and the unit against four cores on the software masks. The 3×2 cell is the first thing to try after.
 - **Q2. N, the stages a unit holds.** This is a hardware limit again, after M14 removed the software one. The options are a size big enough for the programs we have (64 or 256), or a fallback to the software masks for a cell that has more.
 - **Q3. Held replies (sleep).** The unit holds an idle tile's take until a bit is set. The tile stalls on the load, which is the sleep M14's Q6 wanted. It needs one pending take per tile in the unit, and a way to wake every tile at the end of a run. Does a stalled load stop the tile from taking interrupts or the host's resets?
 - **Q4. Out-of-order commits** in the queue unit: how big a window per queue, and what happens when it fills (the producer waits for its reply).
 - **Q5. Atomics the core doesn't issue.** Is the unit's use of `amoadd` and `amoor` with new meanings enough, or would `amoand` and min/max from the vanilla core make the operations simpler? Adding them to the core is a change to bsg_manycore's decode (a patch), and it would also give the software masks their `amoand`.
 - **Q6. BlackParrot as the host.** BlackParrot's own runtime schedules stages too (`koibl_bp_*`). Does it use the unit, or keep its software path?
-- **Q7. Queue limits** (*from user*: "Would the new hardware limit the number of queues we can have?"). The scheduler unit doesn't: it holds stage bits, and each queue's wake-up data (its consumers' range, its batch) stays in the queue's header in DRAM. The queue counter unit does, because its counters live in the unit. M14 removed that limit in software (P0, `KOIBL_MAX_QUEUES`). The options:
-  - **A counter cache:** the unit keeps the counters of the queues in use and writes the others back to their DRAM headers, as a vcache does. There is no limit, but misses cost DRAM round trips, and this is the most RTL.
-  - **Hybrid:** the unit takes up to Q queues (the hot mpmc queues, chosen by the host's layout), and the rest keep the software protocol. There is no limit, but there are two code paths on the tiles, the I-cache cost H4 is meant to remove.
-  - **Size it big:** about 300 bits a queue (five 32-bit counters, the wake data, a small reorder window). 1,024 queues is about 300 Kbit, one UltraRAM (288 Kbit each, 64 on the K26). That is a limit, but well above any program so far; kvg D3 F3 across cells, with the bridges' queues, needs tens.
-  - H4 starts with hybrid at a fixed Q, which keeps the software path as the overflow, and measures how many queues programs use.
+- **Q7. Queue limits** (*from user*: "Would the new hardware limit the number of queues we can have?"). The scheduler unit doesn't: it holds stage bits. A queue unit holding every queue's counters would, and M14 removed that limit in software (P0, `KOIBL_MAX_QUEUES`). The options were a counter cache (no limit; misses cost DRAM round trips; the most RTL), a hybrid (the unit takes up to Q queues and the rest stay in software: two code paths on the tiles, the I-cache cost H4 is meant to remove), or a unit big enough for any program so far (~300 bits a queue, 1,024 in one UltraRAM, but a limit). Settled (*from user*): "I think a counter cache is the way to go" (§5).
+- **Q8. The cache's shape.** Its number of entries C, and whether it is fully associative (a CAM over C tags: fine at 64, costly at 256 in LUTs) or set-associative on the queue index. And whether one cache per cell, beside that cell's scheduler unit, or one for the grid. The programs' working sets decide: the queues touched between two steps of a cell, from the x86 model's counts.
