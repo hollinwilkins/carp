@@ -62,6 +62,7 @@ A unit on the mesh doesn't make a round trip any shorter: it is reached through 
 | H3 | Bitstream (manycore2c with the unit) and the board set, A/B against P4's table and H0's | Reported cycles, utilization (LUTs, FFs, BRAMs) and timing at 40 MHz |
 | H4 | The queue counter cache (§5), the same way: model (with a small cache, so misses and evictions run in every x86 test), unit testbench, cosim, bitstream. First blocking on a miss; non-blocking later if the numbers ask for it | As H1–H3, plus a program with more queues than entries (kvg D4 F4 across cells, or a synthetic chain) passing with evictions |
 | H5 | Sleep: a take that finds nothing holds its reply until a bit is set (Q3) | Idle tiles stop polling; no deadlock in cosim with every tile asleep and the host waking one |
+| H6 | The whole scheduler (§5.1): runnability, reservations at the take, the io block written into the tile's DMEM, emits straight to the slots | As H1–H3; the tiles' hot runtime under 1 KB |
 
 ## 4. Design: the scheduler unit
 
@@ -113,7 +114,32 @@ for (;;) {
 }
 ```
 
-This replaces the worker loop's mask code, the claim and its release, `idle_bit`, `runnable`, `low_bit` and the `mine`/`batched` masks. The wake helpers become one store each (`wake_c` stores a queue's consumer range). By estimate, about 1.5 KB of hot code goes, more than the masks added.
+This replaces the worker loop's mask code, the claim and its release, `idle_bit`, `runnable`, `low_bit` and the `mine`/`batched` masks. The wake helpers become one store each (`wake_c` stores a queue's consumer range). Measured (§4.1): about 580 B of the step path goes. That is less than the masks added (920 B), because the wake rules on commit and pop stay in software until the queue cache.
+
+### 4.1 What it saves, measured
+
+These are size mocks, not working code. On the P4 header (94403b3), each unit operation is replaced by one load or store to a fixed address, in the callers koibl has today. They are built for yield with `-DKOIBL_READY` and measured with `nm`. The tile runtime's hot code is everything from `koibl__coro_switch` up to the program's own stages. The step path leaves out `worker_init` (once a run, inlined in the worker today, and gone in P5) and `runnable` (only `poll` calls it, which is cold).
+
+| Build | Hot runtime | Step path | Against the masks |
+|---|---|---|---|
+| Scan | 4,800 B | 4,424 B | −920 B |
+| Masks (P4) | 5,680 B | 5,344 B | — |
+| Scheduler unit | 5,288 B | 4,760 B | −584 B |
+| Scheduler unit and queue cache | 4,440 B | about 3,700 B | about −1,650 B |
+
+- **The scheduler unit alone:** the worker loop goes from 624 B to 352 B, and `idle_bit` (164 B) and `runnable` (148 B) leave the path.
+- **The queue cache:** `koibl__commit` goes from 640 B to 288 B and `koibl__try_pop` from 820 B to 392 B. `commit_wake` (172 B), `wake_c` and most of `give_back` go too. The mock still links those three, so the table's step path takes them off by hand.
+- **What remains**, about 3.7 KB:
+
+| Part | Size |
+|---|---|
+| try_step: the io block, the reserves, the step, the commits | 888 B |
+| has_work | 308 B |
+| The pop and emit calls and their slow paths | about 800 B |
+| The coroutine switch and step | 500 B |
+| The commit and pop themselves | about 680 B |
+
+  §5.1 is about this part.
 
 ### What stays in software at first
 
@@ -151,7 +177,32 @@ Commits and frees can arrive out of ticket order (several producers or consumers
 
 ### On the tiles
 
-`koibl__commit`, `koibl__try_pop`, the pop and emit slow paths and their wake code shrink to a few operations each. Together with the scheduler unit, the hot path should fit in 4 KB with room for the stages' own code.
+`koibl__commit`, `koibl__try_pop`, the pop and emit slow paths and their wake code shrink to a few operations each. Measured with the scheduler unit (§4.1): the step path goes from 5,344 B to about 3,700 B. That fits in 4 KB, but not with a program's stages beside it (yield's are 1,112 B).
+
+### 5.1 The whole scheduler (*from user*: "Could we move the entire scheduler into RTL?")
+
+Most of it can move, but not all of it. With both units, the unit knows each queue's counters and each stage's bit, so the remaining software decisions can move too, if the unit also holds each stage's descriptor (ports, bounds, batch, kinds) as another cache over the stage array in DRAM:
+
+- **Runnability.** A take returns only a stage with work and room: the unit compares ready with the batch and credits with the bounds itself. `has_work`, `has_room`, `poll`'s tests and the batch rules (Q2 of M14) leave the tiles.
+- **Reservations at the take.** The unit reserves every output's room, and assigns its tickets, before it replies. The reserve loop and its undo in `try_step` go.
+- **The io block, written for the tile.** Tiles may store into each other's DMEM, so the unit can write the stage's `koibl_io` (ports, tickets, bounds) into the taking tile's DMEM before it replies. The tile then calls the step with no setup.
+- **Emits straight to the slots.** With tickets known at the take, `koibl_emit` writes the item to its DRAM slot, not to the DMEM buffer the commit copies today. That is one buffer fewer (the fewer-buffers rule). The step's release then carries each output's count, and that store is the commit.
+- **Pops from a grant.** For a stage with a batch, the take can grant up to that many input tickets, so a pop reads its slots with no operation until the release gives back the unused part.
+
+What can't move:
+
+- **The step itself**, and its reads and writes of the queues' data.
+- **The coroutine switch** (500 B). It saves and restores the core's own registers, which only the core can do, so blocking stages keep `koibl__coro_switch` and `koibl__coro_step`. A blocking stage's wait (a pop on an empty input) becomes a release that tells the unit which input it waits on.
+- **Ports of other kinds** (spsc bridges, the spill, host queues, spmc) stay in software unless they move into the unit too. Until then they keep a software path, and that path costs the I-cache again for the programs that use them.
+
+What it would leave on a tile is take, the step, the coroutine switch, the inline pop and emit, and release. By estimate that is under 1 KB of runtime, against 5.3 KB today, so the I-cache would hold a program's stages beside it.
+
+The cost is the unit's size and its verification:
+
+- **The unit grows** into a stage descriptor cache, the counter cache, a writer of io blocks (about 30 stores into a tile's DMEM per take, some tens of cycles, against today's software fetch), and every koibl rule: downstream-first priority, batches, bulk mode, closes and `final`, `koibl_yield_on`.
+- **Errors get harder to see:** a wrong rule in RTL shows only through a test. The C model (§6) carries that weight.
+
+This is H6, after H4 and H5, and only if H3 and H4's numbers show the I-cache is still the limit.
 
 ## 6. Testing
 
