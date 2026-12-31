@@ -1,6 +1,6 @@
 # Milestone 15: koibl's scheduler in RTL
 
-Status: **in progress** (2026-12-30): H0 (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
+Status: **in progress** (2026-12-30): H0 done (§3.1); H1's unit, model and testbench done, H2 next (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -45,28 +45,114 @@ A unit on the mesh wouldn't make a round trip any shorter, at the same ~16 cycle
 
 ## 2. Decisions this starts from
 
-- **A unit beside every tile, partitioned by pinning** (*from user*: "I like option 1, and I think it is a fine tradeoff"). Each tile's socket holds its vanilla core and a small unit. Every stage instance is pinned to one tile, and its ready bit lives in that tile's unit. That tile alone takes it, so the units never need to agree with each other, and no tile position is given up (Q1). The price is that a stage can't move to an idle tile; H0 measures what that costs (Q10).
+- **A unit beside every tile, with work stealing over ready words in DRAM: design C** (*from user*: "Design C"; §4.0). Each tile's socket holds its vanilla core and a small unit, so no tile position is given up (Q1). Every stage has a home tile, and its ready bit lives in that tile's home word in DRAM. The unit runs the take protocol itself, with atomics on those words: its home word first, then, when that is empty, another tile's (a steal). It keeps no stage state of its own.
+  - **This supersedes the pinned design.** The user first chose pinning (option 1: "I like option 1, and I think it is a fine tradeoff"), then asked for unpinned execution ("How could we design the scheduler to support unpinned execution of stages? Can the schedulers store their stage data in DRAM and access it with atomics somehow?").
+  - **H0 measured what pinning costs** (§3.1): kvg 0–13%, and up to 1.6× on programs with few or uneven stages.
+  - **The pinned unit H1 built** (ready bits in the unit's own SRAM, §3.2) stays as design B: home units with stealing by requests between units. It is the fallback if takes over DRAM show contention or latency in cosim.
+- **`amoand` in the vcaches, issued by the units only.** `bsg_manycore_tile_vcache.sv:53` builds the vcaches with `vcache_amo_support_p` = swap, or, add. `bsg_cache` implements and, xor and min/max too. A patch (in `patches/`) adds `e_cache_amo_and`, so a unit can take and clear a bit in one atomic. The vanilla core stays unchanged and still issues only `amoswap`, `amoor` and `amoadd`; only the units issue `amoand`. (M14's `amoand.w` hang may have been the vcache refusing it as much as the core.)
 - **The tile I-cache stays 4 KB** (*from user*: "I don't want to increase I-cache size"). The gains have to come from less code on the step path. An 8 KB I-cache bitstream was planned for H0 and dropped before it was built.
 - **The scheduler unit first, the queue unit second.** The scheduler unit is bit vectors and a priority encoder, the simplest RTL here, and it removes the code that P4 showed is costly. The queue counter unit (§5) is harder (ordering, reorder windows), and it waits for the scheduler unit's numbers.
 - **Queue data stays in DRAM, and the number of queues stays unlimited.** Only state and counters move into RTL. Each tile's unit holds the counters of the queues it owns, up to a fixed number (*from user*: "Also, you can limit the number of queues per tile to something reasonable"; Q7): 32 to start. A program may have any number of queues, but at most 32 owned by one tile, and the host refuses a placement with more, as it refuses others. That replaces the counter cache chosen first (*from user*: "I think a counter cache is the way to go"). With a fixed table there are no misses, no evictions and no write-backs during a run. Bulk mode's queues hold 14k items, and on-chip memory can't hold them. On-chip queues, where a push is a store and a pop is a load, are not planned.
 - **The software path stays.** koibl runs on x86, with BlackParrot as the host, and on bitstreams without the unit. The unit is a build option, `-DKOIBL_HWSCHED`, as `-DKOIBL_READY` was. The x86 runtime gets a C model of the unit, so the protocol runs under the random interleavings of `scripts/koibl-cpu-test.sh`.
 - **Simulation is allowed for this work** (*from user*). The unit is tested alone in Verilator, then inside a one-cell and a two-cell manycore in the zynq-parrot cosim, before any bitstream (§6). Board runs stay the final check.
 - **No edits inside zynq-parrot or its submodules.** The unit's RTL lives in this repo (for example `rtl/koibl_sched/`). The hetero socket entry and the machine changes go in `patches/`, as the other upstream changes do.
-- **No new core instructions.** Tiles talk to the unit with the loads, stores and atomics they already issue. The vanilla core issues `amoswap`, `amoor` and `amoadd`. The network also carries `amoand`, `amoxor` and min/max (`bsg_manycore_pkg.sv`), so the unit can give those opcodes its own meanings if the core can be made to send them.
+- **No new core instructions.** Tiles talk to their unit with the loads and stores they already issue. The units issue atomics, `amoand` included, to the vcaches.
 
 ## 3. Phases
 
 | Phase | What | Gate |
 |---|---|---|
 | H0 | Before any RTL, on today's software: what pinning costs, with every instance pinned to one tile through 1×1 tile rectangles (M14), against the same programs unpinned. And the cheap alternatives in software: `-Os` for koibl's runtime only, and running a runnable stage again without going back through the worker loop | The P4 table again, pinned and unpinned. If the masks come within 3% of the scan, H1–H4 are judged on what they add beyond H0's numbers |
-| H1 | The scheduler unit's RTL, and its C model in the x86 runtime (`KOIBL_CPU_HWSCHED=1`). A Verilator testbench of the unit alone runs random operation sequences against the C model | The unit and the model agree on 10^6 random operations, with every operation interleaved; the x86 suite passes on the model under jitter |
-| H2 | Into the manycore through `bsg_manycore_hetero_socket`: a new type (for example 1) that holds the vanilla core and its unit, in every tile position. The host's placement pass (every instance to one tile). The tile runtime under `-DKOIBL_HWSCHED`. Cosim: one cell, then two | The board set's programs pass in cosim, one cell and across cells. The hot path's size is measured with `layout.sh` |
+| H1 | The scheduler unit's RTL, and its C model in the x86 runtime (`KOIBL_CPU_HWSCHED=1`). A Verilator testbench of the unit alone runs random operation sequences against the C model | Done for design B (§3.2), the unit with its own ready bits: the fallback |
+| H1c | Design C (§4.0): the C model first, as real lock-free code over home words in memory in the x86 runtime (`__atomic_fetch_and`, `_or`, `_add`), with stealing and the running words, under jitter. Then the unit's RTL as a protocol engine with an outgoing request port, and a testbench whose memory model does the vcache's atomics (and, or, add, swap) with random latency, several units at once | The x86 suite passes on the model with stealing under jitter, and the stats show steals; the testbench runs 10^6 operations over 2 and 4 units against the model with no stage run twice at once and no wake lost; synthesis for size |
+| H2 | Into the manycore through `bsg_manycore_hetero_socket`: a new type (for example 1) that holds the vanilla core and its unit, in every tile position. The vcache `amoand` patch. The host's placement pass gives each stage a home (H0's `KOIBL_PIN` rule), not a pin. The tile runtime under `-DKOIBL_HWSCHED`. Cosim: one cell, then two | The board set's programs pass in cosim, one cell and across cells. The hot path's size is measured with `layout.sh` |
 | H3 | Bitstream (manycore2c with the unit) and the board set, A/B against P4's table and H0's | Reported cycles, utilization (LUTs, FFs, BRAMs) and timing at 40 MHz |
 | H4 | The queue table (§5), the same way: model, unit testbench, cosim, bitstream | As H1–H3, plus the host refusing a placement with more than 32 queues on one tile |
 | H5 | Sleep: a take that finds nothing holds its reply until a bit is set (Q3) | Idle tiles stop polling; no deadlock in cosim with every tile asleep and the host waking one |
 | H6 | The whole scheduler (§5.1): runnability, reservations at the take, the io block written into the tile's DMEM, emits straight to the slots | As H1–H3; the tiles' hot runtime under 1 KB |
 
+### 3.1 H0: what was measured (2026-12-30)
+
+The board set on manycore2c (`logs/h0-set-*.txt`, against P5's `logs/m14-p5-set2.txt`) and kvg on shapes-16-256 (`logs/h0-kvg.txt`). Ratios are cycles against the same build unpinned (above 1 is slower). The default build reproduces P5 within 1.5% (switch 0.97, the rest 0.99–1.02).
+
+- **Pinning** (`KOIBL_PIN=1`, koibl.h: every instance on one tile, §4's rule: instance i on tile i mod the rectangle's tiles, single-instance stages and bridges on the least-loaded tile, after the protos):
+  - **kvg costs 0–13%.** D4 F4 1.027 (one cell) and 1.009 (across cells); D4 F2 1.013; D2 F2 1.050; D2 F4 1.129. kvg2 G4 F4 1.000, G2 F4 1.037, G1 F4 1.063, G3 F3 1.009, G4 F2 1.018.
+  - **M14's 58.0M was a different layout.** `KVG_CONFIGS=8` puts all the draws on tile column 0 and the fines on the rest (whole protos on half a cell each). Run again here: D4 F4 58.2M against 32.9M unpinned (1.77×). That measured the imbalance between the two protos, not per-instance pinning.
+  - **The board set:** switch, handles, spill, prefix-sum, hostq and g1 bulk within 1%. Losses where the stages are few or uneven against the tiles: backends 1.53–1.60, kvg2 across cells (G2 F3) 1.55, yield w=2/3 1.30–1.33, g1 stream w=4 1.21 (but w=2/3 0.94–0.95), g1 across cells 1.07.
+  - **Where it loses:** the rule counts instances, not work, and every proto starts at tile 0. When a proto has fewer instances than tiles, the low tiles get one of each and the last tile little: kvg2 G2 F3 across cells puts both F3 protos on tiles 0–2 of the fines' cell, and kvg D2 F4 gives tiles 0 and 1 a draw and a fine each, tiles 2 and 3 a fine only.
+- **`-Os` for the runtime only** (`-DKOIBL_RT_OS`): the hot code goes from 5,664 to 5,252 B, but nearly everything is slower: g1 stream 1.12–1.19, g1 bulk 1.13–1.16, backends 1.29–1.33, spill 1.14, handles across cells 1.16, yield 1.03–1.11. Only switch gains (0.75). Dropped.
+- **Running a runnable stage again** without going back through the worker loop (`-DKOIBL_RERUN`, up to 16 steps while nothing more downstream on that tile is ready, 144 B more code): handles across cells 0.77 and handles 0.95, but switch 1.25 and g1 stream 1.04–1.06; the rest within 3%. Kept as an option, off.
+- **The gate:** the masks don't come within 3% of the scan with either alternative, so H1–H4 are judged against P5's table, and pinning's own cost (above) is subtracted when they are.
+
+### 3.2 H1: the unit, its model and its testbench (design B, 2026-12-30)
+
+This is design B, the pinned unit with its own ready bits, built before the user chose design C (§2, §4.0). It stays as the fallback.
+
+
+- **RTL:** `rtl/koibl_sched/koibl_sched_unit.sv`, `stages_p` ready bits (default 64, a multiple of 32 up to 512), one request a cycle on a plain valid/ready port, each answered by one reply in order (H2 puts a `bsg_manycore_endpoint` in front). Word addresses: TAKE 0, RELEASE 1, WAKE (`lo | hi << 16`) 2, SETUP (n) 3, STAT 4–7 (takes, empty takes, wakes, reruns), DONE 8, N 9, WAKE_BITS 32+w (`|=` a 32-bit word of bits), READY 64+w. Bits at or above n are never set; a release's rerun counts only for j < n.
+- **The C model:** `koibl_hw_op` in koibl.h, the reference for the RTL.
+- **The x86 runtime on the model** (`KOIBL_CPU_HWSCHED=1`, with the masks on): one unit per tile of the 2×2 cell under a mutex, every stage pinned (`koibl__pin`, as `KOIBL_PIN=1`), the masks' wake lists turned into WAKE_BITS stores. A worker takes from its tiles' units, steps, and releases with rerun when the step made progress or the stage can run by its own state, and with done once it finishes. With more threads than tiles, several share a unit, and the claim keeps them off one stage. `KOIBL_CPU_READY=2` prints each unit's counters.
+- **Testbench** (`rtl/koibl_sched/tb`, `make [STAGES=n] [OPS=n]`): directed cases, then random operations with random gaps and back-pressure on the reply, every reply checked against the model. 10^6 operations pass at 32 and 64 stages, 3×10^5 at 512. Three mutations (a take that leaves a bit set, a wake range one short, done counted only with rerun) each fail it.
+- **Synthesis alone** (`rtl/koibl_sched/synth.sh`, out of context on the KV260's part): 64 stages 734 LUTs and 248 FFs, 32 stages 424 and 215, with 22.8 ns of slack at 40 MHz. Eight units of 64 are about 5.9k LUTs, at the low end of §4's estimate.
+- **The x86 suite on the model under jitter** passes every test (`KOIBL_CPU_HWSCHED=1 SEEDS=2 scripts/koibl-cpu-test.sh`, `logs/h1-cpu-hwsched.txt`; bringup.md B42).
+
 ## 4. Design: the scheduler unit
+
+### 4.0 Design C, as chosen: stealing over home words in DRAM
+
+*From user*: "Design C". §4.0 describes the chosen design. The subsections after it (placement, state, operations, from "Where it sits" on) describe the per-tile unit with its own ready bits. That is design B, the fallback, and H1 built it (§3.2). Where they differ, §4.0 holds.
+
+**The state, all in DRAM.** The host lays it out per cell, and tile 0's setup initializes it:
+
+| Word | Per | What |
+|---|---|---|
+| `home_ready[t][w]` | tile t, word w | bit b: home stage 32w + b of tile t is maybe runnable |
+| `home_run[t][w]` | tile t, word w | bit b: a tile is running that stage |
+| `allow[thief][t][w]` | pair of tiles | bit b: the thief may run that stage (its tile rectangle) |
+| `summary` | cell | bit t: tile t's home words may hold ready work (a hint) |
+| `done_count` | cell | as today |
+
+- **Spread over banks.** Each tile's ready and running words share one 32-byte line of their own, and the host spreads the tiles' lines over different vcache banks, so a tile's takes from its own words don't contend with the others'.
+- **No stage limit.** A tile's home stages take as many words as they need, so there is no N per unit (Q2 goes away).
+
+**A take**, the tile's one load from its unit:
+
+1. **Home first.** Load `home_ready[me][w]` and `home_run[me][w]` together. A candidate is a bit that is ready and not running, lowest first, so downstream first.
+2. **Claim:** `amoand(&home_ready[me][w], ~bit)`. If the old value doesn't hold the bit, another tile took it: try the next candidate.
+3. **Mark it running:** `amoor(&home_run[me][w], bit)`. If the old value already holds the bit, the stage is running on another tile. A wake set its ready bit during that run. Give the bit back with `amoor(&home_ready[me][w], bit)` and try the next candidate.
+4. **Steal.** If the home words have nothing, load `summary`, and from the tiles after this one, in turn, take from tile v's words the same way. The candidates are masked with `allow[me][v]`, so the tile rectangles still hold.
+5. **Reply** with the stage's number, its home and bit, which the tile maps to the stage's descriptor in DRAM. Reply −1 when there is nothing, and −2 once `done_count` reaches the cell's stage count.
+
+It costs about three dependent round trips at home, about 50 cycles, and a few more for a steal. Steps cost thousands of cycles. What P4 showed is costly is code on the tile, and that leaves the tile either way.
+
+**A release**, the tile's one store:
+
+- **rerun:** `amoor(&home_ready[h][w], bit)`, and `amoor(&summary, 1 << h)`.
+- **Then always** `amoand(&home_run[h][w], ~bit)`.
+- **done:** `amoadd(done_count, 1)`.
+
+**A wake** (from a commit, a pop, a close, the queue table or a host) is `amoor` on the stage's home ready word and on `summary`. Wakes go to the home, wherever the stage last ran.
+
+**Why no stage runs twice and no wake is lost**
+
+- **The claim:**
+  - Only an `amoand` that clears a set bit wins a stage.
+  - Only the winner of the running bit runs it; one that finds the running bit set gives the ready bit back.
+  - So at most one tile runs a stage at a time.
+- **No wake is lost:**
+  - A wake during a run sets the ready bit.
+  - The bit stays set through the run's release, because a release only clears the running bit, and the stage is taken again.
+  - A thief that grabs that bit while the stage still runs puts it back. That costs a spurious claim, never a lost bit.
+- **The summary word is only a hint.** A tile always looks at its own home words first, so work is never lost through a stale summary bit, only a steal is delayed. A unit clears its summary bit when it finds its home words empty, then looks again and sets the bit back if they no longer are: the clear-then-test of M14's `idle_bit`, now in hardware.
+
+**Affinity.** A stage runs on its home tile while that tile has the time, so its code stays in that tile's I-cache. It moves only when another tile is idle. Placement chooses homes (H0's `KOIBL_PIN` rule to start, by cost later: Q11). A bad home only costs some steals.
+
+**The queue table (§5) is unchanged.** Each queue's counters live in its owner unit's table, the consumer's home tile, and whichever tile runs a producer or consumer sends that unit its operations. The table's crossings wake through `amoor`s on home words, as above.
+
+**The unit's RTL** is a small state machine with a request port to the network (atomics and loads to the vcaches) and its tile's take and release port. Its registers hold its home words' base, the summary's and `done_count`'s addresses, the word count and the tile count. It has no stage SRAM.
+
+**The software path** can run the same protocol. The x86 model uses real atomics (`__atomic_fetch_and`). Tiles without the unit keep the M14 masks, because the core has no `amoand`.
+
 
 ### Where it sits
 
@@ -242,7 +328,7 @@ This is H6, after H4 and H5, and only if H3 and H4's numbers show the I-cache is
   - one unit for both cells;
   - a unit beside every tile.
   The user chose the last, partitioned by pinning (§2, §4): "I like option 1, and I think it is a fine tradeoff."
-- **Q2. N, the stages a unit holds.** This is a hardware limit again, after M14 removed the software one, but per tile: 32 or 64 stages on one tile is far beyond any program so far. The host refuses a placement that puts more on a tile, as `koibl_run` refuses others.
+- **Q2. N, the stages a unit holds** (design B only; design C has no N, §4.0). This is a hardware limit again, after M14 removed the software one, but per tile: 32 or 64 stages on one tile is far beyond any program so far. The host refuses a placement that puts more on a tile, as `koibl_run` refuses others.
 - **Q3. Held replies (sleep).** The unit holds its idle tile's take until a bit is set. The tile stalls on the load, which is the sleep M14's Q6 wanted. Each unit has one tile, so it holds at most one pending take, and the end of a run (`done == n`) releases it. Does a stalled load stop the tile from taking interrupts or the host's resets?
 - **Q4. Out-of-order commits** in the queue unit: how big a window per queue, and what happens when it fills (the producer waits for its reply).
 - **Q5. Atomics the core doesn't issue.** Is the unit's use of `amoadd` and `amoor` with new meanings enough, or would `amoand` and min/max from the vanilla core make the operations simpler? Adding them to the core is a change to bsg_manycore's decode (a patch), and it would also give the software masks their `amoand`.
@@ -255,4 +341,12 @@ This is H6, after H4 and H5, and only if H3 and H4's numbers show the I-cache is
   - Then as a fixed table per tile (*from user*: "Also, you can limit the number of queues per tile to something reasonable"): 32 queues owned per tile, refused above that. That costs no misses or evictions, and is much less RTL (§5).
 - **Q8. The table's size.** 32 entries per tile to start. The programs' counts decide whether that should be 16 or 64: the queues each tile owns after placement, from the host's layout across the board set and kvg D4 F4.
 - **Q9. The shared link.** How the socket wrapper splits incoming requests between the core and the unit (by address) and merges what both send out: the core's remote loads and stores, the unit's replies, its wake packets, and its loads and stores of the queue headers at setup and flush. That needs a small arbiter, and credits counted for both. And how long the core takes to reach its own unit, out to the router and back, against a DMEM access (cosim measures it).
-- **Q10. Pinning's cost.** A stage can't move to an idle tile, so a cell runs only as fast as its busiest tile. H0 measures how much that is on the board set and kvg, on today's software. If a program loses a lot, the host can place by cost (instances of the heavy proto on separate tiles, light stages together), or run more instances of the heavy proto, one per tile, since protos make that one number.
+- **Q10. Pinning's cost.** A stage can't move to an idle tile, so a cell runs only as fast as its busiest tile. H0 measured it (§3.1): 0–13% on kvg and kvg2 with every instance on its own tile, protos mixed per tile (draw k and fine k on tile k at D4 F4), against 1.77× for M14's whole-proto split. The board set loses most where stages are few or uneven against the tiles (backends 1.6, kvg2 G2 F3 across cells 1.55).
+  - **Over-decomposed bands** (*from user*, via the side chat: F = 8 and 16, fine f on tile f mod 4) **can't be built today:** a stage has at most 4 inputs and 4 outputs (`KOIBL_STAGE_IO`, part of the descriptor and the tiles' 32-word stage image), so a draw feeds at most 4 fines and a fine reads at most 4 draws. Two things already do part of what it is for: kvg's bands are interleaved by tile row (row r belongs to fine r mod F), so every fine already holds dense and sparse rows; and at D4 F4 pinning costs 2.7%. Wider ports are a runtime change (descriptor, image, `KOIBL_LOCAL_IO`, the worker's port loops), to weigh if a program needs more than 4 instances per tile.
+  - **The cheap next step:** start each proto's instances at the least-loaded tile, not tile 0, so protos with fewer instances than tiles fill different tiles (kvg2 G2 F3 across cells: loads 2, 2, 1, 1 instead of 2, 2, 2, 0).
+  - **Later, if those aren't enough:**
+    - *placement by cost:* the host spreads instances by measured or estimated per-band or per-draw cost;
+    - *dynamic draws:* draws claim the next draw item from a shared counter (`koibl_count_claim`) instead of following the static owner table, and the end-of-draw marker tells each fine which draw instance sent draw d.
+- **Q11. Placement: choosing homes.** With stealing, placement affects how often a stage runs away from home, and so its I-cache affinity, not whether it runs. The H0 rule (instance i on tile i mod the rectangle's tiles) is the start. Placement by cost (measured per-stage cycles from the units' counters), and kvg's band boundaries chosen per scene for equal work, come after H3's numbers.
+- **Q12. Steal policy.** Which victim first: the next tile in turn, or the one whose summary bit has been set longest. Whether a steal takes one stage or several. Whether a tile waits a few rounds before stealing, to keep affinity, and whether it prefers its own protos' stages, which share code already in its I-cache. Cosim and the board decide.
+- **Q13. The vcache `amoand` patch.** Whether `vcache_amo_support_p` can be set from the pod or machine (a parameter passed down) or needs a default changed in `bsg_manycore_tile_vcache.sv` (a patch), and that the vcache's `amoand` returns the old value as `amoor` does. A cosim check before H2.

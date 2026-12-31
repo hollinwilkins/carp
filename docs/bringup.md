@@ -1919,3 +1919,13 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 - **The vanilla core has no `amoand`** (as R3 says: the vcache has `amoswap`, `amoadd` and `amoor`). The first P3 build hung on it. A bit stays set while its stage runs, a claim word keeps two tiles off one stage, and only the claim's holder clears the bit, with `amoadd`.
 - `__builtin_ctz` on the tiles calls libgcc's `__ctzsi2`, which the linker put on the hot runtime's I-cache lines. koibl uses an inline loop.
 - Board steps now have timeouts in `scripts/hb-arm.sh`: copy 60 s, build 120 s, load 90 s. A wedged board (one needed a power cycle during P4) fails a run instead of hanging it.
+
+#### B42. Pinning's cost, and the scheduler unit alone (M15 H0–H1, 2026-12-30)
+
+[milestone15.md](planning/milestone15.md) §3.1–3.2.
+- **Pinning every instance to one tile** (`KOIBL_PIN=1`) costs kvg and kvg2 0–13% on shapes-16-256: D4 F4 1.027 in one cell, 1.009 across cells. M14's 58.0M "pinned" figure was the draws on one tile column and the fines on the other (`KVG_CONFIGS=8`, 1.77× again here), a whole-proto split rather than per-instance pinning. In the board set, pinning loses where the stages are few or uneven against the tiles: backends 1.6×, kvg2 G2 F3 across cells 1.55×, yield w=2/3 1.3×.
+- **kvg's F can't go past 4:** a stage has at most 4 inputs and 4 outputs (`KOIBL_STAGE_IO`, in the descriptor and the tiles' stage image), so over-decomposed bands need wider ports first.
+- **`-Os` for the runtime alone** shrinks the hot code by 412 B and makes almost everything slower (g1 1.12–1.19×, backends 1.3×). Switch gains (0.75×). This rules out code size alone as the cost: -Os code runs more instructions per step. Dropped.
+- **Running a runnable stage again in place** (`-DKOIBL_RERUN`): handles across cells 0.77×, but switch 1.25× and g1 stream 1.04–1.06×. Off.
+- **The scheduler unit, design B** (`rtl/koibl_sched/`; the user then chose design C, stealing over home words in DRAM, milestone15.md §4.0): its RTL agrees with koibl.h's C model on 10^6 random operations (32 and 64 stages; 3×10^5 at 512) in a Verilator testbench, and synthesizes alone to 734 LUTs and 248 FFs for 64 stages with 22.8 ns slack at 40 MHz.
+- **The x86 runtime on the model** (`KOIBL_CPU_HWSCHED=1`: one unit per tile, every stage pinned): `KOIBL_CPU_HWSCHED=1 SEEDS=2 scripts/koibl-cpu-test.sh` passes every test (`logs/h1-cpu-hwsched.txt`). The model runs on each test's ready-mask runs: once as written, then 2, 3 and 8 threads under jitter for 2 seeds. Its scan runs are unchanged.
