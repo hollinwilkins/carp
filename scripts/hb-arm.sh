@@ -24,7 +24,8 @@
 # (default for manycore: board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel;
 # pod_X1Y1_mesh_X4Y2_hbm_one_pseudo_channel is the 4x2; for hammerblade,
 # replicant's 2x2); HB_FW: the firmware to load (default manycore2c for the
-# two-cell machine, manycore2ck for its _koibl twin, else the design). The runtime is per design, so
+# two-cell machine, manycore2ck for its _koibl twin, manycore2ctx for a
+# program built with -DKOIBL_HWCTX, else the design). The runtime is per design, so
 # manycore2c shares manycore's.
 # bsg_tiles_X/Y: the cell's tile group (default the whole mesh).
 # HB_ENV: variables for the program, e.g. HB_ENV="KOIBL_BACKEND=cpu KOIBL_DEBUG=1".
@@ -45,6 +46,7 @@ fi
 MACHINE="$(cd "$MACHINE" && pwd)"
 # the firmware: the two-cell machine is manycore2c, with koibl's tiles
 # (milestone15.md, H3) manycore2ck; any other is its design's
+FW_ASKED="${HB_FW:-}"
 if [[ -z "${HB_FW:-}" ]]; then
     case "$(basename "$MACHINE")" in
         pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel) HB_FW=manycore2c ;;
@@ -92,6 +94,11 @@ do_run() {
     local src="$REPO/tests/$prog/$prog.c"
     [[ -f "$src" ]] || src="$REPO/examples/$prog/$prog.c"
     [[ -f "$src" ]] || { echo "no tests/$prog/$prog.c or examples/$prog/$prog.c" >&2; exit 1; }
+    # -DKOIBL_HWCTX programs need the tiles with hardware contexts (rtl/koibl_ctx)
+    if [[ " $* " == *" -DKOIBL_HWCTX "* && "$HB_FW" != manycore2ctx ]]; then
+        [[ -z "$FW_ASKED" ]] || { echo "hb-arm: -DKOIBL_HWCTX runs on HB_FW=manycore2ctx, not $HB_FW" >&2; exit 1; }
+        export HB_FW=manycore2ctx
+    fi
     local out="$REPO/build/koibl/$prog-arm" defs=(-DKOIBL_HB_TG_X="$TX" -DKOIBL_HB_TG_Y="$TY")
     bsg_tiles_X="$TX" bsg_tiles_Y="$TY" "$REPO/koibl/driver/koiblcc" "$src" --cuda --no-cpu --machine "$MACHINE" \
         -o "$out" "$@" >/dev/null
