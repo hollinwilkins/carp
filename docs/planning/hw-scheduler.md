@@ -125,7 +125,7 @@ for (;;) {
 }
 ```
 
-This replaces the worker loop's mask code, the claim and its release, `idle_bit`, `runnable`, `low_bit` and the `mine`/`batched` masks. The wake helpers become one store each (`wake_c` stores a queue's consumer range). Measured (§4.1): about 580 B of the step path goes. That is less than the masks added (920 B), because the wake rules on commit and pop stay in software until the queue cache.
+This replaces the worker loop's mask code, the claim and its release, `idle_bit`, `runnable`, `low_bit` and the `mine`/`batched` masks. The wake helpers become one store each (`wake_c` stores a queue's consumer range). Measured (§4.1): about 580 B of the step path goes. That is less than the masks added (920 B), because the wake rules on commit and pop stay in software until the queue table.
 
 ### 4.1 What it saves, measured
 
@@ -136,10 +136,10 @@ These are size mocks, not working code. On the P4 header (94403b3), each unit op
 | Scan | 4,800 B | 4,424 B | −920 B |
 | Masks (P4) | 5,680 B | 5,344 B | — |
 | Scheduler unit | 5,288 B | 4,760 B | −584 B |
-| Scheduler unit and queue cache | 4,440 B | about 3,700 B | about −1,650 B |
+| Scheduler unit and queue table | 4,440 B | about 3,700 B | about −1,650 B |
 
 - **The scheduler unit alone:** the worker loop goes from 624 B to 352 B, and `idle_bit` (164 B) and `runnable` (148 B) leave the path.
-- **The queue cache:** `koibl__commit` goes from 640 B to 288 B and `koibl__try_pop` from 820 B to 392 B. `commit_wake` (172 B), `wake_c` and most of `give_back` go too. The mock still links those three, so the table's step path takes them off by hand.
+- **The queue table:** `koibl__commit` goes from 640 B to 288 B and `koibl__try_pop` from 820 B to 392 B. `commit_wake` (172 B), `wake_c` and most of `give_back` go too. The mock still links those three, so the table's step path takes them off by hand.
 - **What remains**, about 3.7 KB:
 
 | Part | Size |
@@ -172,7 +172,7 @@ Tiles name a queue by its owner tile's queue number i (0 to 31) and send to the 
 - **close(i):** one producer fewer (`open`); at zero, the consumers wake.
 - **flush:** at a run's end (or when the host asks) the unit writes every dirty entry back to its header, so the host's reads (`hwm`, the counters after a run) see the same values as today.
 - **The sequence words go away.** They exist only because software can't make reserve, write and publish one step (bringup.md B27). The unit orders every operation on a queue.
-- **The wake-ups move into hardware.** The unit sees every crossing (ready reaching the consumers' batch, credits returning past a producer's bound, a close), so it sets the ready bits itself. `commit_wake`, `wake_ready`, `wake_credits`, the `wk_*` fields and the 8-bit bound caches go. The wake data (the consumers' and producers' stage ranges, the batch, the bounds) is part of the cached entry.
+- **The wake-ups move into hardware.** The unit sees every crossing (ready reaching the consumers' batch, credits returning past a producer's bound, a close), so it sets the ready bits itself. `commit_wake`, `wake_ready`, `wake_credits`, the `wk_*` fields and the 8-bit bound caches go. The wake data (the consumers' and producers' stage ranges, the batch, the bounds) is part of the table entry.
 
 ### The table
 
@@ -191,7 +191,7 @@ Commits and frees can arrive out of ticket order (several producers or consumers
 
 ### 5.1 The whole scheduler (*from user*: "Could we move the entire scheduler into RTL?")
 
-Most of it can move, but not all of it. With both units, the unit knows each queue's counters and each stage's bit, so the remaining software decisions can move too, if the unit also holds each stage's descriptor (ports, bounds, batch, kinds) as another cache over the stage array in DRAM:
+Most of it can move, but not all of it. With both units, the unit knows each queue's counters and each stage's bit, so the remaining software decisions can move too, if the unit also holds each stage's descriptor (ports, bounds, batch, kinds) as a table of its own tile's stages (at most N, Q2), filled at setup:
 
 - **Runnability.** A take returns only a stage with work and room: the unit compares ready with the batch and credits with the bounds itself. `has_work`, `has_room`, `poll`'s tests and the batch rules (Q2 of M14) leave the tiles.
 - **Reservations at the take.** The unit reserves every output's room, and assigns its tickets, before it replies. The reserve loop and its undo in `try_step` go.
@@ -209,7 +209,7 @@ What it would leave on a tile is take, the step, the coroutine switch, the inlin
 
 The cost is the unit's size and its verification:
 
-- **The unit grows** into a stage descriptor cache, the counter cache, a writer of io blocks (about 30 stores into a tile's DMEM per take, some tens of cycles, against today's software fetch), and every koibl rule: downstream-first priority, batches, bulk mode, closes and `final`, `koibl_yield_on`.
+- **The unit grows** into a stage table, the queue table, a writer of io blocks (about 30 stores into a tile's DMEM per take, some tens of cycles, against today's software fetch), and every koibl rule: downstream-first priority, batches, bulk mode, closes and `final`, `koibl_yield_on`.
 - **Errors get harder to see:** a wrong rule in RTL shows only through a test. The C model (§6) carries that weight.
 
 This is H6, after H4 and H5, and only if H3 and H4's numbers show the I-cache is still the limit.
