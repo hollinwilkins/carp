@@ -292,7 +292,8 @@ __stage__ void kvg_fine(fine_t *s, koibl_io *io) {
 
 typedef struct { int D, F, workers, bulk; } config;
 // KVG_CONFIGS 0: the check set; 1: the P4 sweep (workers, then D x F at 4
-// workers). A bulk run sizes its queues from the last streaming run with
+// workers); 2: the multi-cell check; 4: the memory comparison (B20's
+// streaming and bulk D2 F2 w4; F = 2 keeps the bound at 64, so it spreads). A bulk run sizes its queues from the last streaming run with
 // the same D and F, so each bulk config follows one.
 #ifndef KVG_CONFIGS
 #define KVG_CONFIGS 0
@@ -302,6 +303,8 @@ static const config configs[] = {
     { 1, 1, 1, 0 }, { 2, 2, 4, 0 }, { 2, 2, 4, 1 }, { 1, 3, 4, 0 }, { 3, 1, 4, 0 },
 #elif KVG_CONFIGS == 2
     { 2, 3, 8, 0 },                 // the multi-cell check (KVG_SPREAD): 8 workers per cell
+#elif KVG_CONFIGS == 4
+    { 2, 2, 4, 0 }, { 2, 2, 4, 1 },
 #else
     { 2, 2, 1, 0 }, { 2, 2, 1, 1 }, { 2, 2, 2, 0 }, { 2, 2, 3, 0 }, { 2, 2, 4, 0 }, { 2, 2, 4, 1 },
     { 1, 1, 4, 0 }, { 1, 2, 4, 0 }, { 1, 3, 4, 0 }, { 1, 3, 4, 1 }, { 1, 4, 4, 0 }, { 2, 1, 4, 0 }, { 3, 1, 4, 0 },
@@ -442,7 +445,9 @@ int main(void) {
     koibl_print(" alphas="); koibl_print_u(hd->alphas_n);
     koibl_print(" cells="); koibl_print_u((uint64_t)n_cells); koibl_print("\n");
     int bad = 0;
-    for (unsigned i = 0; i < sizeof configs / sizeof configs[0]; i++) bad += run(&configs[i], KVG_PNG && i == 0);
+    for (unsigned i = 0; i < sizeof configs / sizeof configs[0]; i++)
+        if (!(n_cells > 1 && configs[i].bulk))   // bulk mode keeps its queues in one cell
+            bad += run(&configs[i], KVG_PNG && i == 0);
     koibl_print(bad ? "kvg: FAIL\n" : "kvg: PASS\n");
     koibl_exit(bad);
 }

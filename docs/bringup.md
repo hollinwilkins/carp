@@ -1089,7 +1089,7 @@ baselines from `kvg-tool gpu` and `kvg-tool scene` in
 `build/kvg/baselines/gpu-cpu.txt`). Eight generated scenes: 16 to 1,024
 random filled and stroked shapes at 256² and 512². All 19 configs of every
 scene are byte-identical to koivg's CPU backend. These are M3's numbers,
-built before B19's `fmin.s`/`fmax.s`.
+built before B19's `fmin.s`/`fmax.s`. Rerun on manycore2c in B39: the same memory.
 
 Time, in millions of manycore cycles (2×2 tiles; *w* = worker tiles):
 
@@ -1820,3 +1820,53 @@ platform."
     BlackParrot's round trip is 2,979 cycles (M10: 4,756).
   - A direct producer spills to an overflow ring in its own DRAM when the
     ring between cells is full (kvg2 across cells −7.3%).
+
+#### B39. B20's memory comparison again, on manycore2c (2026-12-30)
+
+*From user*: rerun the streaming/bulk comparison on the 2×2×2 grid.
+`KVG_CONFIGS=4 scripts/kvg-sweep.sh` (stream and bulk D2 F2 w4; the ARM is
+the host now; `KVG_SPREAD=1`: draws in cell 0, fine in cell 1). Results in
+`build/kvg/sweep-m4c1/` (one cell) and `build/kvg/sweep-m4c2/` (two cells).
+Every run is byte-identical. Bulk can't spread: `koibl_run` refuses bulk
+queues between cells, so kvg skips bulk configs when it spreads. GPU
+columns are B20's (RTX 2080 SUPER; not rerun).
+
+Memory:
+
+| Scene | GPU used | GPU allocated | Streaming, 1 cell | Streaming, 2 cells | Bulk, 1 cell | Draw temp, peak |
+|---|---|---|---|---|---|---|
+| shapes-16-256 | 52.9 KB | 224 KB | 4.0 KB | 4.0 KB | 18.0 KB | 10.8 KB |
+| shapes-16-512 | 97.4 KB | 416 KB | 4.0 KB | 4.0 KB | 37.2 KB | 19.8 KB |
+| shapes-64-256 | 211 KB | 832 KB | 4.0 KB | 4.0 KB | 68.5 KB | 15.0 KB |
+| shapes-64-512 | 299 KB | 896 KB | 4.0 KB | 4.0 KB | 117.8 KB | 21.1 KB |
+| shapes-256-256 | 714 KB | 3,328 KB | 4.0 KB | 4.0 KB | 234.5 KB | 15.9 KB |
+| shapes-256-512 | 1,422 KB | 3,584 KB | 4.0 KB | 4.0 KB | 533.8 KB | 24.9 KB |
+| shapes-1024-256 | 3,170 KB | 13,312 KB | 4.0 KB | 4.0 KB | 1,014.2 KB | 19.7 KB |
+| shapes-1024-512 | 5,668 KB | 14,336 KB | 4.0 KB | 4.0 KB | 2,120.5 KB | 28.9 KB |
+
+Time, millions of cycles (40 MHz):
+
+| Scene | Stream, 1 cell | Bulk, 1 cell | Bulk vs stream | Stream, 2 cells | B20 stream (2×2, M3 runtime) |
+|---|---|---|---|---|---|
+| shapes-16-256 | 59 | 63 | +5.9% | 56 | 66 |
+| shapes-16-512 | 216 | 223 | +3.0% | 200 | 237 |
+| shapes-64-256 | 123 | 130 | +5.8% | 113 | 141 |
+| shapes-64-512 | 364 | 379 | +4.1% | 328 | 401 |
+| shapes-256-256 | 264 | 297 | +12.4% | 244 | 309 |
+| shapes-256-512 | 791 | 843 | +6.7% | 637 | 851 |
+| shapes-1024-256 | 912 | 1,016 | +11.4% | 791 | 1,077 |
+| shapes-1024-512 | 2,178 | 2,260 | +3.7% | 1,623 | 2,319 |
+
+- **Memory is B20's to the word.** Streaming holds 4 KB of queues on every
+  scene, in one cell or two (the four queues' bound, 256 words each). Bulk
+  holds 18 KB to 2.1 MB, and the GPU 53 KB to 5.7 MB (14 MB allocated).
+  Across cells, the bridge rings come on top of that, and their size is
+  fixed: the 1 KB DMEM arena (`KOIBL_BRIDGE_WORDS`) and a direct
+  producer's 4 KB DRAM spill ring (`KOIBL_BRIDGE_SPILL_WORDS`). `qsum`
+  doesn't count them.
+- **Streaming is now faster than bulk on every scene, by 3–12%**. In B20 the
+  two were within ±5%. The cause wasn't measured.
+- **Two cells are 5–25% faster than one.** The gain is largest on the
+  biggest scene, with fine in the second cell.
+- The current runtime (B19's `fmin.s`/`fmax.s`, blocking stages, `koibl_io`
+  ports, the ARM host) is 6–15% faster than B20 on one cell.
