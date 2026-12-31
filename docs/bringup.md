@@ -1943,7 +1943,16 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 - **`koibl_tile`** (`rtl/koibl_sched/koibl_tile.sv`, hetero type 9): the stock vanilla core, the design C unit and its `bsg_manycore_endpoint_standard`, joined to the router by a switch. Tile EPA words 0x2000–0x20ff go to the unit, from the network or straight from the tile's own core. The unit's DRAM atomics use reg_id 31, and a core load or atomic into x31 waits while the unit has one out. The router's P port is plain valid/ready for any type but 0, so the switch gives the core the credits a vanilla router would.
 - **Two traps:**
   - `bsg_manycore_endpoint_standard` takes only loads, stores and amoswap. The unit's port is loads (TAKE, config) and stores (RELEASE, WAKE), so that is enough.
-  - zynq-parrot's manycore-example top passes no `hetero_type_vec_p` to the pods, so every tile on the board is type 0 whatever the machine says. `patches/zynq-parrot/0008` passes it.
+  - zynq-parrot's manycore-example top passes no `hetero_type_vec_p` to the pods, so every tile on the board is type 0 whatever the machine says. Passing it doesn't help either, because synthesis can't see the parameter (B45).
 - **Machines:** `patches/replicant/0005`, `0006` (one and two cells of koibl_tiles in bigblade-verilator); `board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel_koibl` (manycore2c with type 9). The vcache `amoand` patch must be applied.
 - **Cosim** (`scripts/hb-cosim-set.sh`, `KOIBL_SET_ARGS=-DKOIBL_HWSCHED`): `tests/multicell/hwsched` (the unit alone) and the board set's programs pass, one cell and across two. The unit endpoints print "counter overflow" once at time 3330, before reset is raised. It is harmless.
 - **Cosim is slow for these:** about 2–25 minutes per program at board sizes (prefix-sum 24 min), against seconds on the board. g1 needs `-DN_IDS=256`. `-DN=...` breaks prefix-sum's host build: `N` is used elsewhere.
+
+#### B45. manycore2ck: the bitstream and the board set (M15 H3, 2026-12-31)
+
+[milestone15.md](planning/milestone15.md) §3.5.
+- **Tile types on the FPGA:** upstream hides `hetero_type_vec_p` from synthesis (`ifndef SYNTHESIS` in pod_mesh_array, pod_mesh_row, pod_mesh), so every tile takes `bsg_manycore_tile_compute_array_mesh`'s default. `patches/zynq-parrot/0008` (now only `Makefile.hardware`) swaps in `rtl/koibl_sched/bsg_manycore_tile_compute_array_mesh.sv`, a copy that defaults to type 9, when `KOIBL_TILE_RTL` is set (hb-fpga.sh sets it for a `_koibl` machine). The Makefile's DEFINES don't reach Vivado as Verilog defines.
+- **Vivado ran out of memory:** synthesis with koibl_tiles takes 18.9 GB plus four 2.6 GB parallel-synthesis helpers. A `~/.Xilinx/Vivado/Vivado_init.tcl` with `set_param general.maxThreads 1` and `catch { set_param synth.maxThreads 1 }` removes the helpers. Use it only for the build, then delete it. `THREADS=4` doesn't help. The build takes 51 min.
+- **Cost:** 93,310 LUTs (79.7%) against 78,277, so 1.9k LUTs per tile, and CLBs 97.5% used. WNS +11.94 ns.
+- **Firmware:** `HB_APP=manycore HB_FW=manycore2ck scripts/hb-board.sh package firmware`. hb-arm loads manycore2ck for the `_koibl` machine. The GP0 map and the machine header are the same as manycore2c's.
+- **The board set passes** on manycore2ck, with and without `-DKOIBL_HWSCHED`. Its switch alone costs 4–14% on memory-bound programs: every core packet passes through a FIFO. The unit's own effect ranges from 0.86 (switch) to 1.17 (kvg2-spread).

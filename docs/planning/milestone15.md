@@ -1,6 +1,6 @@
 # Milestone 15: koibl's scheduler in RTL
 
-Status: **in progress** (2026-12-31): H0 done (§3.1); H1 (design B, §3.2) and H1c (design C, §3.3) done; H2 (§3.4) done in cosim, one cell and two; H3 next (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
+Status: **in progress** (2026-12-31): H0 done (§3.1); H1 (design B, §3.2) and H1c (design C, §3.3) done; H2 (§3.4) done in cosim, one cell and two; H3 (§3.5) bitstream and board set done, the tile's switch costs 4–14% and gets a bypass next (H3b) (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -158,6 +158,50 @@ Same programs, same machines, stock tiles (A) against koibl_tiles with `-DKOIBL_
 | handles-spread, two cells | 956k | 1,024k | 1.07 |
 
 Where a tile mostly switches between a few stages (switch, yield, backends, prefix-sum), the unit wins 6–28%: the step path is shorter and there is no claim word. Where steps are short and many tiles chase the same stages (handles, spill, g1 at w=1), it loses 6–13%. Each take there is a chain of dependent DRAM operations (about 16 cycles each), and the next TAKE also waits behind the previous release's atomics. The second version's cuts are aimed at those.
+
+### 3.5 H3: the bitstream and the board set (2026-12-31)
+
+- **The bitstream** (`manycore2ck`: manycore2c with koibl_tiles, `board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel_koibl`, `scripts/hb-fpga.sh`):
+  - **Every tile's type comes from a copy of the array.** zynq-parrot's top can't set the tiles' hetero types: upstream hides `hetero_type_vec_p` from synthesis (`ifndef SYNTHESIS` in pod_mesh_array, pod_mesh_row and pod_mesh), so on the FPGA every tile takes `bsg_manycore_tile_compute_array_mesh`'s default. `rtl/koibl_sched/bsg_manycore_tile_compute_array_mesh.sv` is a copy whose default is type 9. `patches/zynq-parrot/0008` swaps it in, with our socket and the unit's files, when `KOIBL_TILE_RTL` is set. hb-fpga.sh sets it for a `_koibl` machine. Vivado's flow doesn't pass the Makefile's DEFINES on as Verilog defines, so a define can't do it.
+  - **Vivado's memory:** stock manycore2c's synthesis peaks at 15.5 GB. With koibl_tiles it reached 18.9 GB, plus four parallel-synthesis helpers of 2.6 GB each, more than this host's 30 GB of RAM and 8 GB of swap. `set_param general.maxThreads 1` and `synth.maxThreads 1`, in a `Vivado_init.tcl` kept only for the build, remove the helpers. `THREADS=4` doesn't. The build then takes 51 minutes.
+  - **Utilization and timing** (placed and routed, 40 MHz):
+
+    | | manycore2c | manycore2ck | added |
+    |---|---|---|---|
+    | CLB LUTs | 78,277 (66.8%) | 93,310 (79.7%) | 15,033, about 1.9k per tile |
+    | CLB registers | 24,684 | 29,628 | 4,944 |
+    | LUT as memory | 8,614 | 11,144 | 2,530 (the switch's FIFOs) |
+    | CLBs used | 88.3% | 97.5% | |
+    | BRAM tiles, DSPs | 44, 16 | 44, 16 | 0 |
+    | WNS | +12.05 ns | +11.94 ns | |
+
+    Timing has 12 ns of slack in a 25 ns period, but CLBs are 97.5% used. A unit with a queue table (H4) won't fit beside 8 tiles as it is. It would need a smaller unit, fewer tiles, or a part with more fabric.
+- **The board set** (`scripts/koibl-board-set.sh`, all 15 programs): it passes on both firmwares, with and without `-DKOIBL_HWSCHED`. A is stock manycore2c with the software scheduler (`logs/h3-set-base.txt`), K is manycore2ck with the software scheduler (`logs/h3-set-ck-sw.txt`), and H is manycore2ck with the unit (`logs/h3-set-hwsched.txt`). Cycles are tile cycles, so lower is better:
+
+  | Program | A | K | H | K/A | H/K | H/A |
+  |---|---|---|---|---|---|---|
+  | switch, cycles per switch | 702 | 747 | 642 | 1.06 | 0.86 | 0.91 |
+  | yield w=1 | 2.125M | 2.257M | 2.223M | 1.06 | 0.98 | 1.05 |
+  | yield w=4 | 1.111M | 1.179M | 1.171M | 1.06 | 0.99 | 1.05 |
+  | g1 stream w=1, cycles/item | 438.89 | 468.89 | 486.31 | 1.07 | 1.04 | 1.11 |
+  | g1 stream w=4 | 116.73 | 125.58 | 128.39 | 1.08 | 1.02 | 1.10 |
+  | g1 bulk w=4 | 285.43 | 291.50 | 291.64 | 1.02 | 1.00 | 1.02 |
+  | prefix-sum | 6.851M | 6.845M | 6.838M | 1.00 | 1.00 | 1.00 |
+  | backends, hb default | 0.456M | 0.522M | 0.508M | 1.14 | 0.97 | 1.11 |
+  | handles | 1.279M | 1.335M | 1.490M | 1.04 | 1.12 | 1.16 |
+  | spill | 4.703M | 5.383M | 6.035M | 1.14 | 1.12 | 1.28 |
+  | hostq_bench stream w=4 | 536.78 | 533.92 | 534.54 | 0.99 | 1.00 | 1.00 |
+  | g1-spread stream w=4 | 124.86 | 135.42 | 147.43 | 1.08 | 1.09 | 1.18 |
+  | hostq-spread w=4 | 8.167M | 8.167M | 8.185M | 1.00 | 1.00 | 1.00 |
+  | handles-spread | 3.037M | 3.300M | 3.165M | 1.09 | 0.96 | 1.04 |
+  | kvg-spread | 30.687M | 32.777M | 32.842M | 1.07 | 1.00 | 1.07 |
+  | kvg2-spread | 16.067M | 16.971M | 19.857M | 1.06 | 1.17 | 1.24 |
+  | kvg2-order-spread | 17.739M | 18.965M | 19.104M | 1.07 | 1.01 | 1.08 |
+
+- **What it shows:**
+  - **The tile itself costs 4–14% (K/A)** on everything that waits on memory. prefix-sum and the host-bound programs are flat. Every packet the core sends or gets passes through one of the switch's FIFOs, so a remote load's round trip is 2 cycles longer than on a stock tile. That is pure overhead, and it comes first: the core's traffic needs a path past the FIFOs (H3b).
+  - **The unit itself (H/K)** wins where a tile switches among a few stages (switch 0.86, backends 0.97, handles-spread 0.96). It is level on yield, g1 bulk and kvg, and loses where steps are short and tiles contend (handles and spill 1.12, g1-spread 1.09, kvg2-spread 1.17). In those, every take is a chain of dependent DRAM atomics, about 4 at home, and in this version every stage of a cell has the same home. The summary bit and placement by home (H2b) are aimed there.
+  - **Cosim got the direction right** (§3.4.1) for switch, yield, prefix-sum and backends. It was more optimistic for the unit than the board is, because cosim's DRAM latency differs.
 
 ## 4. Design: the scheduler unit
 
