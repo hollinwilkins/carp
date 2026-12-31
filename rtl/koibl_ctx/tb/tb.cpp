@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
     auto R = [&](unsigned n) { return (unsigned)(rng() % n); };
     Vkoibl_ctx_unit t;
     auto tick = [&] { t.clk_i = 1; t.eval(); t.clk_i = 0; t.eval(); };
-    long bad = 0, sw = 0, self = 0, idle = 0, partial = 0, steals = 0, refused = 0, idlers = 0;
+    long bad = 0, sw = 0, self = 0, idle = 0, partial = 0, steals = 0, refused = 0, idlers = 0, backs = 0;
     int quiet = 0, delay = 0;
 #define CHECK(x, y, what) do { if ((uint32_t)(x) != (uint32_t)(y)) { \
     if (bad++ < 10) printf("op %ld: %s: rtl %x model %x\n", op, what, (uint32_t)(x), (uint32_t)(y)); } } while (0)
@@ -124,7 +124,13 @@ int main(int argc, char **argv) {
         if (ns && nw) {                       // only a lent context comes back
             int c = R(C); for (int i = 0; i < C && !m[c].lent; i++) c = (c + 1) % C;
             if (!m[c].lent) ns = false; else t.net_id_i = nid = c;
-            nn = R(8) == 0; t.net_n_i = nn;
+            nn = R(8) == 0;
+            if (R(2)) {                       // with a new wait
+                t.net_id_i = nid = c | 8;
+                nn = R(4) == 0 ? 0 : (R(3) ? 1u << R(L) : 0) | (R(3) ? 0 : 256u << R(L));
+                ncl = R(8) == 0; t.net_close_i = ncl;
+            }
+            t.net_n_i = nn;
         }
         t.net_sched_i = ns; t.net_src_v_i = sv; t.net_src_x_i = sx; t.net_src_y_i = sy; t.settled_i = settled;
         t.sw_exit_i = exiting && waiting; t.sw_arg_i = mask; t.sw_pc_i = pc;
@@ -140,7 +146,7 @@ int main(int argc, char **argv) {
         if (ns && !nw && !w) {                // a steal: highest first
             for (int c = 0; c < C; c++) {
                 Ctx &x = m[c];
-                if (sv && !waiting && c != cur && x.alive && !x.lent && !x.idler && x.lend && x.settled && x.share && (x.any || x.all)
+                if (sv && !waiting && c != cur && x.alive && !x.lent && !x.idler && x.lend && x.settled && x.share
                     && sx >= x.x0 && sx <= x.x1 && sy >= x.y0 && sy <= x.y1 && ready(c, x.any, x.all, false)) lend = c;
             }
             CHECK(t.net_data_o, lend < 0 ? (t.net_data_o & 7) : 1u << 31 | lend, "steal");
@@ -166,7 +172,11 @@ int main(int argc, char **argv) {
         // the model moves
         if (share >= 0) { Lane k[L]; for (int i = 0; i < L; i++) k[i] = m[share].l[i]; m[share] = sh; for (int i = 0; i < L; i++) m[share].l[i] = k[i]; }
         if (lend >= 0) m[lend].lent = true;
-        if (nv && !w && nw && ns) { m[nid].lent = false; if (nn & 1) m[nid].lend = false; }
+        if (nv && !w && nw && ns) {
+            Ctx &b = m[nid & 7]; b.lent = false;
+            if (nid & 8 ? ncl : nn & 1) b.lend = false;
+            if (nid & 8) { b.any = nn & 255; b.all = nn >> 8; backs++; }
+        }
         if (settled) for (auto &c : m) c.settled = true;
         if (commit) quiet = 0; else if (req && !work && quiet < 1023) quiet++;
         if (nv && !w && nw && !ns) { nx.n += nn; nx.closed |= ncl; }
@@ -178,7 +188,7 @@ int main(int argc, char **argv) {
             if (!stale && p != cur && !ready(p, m[p].any, m[p].all, false)) partial++;
             Ctx &c = m[cur];
             c.pc = pc; c.any = mask & 255; c.all = mask >> 8;
-            c.lend = (mask >> 16 & 1) && (mask & 0xffff); c.idler = mask >> 17 & 1;
+            c.lend = mask >> 16 & 1; c.idler = mask >> 17 & 1;
             if (c.idler) delay = mask >> 18 & 255;
             if (!settled) c.settled = false;
             if (exiting) c.alive = false;
@@ -187,7 +197,7 @@ int main(int argc, char **argv) {
             cur = p; waiting = exiting = false;
         }
     }
-    printf("%ld operations, %ld switches, %ld waits that went on, %ld idle cycles, %ld partial batches, %ld steals (%ld refused), %ld idle picks: %s\n",
-           ops, sw, self, idle, partial, steals, refused, idlers, bad ? "FAIL" : "PASS");
+    printf("%ld operations, %ld switches, %ld waits that went on, %ld idle cycles, %ld partial batches, %ld steals (%ld refused), %ld given back with a new wait, %ld idle picks: %s\n",
+           ops, sw, self, idle, partial, steals, refused, backs, idlers, bad ? "FAIL" : "PASS");
     return bad != 0;
 }

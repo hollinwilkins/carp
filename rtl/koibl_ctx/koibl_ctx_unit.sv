@@ -30,7 +30,10 @@
 //     holds the sender (from the packet's own source coordinates); the same
 //     cycle marks it lent. A lent context is not picked and not lent again.
 //   - The thief runs the step, waits for its own requests to be answered,
-//     then gives the context back with a store.
+//     then gives the context back with a store. The step may have ended at
+//     another wait than the one it began at: then the store brings that
+//     wait's masks, and the context can be lent again at once, without a
+//     turn on its own tile.
 // This tile takes the lowest ready context, a thief gets the highest.
 //
 // An idle wait is for the context that steals: it is ready only when no other
@@ -78,7 +81,8 @@ module koibl_ctx_unit
 
     // from the network: add n to a lane (and close it), or read it; with
     // net_sched_i, a load steals and a store gives context net_id_i back
-    // (net_n_i[0]: and only this tile runs its next step)
+    // (net_n_i[0]: and only this tile runs its next step). With net_id_i[3]
+    // net_n_i is its new any | all << 8, and net_close_i says "only this tile"
     , input net_v_i
     , input net_w_i
     , input net_sched_i
@@ -192,6 +196,7 @@ module koibl_ctx_unit
   wire do_grant = net_yumi_o & net_sched_i & ~net_w_i & grant_v;
   wire do_back = net_yumi_o & net_sched_i & net_w_i;
   wire [lg_ctxs_lp-1:0] back_c = net_id_i[0+:lg_ctxs_lp];
+  wire back_wait = net_id_i[lg_ctxs_lp];
 
   // the idle wait
   logic [9:0] quiet_r;           // cycles nobody else was ready
@@ -229,8 +234,7 @@ module koibl_ctx_unit
     end
     else if (sw_yumi_i) begin
       cur_r <= pick;
-      // a yielder is always ready: nothing to lend
-      lend_r[cur_r] <= sw_arg_i[16] & (sw_mask_i != '0);
+      lend_r[cur_r] <= sw_arg_i[16];
       idler_r[cur_r] <= sw_arg_i[17];
       if (sw_arg_i[17]) delay_r <= sw_arg_i[18+:8];
       any_r[cur_r] <= sw_mask_i[0+:lanes_p];
@@ -246,7 +250,13 @@ module koibl_ctx_unit
       lend_r[spawn_c] <= 1'b0;
       idler_r[spawn_c] <= 1'b0;
     end
-    if (do_back & net_n_i[0] & ~reset_i) lend_r[back_c] <= 1'b0;
+    if (do_back & ~reset_i) begin
+      if (back_wait ? net_close_i : net_n_i[0]) lend_r[back_c] <= 1'b0;
+      if (back_wait) begin
+        any_r[back_c] <= net_n_i[0+:lanes_p];
+        all_r[back_c] <= net_n_i[lanes_p+:lanes_p];
+      end
+    end
   end
 
   // lent, settled, and the tile rectangles

@@ -69,6 +69,10 @@ static inline void kctx_unshare(uint32_t ctx) { KCTX_CSRW(0x7d8, ctx << 24); }
 #define kctx_home(x, y) ((uint32_t)bsg_remote_ptr(x, y, 0))
 #define kctx_steal(x, y) (*(volatile uint32_t *)bsg_remote_ptr(x, y, KCTX_SCHED_EPA))
 #define kctx_give_back(x, y, ctx, keep) ((void)(*(volatile uint32_t *)bsg_remote_ptr(x, y, KCTX_SCHED_EPA + 4 * (ctx)) = (keep)))
+// The same, when the step ended at another wait: its mask (KCTX_LEND in it
+// keeps the context lendable), so that the home need not run first.
+#define kctx_give_back_at(x, y, ctx, mask) ((void)(*(volatile uint32_t *)bsg_remote_ptr(x, y, KCTX_SCHED_EPA + 32 + 4 * (ctx)) = \
+    ((mask) & 0xffff) | ((mask) & KCTX_LEND ? 0 : KCTX_CLOSE)))
 #define kctx_fence() __asm__ volatile("fence" ::: "memory")
 
 // Start context ctx (dead now) in fn(arg) on the stack below sp; it ends
