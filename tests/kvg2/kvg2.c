@@ -377,12 +377,12 @@ static void geom_send_ordered(geom_t *s, koibl_io *io, const window *w, const kv
         if (s->chunk[f] >= 0 && s->fill[f] + REC > ORD_CW) geom_flush(s, io, f);
         while (s->chunk[f] < 0) {
             const koibl_join_head *j = (const koibl_join_head *)koibl_ptr(s->join[f]);
-            const int32_t h = j->h, avail = p->avail;   // before the take: a later change wakes us
+            const int32_t h = j->h, gen = p->gen;   // before the take: a later change wakes us
             const int head = (uint32_t)h == s->ticket;
             const int32_t c = koibl_pool_take(p, head ? 0u : ORD_KEEP);
             if (c >= 0) { s->chunk[f] = c; s->fill[f] = 0; break; }
             s->starved++;
-            if (head) koibl_yield_on(&p->avail, avail);
+            if (head) koibl_yield_on(&p->gen, gen);
             else koibl_yield_on(&j->h, h);
         }
         const kvg__line ln = w->lines[kvg__tile_line_index(t.line) - w->base];

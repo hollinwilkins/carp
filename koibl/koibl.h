@@ -1217,8 +1217,13 @@ static inline uint32_t koibl_ticket_take(koibl_dptr counter) {
 
 // cap chunks of `words` data words each. avail and take are shared (amoadd);
 // put is the freeing owner's. The ring holds the free chunks' indices.
+// gen goes up on every give and every failed take: a producer that found no
+// chunk waits on it (koibl_yield_on(&p->gen, seen), seen read before the
+// take), not on avail, whose failed takes lower and restore it (an ABA: the
+// waiter could sleep through a chunk coming free; milestone14.md Q10).
 typedef struct {
-    volatile int32_t avail;  int32_t _p0[7];
+    volatile int32_t avail;
+    volatile int32_t gen;    int32_t _p0[6];
     volatile int32_t take;   int32_t _p1[7];
     int32_t put;             int32_t _p2[7];
     uint32_t cap, words;     int32_t _p3[6];
@@ -1240,7 +1245,11 @@ static inline uint32_t *koibl_chunk(koibl_pool *p, int32_t c) {
 // ticket's producer, the reserve for the others).
 static inline int32_t koibl_pool_take(koibl_pool *p, uint32_t keep) {
     const int32_t r = koibl_atomic_add(&p->avail, -1);
-    if (r <= (int32_t)keep) { koibl_atomic_add(&p->avail, 1); return -1; }
+    if (r <= (int32_t)keep) {
+        koibl_atomic_add(&p->avail, 1);
+        koibl_atomic_add(&p->gen, 1);           // avail went down and up: wake the waiters
+        return -1;
+    }
     const int32_t t = koibl_atomic_add(&p->take, 1);
     return p->ring[(uint32_t)t & (p->cap - 1u)];
 }
@@ -1250,6 +1259,7 @@ static inline void koibl_pool_give(koibl_pool *p, int32_t c) {
     p->put++;
     koibl_mem_fence();                      // the ring entry before the credit
     koibl_atomic_add(&p->avail, 1);
+    koibl_atomic_add(&p->gen, 1);
 }
 
 /* ------------------------------------------------------------ join header */

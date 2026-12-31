@@ -85,11 +85,11 @@ __stage__ void pc_prod(prod_t *st, koibl_io *io) {
         for (uint32_t i = 0; i < n; i++) {
             const uint32_t v = rec(s, i);
             while (c < 0) {                    // a chunk: the head may take the reserve
-                const int32_t h = j->h, avail = p->avail;
+                const int32_t h = j->h, gen = p->gen;
                 const int head = (uint32_t)h == s;
                 c = koibl_pool_take(p, head ? 0u : KEEP);
                 if (c >= 0) { fill = 0; break; }
-                if (head) koibl_yield_on(&p->avail, avail);
+                if (head) koibl_yield_on(&p->gen, gen);
                 else koibl_yield_on(&j->h, h);
             }
             koibl_chunk(p, c)[KOIBL_CHUNK_HEAD + fill++] = v;

@@ -149,14 +149,14 @@ __stage__ void c_prod(cprod_t *st, koibl_io *io) {
             }
         if (!l[0].has && !l[1].has) return;
         const int young = l[0].has && l[1].has ? (l[0].s > l[1].s ? 0 : 1) : (l[0].has ? 0 : 1);
-        const int32_t h = j->h, avail = p->avail;   // before the work: a later change wakes us
+        const int32_t h = j->h, gen = p->gen;   // before the work: a later change wakes us
         int progress = lane_work(st, &l[young], io, p, j);
         if (l[young ^ 1].has) progress |= lane_work(st, &l[young ^ 1], io, p, j);
         if (progress) continue;
         // Stuck. The head's lane is always admitted, so it waits for a chunk;
         // any other lane waits for the head to move (which frees chunks too).
         const int head = (l[0].has && l[0].s == (uint32_t)h) || (l[1].has && l[1].s == (uint32_t)h);
-        if (head) koibl_yield_on(&p->avail, avail);
+        if (head) koibl_yield_on(&p->gen, gen);
         else koibl_yield_on(&j->h, h);
     }
 }
