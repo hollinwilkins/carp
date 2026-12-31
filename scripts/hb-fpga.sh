@@ -28,6 +28,9 @@ export THREADS="${THREADS:-$(nproc)}"
 DESIGN="${HB_DESIGN:-hammerblade}"
 VIV="$ZP_DIR/cosim/$DESIGN-example/vivado"
 [[ -n "${HB_MACHINE_PATH:-}" ]] && export BSG_MACHINE_PATH="$(cd "$HB_MACHINE_PATH" && pwd)"
+# a *_koibl machine (milestone15.md H3): every tile a koibl_tile, whose RTL
+# patches/zynq-parrot/0008 adds to the file list
+[[ "${BSG_MACHINE_PATH:-}" == *_koibl ]] && export KOIBL_TILE_RTL="$REPO/rtl/koibl_sched"
 rm -f "$VIV/"{config,vivado}.tcl
 
 targets=("$@"); [[ ${#targets[@]} -eq 0 ]] && targets=(fpga_build)
