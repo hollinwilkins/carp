@@ -5824,7 +5824,7 @@ static int hwc_take_from(crt *r, cworker *w, int me, int v) {
             if (r->jitter && (rnd(&w->rng) & 7) == 0) sched_yield();   // widen the window between the two atomics
             if (__atomic_fetch_or(&hn[k], bit, __ATOMIC_SEQ_CST) & bit) {   // it runs elsewhere: give the bit back
                 __atomic_fetch_or(&hr[k], bit, __ATOMIC_SEQ_CST);
-                __atomic_fetch_or(&r->summary, 1u << v, __ATOMIC_SEQ_CST);
+                if (v != me) __atomic_fetch_or(&r->summary, 1u << v, __ATOMIC_SEQ_CST);
                 if (r->ready > 1) koibl_amoadd(&r->h_gave, 1);
                 continue;
             }
@@ -5859,14 +5859,15 @@ static int hwc_take(crt *r, cworker *w, int me, int *home) {
     }
     return -1;
 }
-// A release: rerun sets the ready bit (and the summary bit) first; then the
-// running bit is cleared, always.
-static void hwc_release(crt *r, int h, int j, int rerun) {
+// A release by tile me: rerun sets the ready bit (and, for another tile's
+// home, the summary bit: me looks at its own home first on every take) first;
+// then the running bit is cleared, always.
+static void hwc_release(crt *r, int me, int h, int j, int rerun) {
     uint32_t *hr = &r->hc[h * 2 * r->hl];
     const uint32_t bit = 1u << (j % 32);
     if (rerun) {
         __atomic_fetch_or(&hr[j / 32], bit, __ATOMIC_SEQ_CST);
-        __atomic_fetch_or(&r->summary, 1u << h, __ATOMIC_SEQ_CST);
+        if (h != me) __atomic_fetch_or(&r->summary, 1u << h, __ATOMIC_SEQ_CST);
     }
     __atomic_fetch_and(&hr[r->hl + j / 32], ~bit, __ATOMIC_SEQ_CST);
 }
@@ -5902,7 +5903,7 @@ static void worker_hwc(cworker *w, int *buf) {
             const int rerun = !c->done && (ran || cpu_runnable(r, c));
             if (r->ready > 1) { koibl_amoadd(&r->takes, 1); if (!ran) koibl_amoadd(&r->empty_takes, 1); }
             koibl_amoadd(&c->running, -1);
-            hwc_release(r, h, j, rerun);
+            hwc_release(r, me, h, j, rerun);
         }
         if (!ran)                             // idle: the stages waiting on a word, and partial batches (Q2)
             for (int i = 0; i < r->n; i++) {
