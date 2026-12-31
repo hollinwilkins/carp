@@ -5245,7 +5245,7 @@ uint64_t koibl_cycles(void) {
 
 // The scheduler unit's C model (milestone15.md H1): the reference for
 // rtl/koibl_sched/koibl_sched_unit.sv, whose testbench checks the RTL against
-// it, and the x86 runtime's scheduler under KOIBL_CPU_HWSCHED=1. One unit
+// it, and the x86 runtime's scheduler under KOIBL_CPU_HWSCHED=2 (design B). One unit
 // holds the ready bits of the stages pinned to one tile; koibl_hw_op is one
 // request (a load, or a store of data) and returns its reply (0 for a store).
 // The addresses and their meaning are in the RTL's header.
@@ -5320,6 +5320,7 @@ static __attribute__((unused)) uint32_t koibl_hw_op(koibl_hw_unit *u, int store,
 
 typedef struct {
     volatile int claim;    int _p0[15];   // own cache lines, as the tiles' own DRAM lines
+    volatile int running;                 // KOIBL_CPU_HWSCHED=1: tiles in a step of it (1 at most)
     volatile int done;     int _p1[15];
     volatile int pending;  int _p2[15];
     const volatile int32_t *volatile watch;   // pending KOIBL__WAIT_WORD (koibl_yield_on)
@@ -5362,14 +5363,25 @@ typedef struct {
     int n_qw;
     int scan_stats;                       // KOIBL_CPU_SCAN_STATS=1: the scan's claims, likewise
     volatile int takes, empty_takes, spurious;      // bits taken; of them, no step made (KOIBL_CPU_READY=2 prints them)
-    // KOIBL_CPU_HWSCHED=1 (milestone15.md H1): the scheduler units' model in
-    // place of the masks, one unit per tile of the 2x2 cell, every stage
-    // pinned to a tile; the masks' wake lists address the units
+    // KOIBL_CPU_HWSCHED (milestone15.md): the scheduler units' protocols in
+    // place of the masks' loop. Every stage gets a home tile of the 2x2 cell
+    // (koibl__pin's rule) and a slot there, downstream first; the masks' wake
+    // lists address the homes' slots.
+    //   1: design C (§4.0): home words in memory, taken with atomics, and
+    //      stolen by other tiles;
+    //   2: design B (§3.2): koibl_hw_op's unit per tile, pinned.
     int hw;
-    koibl_hw_unit unit[4];
+    int *ust;                             // per tile: n stage indexes (in st), by slot
+    int *wunit, *wbase;                   // per word: its home tile, and its first slot there
+    koibl_hw_unit unit[4];                // design B
     pthread_mutex_t ulock[4];             // a unit takes one request at a time
-    int *ust;                             // per unit: KOIBL_HW_MAX stage indexes (in st), by slot
-    int *wunit, *wbase;                   // per word: its unit, and its first slot there
+    // design C: tile t's ready words at hc[t * 2 * hl], its running words at
+    // hc[t * 2 * hl + hl]; allow[(me * 4 + t) * hl + w]: the stages of t's word
+    // w that tile me may run; summary bit t: t's home words may hold work
+    uint32_t *hc, *allow;
+    int hl, hwords[4];
+    volatile uint32_t summary;  int _p3[15];
+    volatile int h_takes, h_steals, h_lost, h_gave, h_empty, h_twice;   // KOIBL_CPU_READY=2 prints them
 } crt;
 
 // at: where the worker is, for the watchdog's report: -1 scanning, else
@@ -5385,10 +5397,17 @@ static uint32_t cpu_hw(crt *r, int u, int store, uint32_t addr, uint32_t data) {
     pthread_mutex_unlock(&r->ulock[u]);
     return v;
 }
-// KOIBL_CPU_HWSCHED: bits b of word wd, in its unit (its slots from wbase on)
+// KOIBL_CPU_HWSCHED: bits b of word wd, in its home (its slots from wbase on)
 static void cpu_hw_wake(crt *r, int wd, uint32_t b) {
     const int u = r->wunit[wd], base = r->wbase[wd];
     const uint64_t v = (uint64_t)b << (base % 32);
+    if (r->hw == 1) {                     // design C: amoor on the home's ready words, then the summary
+        uint32_t *hr = &r->hc[u * 2 * r->hl + base / 32];
+        if ((uint32_t)v) __atomic_fetch_or(&hr[0], (uint32_t)v, __ATOMIC_SEQ_CST);
+        if ((uint32_t)(v >> 32)) __atomic_fetch_or(&hr[1], (uint32_t)(v >> 32), __ATOMIC_SEQ_CST);
+        __atomic_fetch_or(&r->summary, 1u << u, __ATOMIC_SEQ_CST);
+        return;
+    }
     if ((uint32_t)v) cpu_hw(r, u, 1, KOIBL_HW_WAKE_BITS + (uint32_t)(base / 32), (uint32_t)v);
     if ((uint32_t)(v >> 32)) cpu_hw(r, u, 1, KOIBL_HW_WAKE_BITS + (uint32_t)(base / 32) + 1, (uint32_t)(v >> 32));
 }
@@ -5651,7 +5670,7 @@ static void worker_ready(cworker *w, int *buf) {
     }
 }
 
-// The worker loop on the scheduler units (KOIBL_CPU_HWSCHED), as a tile's
+// The worker loop on the scheduler units (KOIBL_CPU_HWSCHED=2, design B), as a tile's
 // core would run it: take the lowest ready bit of its unit (the unit clears
 // it), step the stage, release it: rerun if the step made progress or the
 // stage can run by its own state, finished once it is done. A wake while the
@@ -5671,7 +5690,7 @@ static void worker_hw(cworker *w, int *buf) {
             const int u = units[(start + k) % nu];
             const uint32_t j = cpu_hw(r, u, 0, KOIBL_HW_TAKE, 0);
             if (j >= 0xfffffffeu) continue;   // none ready, or all its stages finished
-            cstage *c = &r->st[r->ust[u * KOIBL_HW_MAX + (int)j]];
+            cstage *c = &r->st[r->ust[u * r->n + (int)j]];
             if (c->claim || koibl_amoswap(&c->claim, 1)) {   // another thread on this unit runs it
                 cpu_hw(r, u, 1, KOIBL_HW_RELEASE, j | KOIBL_HW_RERUN);
                 continue;
@@ -5698,6 +5717,119 @@ static void worker_hw(cworker *w, int *buf) {
     }
 }
 
+// Design C (KOIBL_CPU_HWSCHED=1, milestone15.md §4.0): what a tile's unit
+// does for a take, over tile v's home words, for tile me. A candidate is
+// ready, not running, and allowed to me; the amoand on the ready word claims
+// it, the amoor on the running word marks it running, and a running bit
+// already set (the stage runs elsewhere, and a wake set its ready bit) gives
+// the ready bit back. Returns the slot, or -1.
+static int hwc_take_from(crt *r, cworker *w, int me, int v) {
+    uint32_t *hr = &r->hc[v * 2 * r->hl], *hn = hr + r->hl;
+    const uint32_t *al = &r->allow[(me * 4 + v) * r->hl];
+    for (int k = 0; k < r->hwords[v]; k++) {
+        uint32_t cand = __atomic_load_n(&hr[k], __ATOMIC_SEQ_CST) & ~__atomic_load_n(&hn[k], __ATOMIC_SEQ_CST) & al[k];
+        while (cand) {
+            const uint32_t bit = cand & -cand;
+            cand &= cand - 1;
+            if (!(__atomic_fetch_and(&hr[k], ~bit, __ATOMIC_SEQ_CST) & bit)) {   // another tile took it
+                if (r->ready > 1) koibl_amoadd(&r->h_lost, 1);
+                continue;
+            }
+            if (r->jitter && (rnd(&w->rng) & 7) == 0) sched_yield();   // widen the window between the two atomics
+            if (__atomic_fetch_or(&hn[k], bit, __ATOMIC_SEQ_CST) & bit) {   // it runs elsewhere: give the bit back
+                __atomic_fetch_or(&hr[k], bit, __ATOMIC_SEQ_CST);
+                __atomic_fetch_or(&r->summary, 1u << v, __ATOMIC_SEQ_CST);
+                if (r->ready > 1) koibl_amoadd(&r->h_gave, 1);
+                continue;
+            }
+            return k * 32 + __builtin_ctz(bit);
+        }
+    }
+    return -1;
+}
+static int hwc_any(crt *r, int v) {
+    const uint32_t *hr = &r->hc[v * 2 * r->hl], *hn = hr + r->hl;
+    for (int k = 0; k < r->hwords[v]; k++)
+        if (__atomic_load_n(&hr[k], __ATOMIC_SEQ_CST) & ~__atomic_load_n(&hn[k], __ATOMIC_SEQ_CST)) return 1;
+    return 0;
+}
+// A take for tile me: home first; when home is empty, clear me's summary
+// bit, look again (and set it back if a wake came in between), then steal
+// from the tiles after me whose summary bit is set. *home gets the tile
+// whose words held the stage.
+static int hwc_take(crt *r, cworker *w, int me, int *home) {
+    int j = hwc_take_from(r, w, me, me);
+    if (j >= 0) { *home = me; return j; }
+    __atomic_fetch_and(&r->summary, ~(1u << me), __ATOMIC_SEQ_CST);
+    if (hwc_any(r, me)) {
+        __atomic_fetch_or(&r->summary, 1u << me, __ATOMIC_SEQ_CST);
+        if ((j = hwc_take_from(r, w, me, me)) >= 0) { *home = me; return j; }
+    }
+    const uint32_t sm = __atomic_load_n(&r->summary, __ATOMIC_SEQ_CST);
+    for (int d = 1; d < 4; d++) {
+        const int v = (me + d) % 4;
+        if (!(sm >> v & 1)) continue;
+        if ((j = hwc_take_from(r, w, me, v)) >= 0) { *home = v; return j; }
+    }
+    return -1;
+}
+// A release: rerun sets the ready bit (and the summary bit) first; then the
+// running bit is cleared, always.
+static void hwc_release(crt *r, int h, int j, int rerun) {
+    uint32_t *hr = &r->hc[h * 2 * r->hl];
+    const uint32_t bit = 1u << (j % 32);
+    if (rerun) {
+        __atomic_fetch_or(&hr[j / 32], bit, __ATOMIC_SEQ_CST);
+        __atomic_fetch_or(&r->summary, 1u << h, __ATOMIC_SEQ_CST);
+    }
+    __atomic_fetch_and(&hr[r->hl + j / 32], ~bit, __ATOMIC_SEQ_CST);
+}
+
+// The worker loop on design C: a thread stands for the tiles in its tmask
+// (several threads share a tile when there are more than 4); no claim word,
+// the protocol alone keeps two tiles off one stage, which `running` checks.
+static void worker_hwc(cworker *w, int *buf) {
+    crt *r = w->r;
+    int tiles[4], nt = 0, idle = 0;
+    for (int i = 0; i < 4; i++)
+        if (w->tmask >> i & 1) tiles[nt++] = i;
+    while (r->done_count < r->n && !r->stop) {
+        int ran = 0;
+        const int start = r->jitter && nt ? (int)(rnd(&w->rng) % (uint64_t)nt) : 0;
+        for (int k = 0; k < nt && !ran; k++) {
+            const int me = tiles[(start + k) % nt];
+            int h;
+            const int j = hwc_take(r, w, me, &h);
+            if (j < 0) { if (r->ready > 1) koibl_amoadd(&r->h_empty, 1); continue; }
+            cstage *c = &r->st[r->ust[h * r->n + j]];
+            if (koibl_amoadd(&c->running, 1) != 0) {   // two tiles in one stage: the protocol failed; don't step it
+                if (koibl_amoadd(&r->h_twice, 1) == 0)
+                    printf("koibl_run (CPU): FAIL: stage %d on tile %d and another tile at once (design C)\n", c->s->idx, me);
+                r->error = (uint32_t)-3;
+                r->stop = 1;
+                koibl_amoadd(&c->running, -1);
+                continue;
+            }
+            if (r->ready > 1) { koibl_amoadd(&r->h_takes, 1); if (h != me) koibl_amoadd(&r->h_steals, 1); }
+            koibl__tile_xy = (me % 2) | (me / 2) << 16;
+            if (!c->done) ran = try_step(r, c, buf, w);
+            const int rerun = !c->done && (ran || cpu_runnable(r, c));
+            if (r->ready > 1) { koibl_amoadd(&r->takes, 1); if (!ran) koibl_amoadd(&r->empty_takes, 1); }
+            koibl_amoadd(&c->running, -1);
+            hwc_release(r, h, j, rerun);
+        }
+        if (!ran)                             // idle: the stages waiting on a word, and partial batches (Q2)
+            for (int i = 0; i < r->n; i++) {
+                cstage *c = &r->st[i];
+                if (c->done) continue;
+                if (c->pending == KOIBL__WAIT_WORD ? *c->watch != c->seen : c->batch > 1 && cpu_runnable(r, c)) cpu_arm(r, c);
+            }
+        if (ran) idle = 0;
+        else if (++idle >= 16) { sched_yield(); idle = 0; }
+        if (r->jitter && ran && (rnd(&w->rng) & 15) == 0) sched_yield();
+    }
+}
+
 static void *worker(void *arg) {
     cworker *w = arg;
     crt *r = w->r;
@@ -5706,6 +5838,7 @@ static void *worker(void *arg) {
     w->at = -1;
     int *buf = malloc(sizeof(int) * (size_t)(r->buf_words ? r->buf_words : 1));
     int idle = 0;
+    if (r->hw == 1) { worker_hwc(w, buf); free(buf); return NULL; }
     if (r->hw) { worker_hw(w, buf); free(buf); return NULL; }
     if (r->ready) { worker_ready(w, buf); free(buf); return NULL; }
     while (r->done_count < r->n && !r->stop) {
@@ -5748,7 +5881,10 @@ static void dump(koibl_graph *g, crt *r, cworker *w, int threads) {
                koibl__stage_name(c->s), c->done, c->pending);
         if (r->hw) {
             const int j = r->wbase[c->word] + c->bit;
-            printf(" unit=%d slot=%d(%d)", r->wunit[c->word], j, r->unit[r->wunit[c->word]].ready[j / 32] >> (j % 32) & 1);
+            const int u = r->wunit[c->word];
+            if (r->hw == 1) printf(" home=%d slot=%d(ready %d, running %d)", u, j, r->hc[u * 2 * r->hl + j / 32] >> (j % 32) & 1,
+                                   r->hc[u * 2 * r->hl + r->hl + j / 32] >> (j % 32) & 1);
+            else printf(" unit=%d slot=%d(%d)", u, j, r->unit[u].ready[j / 32] >> (j % 32) & 1);
         } else if (r->ready) printf(" bit=%d/%d(%d)", c->word, c->bit, r->mask[c->word * 16] >> c->bit & 1);
         printf(" in=[");
         for (int k = 0; k < c->n_in; k++) printf("%sq%d", k ? " " : "", c->s->in[k]->idx);
@@ -5826,20 +5962,38 @@ static void cpu_ready_setup(koibl_graph *g, crt *r) {
     r->mask = aligned_alloc(64, sizeof(int) * 16 * (size_t)(nw ? nw : 1));
     memset((void *)r->mask, 0, sizeof(int) * 16 * (size_t)(nw ? nw : 1));
     for (int w = 0; w < nw; w++) r->mask[w * 16] = (int)(wn[w] == 32 ? 0xffffffffu : (1u << wn[w]) - 1);
-    if (r->hw) {                          // each word's stages, in its tile's unit, in order
+    if (r->hw) {                          // each word's stages, in its home tile, in order
         int used[4] = { 0 };
         r->wunit = malloc(sizeof(int) * 2 * (size_t)(nw ? nw : 1));
         r->wbase = r->wunit + (nw ? nw : 1);
-        r->ust = malloc(sizeof(int) * 4 * KOIBL_HW_MAX);
+        r->ust = malloc(sizeof(int) * 4 * (size_t)(n ? n : 1));
         for (int w = 0; w < nw; w++) {
             const koibl_rect t = r->wrect[w];
             const int u = t.w <= 0 ? 0 : (t.y % 2) * 2 + t.x % 2;
             r->wunit[w] = u; r->wbase[w] = used[u];
-            for (int b = 0; b < wn[w]; b++)
-                if (used[u] < KOIBL_HW_MAX) r->ust[u * KOIBL_HW_MAX + used[u]++] = r->wst[w * 32 + b];
-                else { printf("koibl_run (CPU): more than %d stages on one tile's scheduler unit\n", KOIBL_HW_MAX); koibl__abort(); }
+            for (int b = 0; b < wn[w]; b++) r->ust[u * n + used[u]++] = r->wst[w * 32 + b];
         }
-        for (int u = 0; u < 4; u++) {
+        if (r->hw == 2)
+            for (int u = 0; u < 4; u++)
+                if (used[u] > KOIBL_HW_MAX) { printf("koibl_run (CPU): more than %d stages on one tile's scheduler unit\n", KOIBL_HW_MAX); koibl__abort(); }
+        if (r->hw == 1) {                 // design C: every home stage ready, none running; allow from the stages' rectangles
+            int mw = 1;
+            for (int u = 0; u < 4; u++) { r->hwords[u] = (used[u] + 31) / 32; if (r->hwords[u] > mw) mw = r->hwords[u]; }
+            r->hl = (mw + 15) & ~15;
+            r->hc = aligned_alloc(64, sizeof(uint32_t) * 8 * (size_t)r->hl);
+            r->allow = aligned_alloc(64, sizeof(uint32_t) * 16 * (size_t)r->hl);
+            memset(r->hc, 0, sizeof(uint32_t) * 8 * (size_t)r->hl);
+            memset(r->allow, 0, sizeof(uint32_t) * 16 * (size_t)r->hl);
+            for (int u = 0; u < 4; u++)
+                for (int j = 0; j < used[u]; j++) {
+                    r->hc[u * 2 * r->hl + j / 32] |= 1u << (j % 32);
+                    const cstage *c = &r->st[r->ust[u * n + j]];
+                    for (int me = 0; me < 4; me++)
+                        if (c->tmask >> me & 1) r->allow[(me * 4 + u) * r->hl + j / 32] |= 1u << (j % 32);
+                }
+            r->summary = 0xf;
+        }
+        if (r->hw == 2) for (int u = 0; u < 4; u++) {
             koibl_hw_init(&r->unit[u], KOIBL_HW_MAX);
             pthread_mutex_init(&r->ulock[u], NULL);
             koibl_hw_op(&r->unit[u], 1, KOIBL_HW_SETUP, (uint32_t)used[u]);
@@ -5902,10 +6056,9 @@ static void cpu_ready_free(crt *r, int threads) {
     if (!r->ready) return;
     for (int q = 0; q < r->n_qw; q++) { free(r->qw[q].cw); free(r->qw[q].pw); }
     free(r->qw); free(r->wst); free(r->wrect); free((void *)r->mask);
-    if (r->hw) {
-        free(r->wunit); free(r->ust);
-        for (int u = 0; u < 4; u++) pthread_mutex_destroy(&r->ulock[u]);
-    }
+    if (r->hw) { free(r->wunit); free(r->ust); }
+    if (r->hw == 1) { free(r->hc); free(r->allow); }
+    if (r->hw == 2) for (int u = 0; u < 4; u++) pthread_mutex_destroy(&r->ulock[u]);
     for (int t = 0; t < threads; t++) { free(cpu_w[t].elig); cpu_w[t].elig = NULL; }
 }
 
@@ -5932,7 +6085,8 @@ static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
     memset(r->st, 0, sizeof(cstage) * (size_t)(g->n_stages ? g->n_stages : 1));
     r->ready = env_int("KOIBL_CPU_READY", 1);   // the default since milestone14.md P5; 0: the scan
     r->scan_stats = !r->ready && env_int("KOIBL_CPU_SCAN_STATS", 0);
-    r->hw = r->ready && env_int("KOIBL_CPU_HWSCHED", 0);
+    r->hw = r->ready ? env_int("KOIBL_CPU_HWSCHED", 0) : 0;   // 1: design C, 2: design B
+    if (r->hw < 0 || r->hw > 2) r->hw = 0;
     r->q = calloc(g->n_queues ? g->n_queues : 1, sizeof *r->q);
     for (int q = 0; q < g->n_queues; q++) {
         koibl_queue *cq = g->queues[q];
@@ -6016,7 +6170,11 @@ static koibl_run_stats cpu_finish(koibl_graph *g, crt *r) {
     st.cycles = (st.error || !r->end_ns ? now_ns() : r->end_ns) - r->c0;
     st.steps = (uint32_t)r->steps;
     if (r->ready > 1) printf("koibl_run (CPU): %d steps, %d claims from bits, %d of them no step\n", r->steps, r->takes, r->empty_takes);
-    if (r->hw && r->ready > 1)
+    if (r->hw == 1 && r->ready > 1)
+        printf("  design C: takes %d, of them steals %d; claims lost %d, given back %d (running elsewhere); empty takes %d\n",
+               r->h_takes, r->h_steals, r->h_lost, r->h_gave, r->h_empty);
+    if (r->h_twice) printf("koibl_run (CPU): FAIL: a stage ran on two tiles at once (%d times)\n", r->h_twice);
+    if (r->hw == 2 && r->ready > 1)
         for (int u = 0; u < 4; u++)
             printf("  unit %d: %u stages, %u finished, takes %u, empty %u, wakes %u, reruns %u\n", u,
                    koibl_hw_op(&r->unit[u], 0, KOIBL_HW_N, 0), koibl_hw_op(&r->unit[u], 0, KOIBL_HW_DONE, 0),
