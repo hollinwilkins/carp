@@ -1,6 +1,6 @@
 # Milestone 15: koibl's scheduler in RTL
 
-Status: **in progress** (2026-12-30): H0 done (§3.1); H1's unit, model and testbench done, H2 next (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
+Status: **in progress** (2026-12-30): H0 done (§3.1); H1 (design B, §3.2) and H1c (design C, §3.3) done; H2 next (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -91,10 +91,28 @@ This is design B, the pinned unit with its own ready bits, built before the user
 
 - **RTL:** `rtl/koibl_sched/koibl_sched_unit.sv`, `stages_p` ready bits (default 64, a multiple of 32 up to 512), one request a cycle on a plain valid/ready port, each answered by one reply in order (H2 puts a `bsg_manycore_endpoint` in front). Word addresses: TAKE 0, RELEASE 1, WAKE (`lo | hi << 16`) 2, SETUP (n) 3, STAT 4–7 (takes, empty takes, wakes, reruns), DONE 8, N 9, WAKE_BITS 32+w (`|=` a 32-bit word of bits), READY 64+w. Bits at or above n are never set; a release's rerun counts only for j < n.
 - **The C model:** `koibl_hw_op` in koibl.h, the reference for the RTL.
-- **The x86 runtime on the model** (`KOIBL_CPU_HWSCHED=1`, with the masks on): one unit per tile of the 2×2 cell under a mutex, every stage pinned (`koibl__pin`, as `KOIBL_PIN=1`), the masks' wake lists turned into WAKE_BITS stores. A worker takes from its tiles' units, steps, and releases with rerun when the step made progress or the stage can run by its own state, and with done once it finishes. With more threads than tiles, several share a unit, and the claim keeps them off one stage. `KOIBL_CPU_READY=2` prints each unit's counters.
+- **The x86 runtime on the model** (`KOIBL_CPU_HWSCHED=2` since H1c, first `=1`; with the masks on): one unit per tile of the 2×2 cell under a mutex, every stage pinned (`koibl__pin`, as `KOIBL_PIN=1`), the masks' wake lists turned into WAKE_BITS stores. A worker takes from its tiles' units, steps, and releases with rerun when the step made progress or the stage can run by its own state, and with done once it finishes. With more threads than tiles, several share a unit, and the claim keeps them off one stage. `KOIBL_CPU_READY=2` prints each unit's counters.
 - **Testbench** (`rtl/koibl_sched/tb`, `make [STAGES=n] [OPS=n]`): directed cases, then random operations with random gaps and back-pressure on the reply, every reply checked against the model. 10^6 operations pass at 32 and 64 stages, 3×10^5 at 512. Three mutations (a take that leaves a bit set, a wake range one short, done counted only with rerun) each fail it.
 - **Synthesis alone** (`rtl/koibl_sched/synth.sh`, out of context on the KV260's part): 64 stages 734 LUTs and 248 FFs, 32 stages 424 and 215, with 22.8 ns of slack at 40 MHz. Eight units of 64 are about 5.9k LUTs, at the low end of §4's estimate.
-- **The x86 suite on the model under jitter** passes every test (`KOIBL_CPU_HWSCHED=1 SEEDS=2 scripts/koibl-cpu-test.sh`, `logs/h1-cpu-hwsched.txt`; bringup.md B42).
+- **The x86 suite on the model under jitter** passes every test (`KOIBL_CPU_HWSCHED=2 SEEDS=2 scripts/koibl-cpu-test.sh`, then `=1`: `logs/h1-cpu-hwsched.txt`; bringup.md B42).
+
+### 3.3 H1c: design C, in the x86 runtime and in RTL (2026-12-30)
+
+- **The x86 runtime** (`KOIBL_CPU_HWSCHED=1`, koibl.h's `hwc_take`, `hwc_release`, `worker_hwc`): §4.0's protocol as lock-free code with `__atomic_fetch_and`, `_or` and `_add`. Homes come from H0's placement rule (`koibl__pin`); `allow` from each stage's own tile rectangle, so a thief takes only what M14's rectangles let it. There is no claim word: a per-stage running count fails the run (error −3, "a stage ran on two tiles at once") if two tiles ever step one stage. Under jitter a worker yields between the claim and the mark now and then, to widen that window. `KOIBL_CPU_READY=2` prints takes, steals, lost claims, give-backs and empty takes.
+  - **The x86 suite passes on it** under jitter (`KOIBL_CPU_HWSCHED=1 SEEDS=2 scripts/koibl-cpu-test.sh`, `logs/h1c-cpu-hwsched.txt`), every one of the 27 tests.
+  - **The stats show stealing:** g1_koibl at 4 threads: 8–57% of takes are steals, depending on the phase. At 8 threads under jitter, 5–10% of claims are lost to another tile and about 1% are given back (the stage ran elsewhere).
+  - **The checks catch the faults they are for.** Without the running bit's test (no give-back) a stage runs on two tiles at once on every seed tried. With a release that clears the ready bit, wakes are lost and the watchdog reports a deadlock.
+- **The unit's RTL** (`rtl/koibl_sched/koibl_sched_c.sv`): a state machine with the tile's take, release and wake port and an outgoing memory port (load, store, amoor, amoand, amoadd, one request outstanding). It has no stage state; its registers are the home words' base and stride, W (words per tile), its allow row, the summary and done addresses, n, its tile and the tile count. A take is: the done count; per home word, loads of ready, running and allow; amoand to claim, amoor to mark running (and amoor twice to give back); then the summary cleared, home looked at again, the summary loaded, and the steal. That is 5 memory operations for a take at home, about 80 cycles at 16 each.
+- **Its testbench** (`rtl/koibl_sched/tb/tb_c.cpp`, `make runc TILES=2|4`):
+  - *exact:* 10^5 operations one at a time across the cell, each reply and the whole memory after it compared with a C++ reference of the protocol;
+  - *concurrent:* 9×10^5 operations over 2 and 4 units at once, in rounds with fresh random layouts (1–64 stages per tile, random allow), the memory applying each request 1–24 cycles later, with back-pressure. Checks: no stage is taken while a tile holds it; takes are allowed; every claim a unit wins ends in its reply or its give-back; after a drain nothing is ready or running.
+  - Both pass on two seeds. Three mutations (no give-back; no running check; a release that always sets the ready bit) each fail it.
+- **Synthesis alone:** 1,173 LUTs and 533 FFs (16 tiles' worth of index arithmetic), with 19.0 ns of slack at 40 MHz. That is 1.6× design B's 64-stage unit, with no stage limit.
+- **Q13, from the code:** `bsg_cache` already does `amoand` (its ALU, `bsg_cache.sv:715`) and returns the old value, as for `amoor`. Two things stop it today:
+  - `bsg_manycore_link_to_cache.sv` decodes only swap, or and add, both for the cache opcode (lines 310–320) and the return type (line 164). An `e_remote_amoand` packet would get a wrong opcode and a credit return.
+  - `bsg_manycore_tile_vcache_array.sv` doesn't pass `vcache_amo_support_p` down, so the default at `bsg_manycore_tile_vcache.sv:53` has to change.
+
+  The patch is those two files. H2 starts with it and a cosim check.
 
 ## 4. Design: the scheduler unit
 
