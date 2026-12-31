@@ -491,6 +491,10 @@ static inline int koibl_ring_wait(koibl_ring_cons *c) {
 }
 
 /* ------------------------------------------------------------ Q3 mpmc */
+#if defined(KOIBL_RT_OS) && defined(KOIBL__TILE)   // the runtime's queue code too (milestone15.md H0)
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+#endif
 
 // In DRAM: the counters each on their own line (their own bank, too, when
 // the struct starts on a 128-byte boundary), then cap slots of
@@ -647,6 +651,9 @@ static inline void koibl_mpmc_commit(koibl_mpmc *q, const int *items, int n, int
     koibl_mpmc_commit_w(q, items, n, b, cap, &orr, &oc);
 }
 
+#if defined(KOIBL_RT_OS) && defined(KOIBL__TILE)
+#pragma GCC pop_options
+#endif
 /* ------------------------------------------------------------ Q4 counter */
 
 // Claims [*begin, *end) of up to k indices below n; returns 0 when done.
@@ -1671,6 +1678,13 @@ static inline void koibl_bp_putfix(uint64_t v, uint64_t d) {
 #define KOIBL__IMPLEMENTED
 
 #ifdef KOIBL__TILE
+// -DKOIBL_RT_OS (milestone15.md H0): the tile runtime at -Os, the program's
+// stages as built (koiblcc: -O2). The I-cache, not the instruction count,
+// sets these programs' speed (milestone14.md 4.5).
+#ifdef KOIBL_RT_OS
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+#endif
 #if !defined(KOIBL_IMPL_WORKER) && !defined(KOIBL_IMPL_BRIDGE) && !defined(KOIBL_IMPL_MAIN)
 #define KOIBL_IMPL_WORKER 1
 #define KOIBL_IMPL_BRIDGE 1
@@ -2356,15 +2370,28 @@ int KOIBL__HOT(04) koibl_worker(koibl_rt_graph *g) {
                 koibl_rt_stage *s = &g->stages[j];
                 if (s->claim || koibl_amoswap(&s->claim, 1)) continue;   // another tile has it
                 if (j != cl_j) { fetch(&cl, s, j, 1); cl_j = j; }
-                io.pending = 0x7fff;              // try_step leaves it so if no step ran
-                if (!s->done) ran = try_step(g, &cl);
+                // -DKOIBL_RERUN (milestone15.md H0): run it again in place (its
+                // claim and copy kept) while it can go on and no more downstream
+                // stage of this word is ready, at most 16 times; one call site,
+                // so try_step stays inline
+                int last = 0;                     // the last step's result, for the clear below
+                for (int k = 0;; k++) {
+                    io.pending = 0x7fff;          // try_step leaves it so if no step ran
+                    if (!s->done) last = try_step(g, &cl);
+                    ran |= last;
+#ifdef KOIBL_RERUN
+                    if (last && k < 15 && (unsigned)io.pending < 2u && !s->done &&
+                        !((uint32_t)ctl[8 * w + 1] & m & ((1u << (j & 31)) - 1u))) continue;
+#endif
+                    break;
+                }
                 KOIBL__ST(1);
                 if (!ran) KOIBL__ST(2);
                 // A step that yielded (pending 1) can run again: its bit stays. One
                 // that now waits on an input or a word clears it while it holds the
                 // claim (else the next round claims it for nothing, which the scan's
                 // test before the claim never did); one that made no progress too.
-                if (ran ? io.pending >= 2 || io.pending == KOIBL__WAIT_WORD : io.pending != 1) idle_bit(g, &cl);
+                if (last ? io.pending >= 2 || io.pending == KOIBL__WAIT_WORD : io.pending != 1) idle_bit(g, &cl);
                 koibl_fence();
                 s->claim = 0;
             }
@@ -2737,6 +2764,9 @@ KOIBL__BRIDGE koibl_status koibl__copy(void *s, koibl_io *io) {
 }
 
 #endif /* KOIBL_IMPL_BRIDGE */
+#ifdef KOIBL_RT_OS
+#pragma GCC pop_options
+#endif
 
 #ifdef KOIBL_IMPL_MAIN
 /* ================================================================
@@ -3530,6 +3560,37 @@ koibl_queue *koibl_bind_merge(koibl_graph *g, koibl_end from, koibl_end to, int 
 // Before a run (koibl__check): the grid fixed, every proto's instances
 // made, koibl_stage_new's stages given their indexes, and the protos'
 // placements checked.
+// Pinning (milestone15.md H0; H2's placement): every stage of a cell on one
+// tile of its tile rectangle (w 0: the whole cell), as a 1x1 rectangle in
+// out[i]. The worker tiles are t = y * tx + x < workers. An instance of a
+// proto with several instances in the cell goes to tile inst mod the
+// rectangle's worker tiles, so the default count puts one on each tile; a
+// stage alone (koibl_stage_new, a bridge, a host queue's) goes to the
+// least loaded tile of its rectangle, after them. KOIBL_PIN=1 turns it on.
+static __attribute__((unused)) int koibl__pin_on(void) { const char *e = getenv("KOIBL_PIN"); return e && atoi(e) > 0; }
+static __attribute__((unused)) void koibl__pin(int n, const koibl_rect *rect, const uint32_t *inst, const uint32_t *n_inst,
+                       int tx, int ty, int workers, koibl_rect *out) {
+    int load[tx * ty > 0 ? tx * ty : 1];
+    memset(load, 0, sizeof load);
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < n; i++) {
+            const koibl_rect r = rect[i];
+            const int many = n_inst[i] > 1;
+            if (many != !pass) continue;
+            int cand[tx * ty > 0 ? tx * ty : 1], nc = 0;
+            for (int y = 0; y < ty; y++)
+                for (int x = 0; x < tx; x++)
+                    if (y * tx + x < workers && (r.w <= 0 || (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)))
+                        cand[nc++] = y * tx + x;
+            if (!nc) { out[i] = r; continue; }      // koibl_run refuses it later (KOIBL_ERR_TILES)
+            int t = cand[0];
+            if (many) t = cand[inst[i] % (uint32_t)nc];
+            else for (int k = 1; k < nc; k++) if (load[cand[k]] < load[t]) t = cand[k];
+            load[t]++;
+            out[i] = (koibl_rect){ t % tx, t / tx, 1, 1 };
+        }
+}
+
 static int koibl__prepare(koibl_graph *g) {
     grid_fix(g);
     for (int i = 0; i < g->n_protos; i++) proto_make(g->protos[i]);
@@ -5588,6 +5649,17 @@ static void cpu_ready_setup(koibl_graph *g, crt *r) {
     int *wkey = malloc(sizeof(int) * 3 * (size_t)(n ? n : 1)), *wn = calloc(n ? n : 1, sizeof(int));
     r->wrect = calloc(n ? n : 1, sizeof *r->wrect);
     r->wst = malloc(sizeof(int) * 32 * (size_t)(n ? n : 1));
+    // KOIBL_PIN=1 (milestone15.md H0): each stage's rectangle is one tile
+    koibl_rect *rect = calloc((size_t)(n ? n : 1), sizeof *rect);
+    for (int i = 0; i < n; i++) rect[i] = r->st[i].s->tiles;
+    if (koibl__pin_on()) {
+        uint32_t *inst = calloc((size_t)(n ? n : 1), sizeof *inst), *ninst = calloc((size_t)(n ? n : 1), sizeof *ninst);
+        for (int i = 0; i < n; i++) { inst[i] = r->st[i].s->info.inst; ninst[i] = r->st[i].s->info.n_inst ? r->st[i].s->info.n_inst : 1; }
+        koibl_rect *in = calloc((size_t)(n ? n : 1), sizeof *in);
+        memcpy(in, rect, sizeof *in * (size_t)n);
+        koibl__pin(n, in, inst, ninst, 2, 2, 4, rect);
+        free(in); free(inst); free(ninst);
+    }
     int nw = 0;
     for (int i = 0; i < n; i++) {
         cstage *c = &r->st[i];
@@ -5596,8 +5668,8 @@ static void cpu_ready_setup(koibl_graph *g, crt *r) {
         int w = 0;
         for (; w < nw; w++)
             if (wkey[3 * w] == pk && wkey[3 * w + 1] == s->cell && wn[w] < 32 &&
-                !memcmp(&r->wrect[w], &s->tiles, sizeof s->tiles)) break;
-        if (w == nw) { wkey[3 * w] = pk; wkey[3 * w + 1] = s->cell; r->wrect[w] = s->tiles; nw++; }
+                !memcmp(&r->wrect[w], &rect[i], sizeof rect[i])) break;
+        if (w == nw) { wkey[3 * w] = pk; wkey[3 * w + 1] = s->cell; r->wrect[w] = rect[i]; nw++; }
         c->word = w; c->bit = wn[w];
         r->wst[w * 32 + wn[w]++] = i;
     }
@@ -5637,7 +5709,7 @@ static void cpu_ready_setup(koibl_graph *g, crt *r) {
             c->ow[k] = x;
         }
     }
-    free(wkey); free(wn);
+    free(wkey); free(wn); free(rect);
 }
 
 // The words worker t may take: those whose tile rectangle holds one of its
@@ -6354,6 +6426,19 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
                     dc->stack_heap = run_alloc(c, dc->stack_heap_bytes, 128);
                 }
             }
+        }
+        if (koibl__pin_on() && nvs[c]) {   // milestone15.md H0: every stage on one tile
+            const int n = nvs[c];
+            koibl_rect *rect = calloc((size_t)n, sizeof *rect), *pin = calloc((size_t)n, sizeof *pin);
+            uint32_t *inst = calloc((size_t)n, sizeof *inst), *ninst = calloc((size_t)n, sizeof *ninst);
+            for (int i = 0; i < n; i++) {
+                const vstage *v = &vs[c][i];
+                if (v->src) { rect[i] = v->src->tiles; inst[i] = v->src->info.inst; ninst[i] = v->src->info.n_inst; }
+                else ninst[i] = 1;
+            }
+            koibl__pin(n, rect, inst, ninst, hb_tgx, hb_tgy, opts.workers, pin);
+            for (int i = 0; i < n; i++) dsv[i].tiles = KOIBL__TILES_WORD(pin[i]);
+            free(rect); free(pin); free(inst); free(ninst);
         }
         dc->n_stages = (uint32_t)nvs[c];
         dc->rt_stages = run_alloc(c, KOIBL_RT_STAGE_BYTES * (nvs[c] ? nvs[c] : 1), 128);
