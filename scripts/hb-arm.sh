@@ -24,7 +24,7 @@
 # (default for manycore: board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel;
 # pod_X1Y1_mesh_X4Y2_hbm_one_pseudo_channel is the 4x2; for hammerblade,
 # replicant's 2x2); HB_FW: the firmware to load (default manycore2c for the
-# two-cell machine, else the design). The runtime is per design, so
+# two-cell machine, manycore2ck for its _koibl twin, else the design). The runtime is per design, so
 # manycore2c shares manycore's.
 # bsg_tiles_X/Y: the cell's tile group (default the whole mesh).
 # HB_ENV: variables for the program, e.g. HB_ENV="KOIBL_BACKEND=cpu KOIBL_DEBUG=1".
@@ -43,9 +43,14 @@ else
     MACHINE="${HB_MACHINE_PATH:-$ZP_DIR/import/bsg_replicant/machines/pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel}"
 fi
 MACHINE="$(cd "$MACHINE" && pwd)"
-# the firmware: the two-cell machine is manycore2c; any other is its design's
+# the firmware: the two-cell machine is manycore2c, with koibl's tiles
+# (milestone15.md, H3) manycore2ck; any other is its design's
 if [[ -z "${HB_FW:-}" ]]; then
-    [[ "$(basename "$MACHINE")" == pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel ]] && HB_FW=manycore2c || HB_FW="$DESIGN"
+    case "$(basename "$MACHINE")" in
+        pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel) HB_FW=manycore2c ;;
+        pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel_koibl) HB_FW=manycore2ck ;;
+        *) HB_FW="$DESIGN" ;;
+    esac
 fi
 export HB_FW
 read -r GX GY < <(make -s --no-print-directory -f - <<MK
