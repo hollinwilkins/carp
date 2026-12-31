@@ -233,6 +233,7 @@ None at this level. Each milestone document has its own.
 | R16 | [r16-actor-model.md](../research/r16-actor-model.md) | koibl as an actor system: what to take from Akka (dispatcher throughput, routers, priority, resizing, fusion, sharding) |
 | R17 | [r17-host-queues.md](../research/r17-host-queues.md) | The host as a stage: host-fed and host-read queues through the stage API, `koibl_close`, graphs that run until the host closes (built in M7) |
 | R18 | [r18-queue-library.md](../research/r18-queue-library.md) | A library of queue kinds behind the stage API, chosen by the host: in-place single-producer queues, broadcast, ordered (direction, not scheduled) |
+| R19 | [r19-one-cycle-scheduling.md](../research/r19-one-cycle-scheduling.md) | Scheduling a tile's stages in one cycle from queue readiness: 8 resident hardware contexts a tile and queue counters pushed to them; a 2-cycle switch, in RTL and measured on the KV260 (rtl/koibl_ctx) |
 
 ## Appendix B. Measurements so far
 
