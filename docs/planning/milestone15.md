@@ -1,6 +1,6 @@
 # Milestone 15: koibl's scheduler in RTL
 
-Status: **in progress** (2026-12-30): H0 done (§3.1); H1 (design B, §3.2) and H1c (design C, §3.3) done; H2 next (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
+Status: **in progress** (2026-12-31): H0 done (§3.1); H1 (design B, §3.2) and H1c (design C, §3.3) done; H2 (§3.4) done in cosim, one cell and two; H3 next (formerly docs/planning/hw-scheduler.md). Everything below is *from Claude* unless marked otherwise. Labels are explained in [overview.md](overview.md).
 
 ## Contents
 
@@ -117,6 +117,47 @@ This is design B, the pinned unit with its own ready bits, built before the user
   - **Without the patch,** amoor and amoadd are right, and amoand stops the simulation: `bsg_manycore_link_to_cache.sv:350: [BSG_ERROR] Invalid packet op: 0111`. M14's hang was probably this as much as the core.
   - **With it,** amoand returns the old value and leaves old & data, including a claim lost on a clear bit (`logs/q13-amoand-*.txt`).
   - The patch changes only the vcache side; the core still can't issue `amoand`. (The 2×2 mesh machine doesn't build in this flow: Verilator stops on ruche-row width warnings. The 4×2 ruche pod does.)
+
+### 3.4 H2: the unit in every tile, in cosim (2026-12-31)
+
+- **The tile** (`rtl/koibl_sched/koibl_tile.sv`, hetero type 9): the stock `bsg_manycore_proc_vanilla` (unchanged), a `bsg_manycore_endpoint_standard` for the unit, `koibl_sched_c`, and a link switch between the router's P port, the core's link and the unit's endpoint. The switch:
+  - sends requests to tile EPA words 0x2000–0x20ff to the unit, whether they come from the router (another tile's WAKE, or the host) or from this tile's own core (its takes and releases never leave the tile);
+  - sends the unit's DRAM loads and atomics out with reg_id 31, and routes int_wb responses with reg_id 31 back to the unit while it has one outstanding. A core load or atomic into x31 waits while the unit has a request out, and the unit waits while the core has one, so only one side ever expects such a response;
+  - gives the core the credit protocol a vanilla router's P port gives it (3-element FIFOs, a credit a cycle after each dequeue), while the router, for a non-zero hetero type, has a plain valid/ready P port with 2-element FIFOs. Every input goes through a FIFO, so no valid depends on a ready.
+
+  `rtl/koibl_sched/bsg_manycore_hetero_socket.sv` is the stock socket plus type 9, and `lint-tile.sh` lints it all with the manycore's own file list (clean). The unit's addresses are DRAM EVAs >> 2, turned into NPAs with `bsg_manycore_eva_to_npa`.
+- **The machines** (`patches/replicant/0005`, `0006`): `pod_X1Y1_ruche_X4Y2_hbm_one_pseudo_channel_koibl` (one cell) and `pod_X2Y1_ruche_X4Y2_hbm_koibl` (two) set `BSG_MACHINE_HETERO_TYPE_VEC = default:9` and `KOIBL_TILE_RTL`, and `hardware.mk` then swaps in our socket and adds the unit's files. They need the vcache `amoand` patch (Q13) applied.
+- **The unit alone, on 8 tiles** (`tests/multicell/hwsched`, about 35 s): every tile configures its unit, then takes, "runs" and releases 40 stages 4 times each, half the re-arms by a rerun release and half by a WAKE stored to the next tile's unit over the network. The kernel checks with an amoadd (into x31, the register the units' responses use) that no other tile holds a stage it holds. All 160 takes come out right, with claims lost and a steal among them, and the home words end clear.
+- **The runtime** (`-DKOIBL_HWSCHED`, koibl.h): the worker loop is a TAKE load from the tile's own unit, the step, a fence, and a RELEASE store, with rerun set when `idle_bit` would have kept the bit (a yield, or the stage still runnable). -2 from the unit ends the run. `idle_bit`, the claim word and the scan's mask code are gone from the step path. Wake-ups stay in software, as amoors on the ready words, plus one on the summary bit.
+  - **Homes are the mask words, for now:** home v is ready word v of the control block. Its running word takes line v's word 2, and the waiting mask moves to word 5. The summary is line 0's word 6, and allow[v] is the tile's existing `mymask[v]` (its tile rectangles). So `wake_j` and `wake_r` stay one amoor per word, and the host needed no change. The cost is that a cell of up to 32 stages has one home, which every tile takes from. Homes by placement (H0's rule, so a tile's own stages are its home) need either stages renumbered by home tile or a slot↔stage table on each tile, and `wake_r`'s ranges would then span homes. That comes next, measured against this.
+- **Cosim, one cell** (`scripts/hb-cosim-set.sh`, `KOIBL_SET_ARGS=-DKOIBL_HWSCHED`, `logs/h2-cosim-hwsched-1cell.txt`, `-prefix.txt`, `logs/h2-g1-hwsched-*.txt`): switch, yield, g1_koibl (N_IDS=256, every phase), prefix-sum, backends, handles and spill all pass.
+- **Cosim, two cells** (`pod_X2Y1_ruche_X4Y2_hbm_koibl`, `logs/h2-cosim-hwsched-2cell.txt`): protos (every case, including 71 stages in one cell, so three homes with stealing between them), g1-spread and handles-spread pass.
+- **The hot runtime** (yield, `size -A` on `koibl_worker.o`'s `.text.koibl_hot.*`): 6,040 B without `-DKOIBL_HWSCHED`, 5,740 B with it. The worker is 96 B smaller, and section 14 is 204 B smaller with `idle_bit` gone, even after the summary amoor was added to the wakes.
+- **The unit, made leaner after the first runs** (`koibl_sched_c.sv`, tb_c passes at 2 and 4 units):
+  - the done count is loaded only when a take finds nothing;
+  - allow[v][0] is kept after its first load, until the next configuration store (allow rows don't change during a run). A mutation that never clears it fails tb_c at once;
+  - a rerun release or a give-back at the tile's own home sets no summary bit. The tile looks at its own home first on every take and may run the stage, so only thieves read the bit for it. tb_c can't show this one (every home tile is allowed its own stages), so it rests on that argument. The x86 model does the same, and the suite passes on it (`logs/h2-cpu-hwsched.txt`).
+
+  A take at home goes from 6 memory operations to 4, and a rerun from 3 to 2. The cycles below are from the first version; the board set (H3) is on the second.
+- **Cycles:** see §3.4.1. Before reset, the switch's registers hold Verilator's random start values, and the unit endpoints' credit counters print "counter overflow" once at time 3330. It is harmless: `bsg_counter_up_down` checks `reset_i === 0`, and reset is not yet high then.
+
+### 3.4.1 H2 cycles in cosim, first version of the unit
+
+Same programs, same machines, stock tiles (A) against koibl_tiles with `-DKOIBL_HWSCHED` (B); `logs/h2-cosim-{base,hwsched}-*.txt`, `logs/h2-g1-*.txt`. Cosim's DRAM is HBM2 through dramsim3, not the KV260's, so these are a direction, not H3's numbers.
+
+| Program | A | B | B/A |
+|---|---|---|---|
+| switch, cycles per switch | 974 | 912 | 0.94 |
+| yield w=1 / w=2 / w=3 / w=4 | 3.01M / 2.11M / 2.03M / 2.03M | 2.51M / 1.52M / 1.53M / 1.53M | 0.83 / 0.72 / 0.75 / 0.75 |
+| g1 stream w=1 / 2 / 3 / 4, cycles/item (N_IDS=256) | 612 / 338 / 235 / 199 | 648 / 346 / 222 / 191 | 1.06 / 1.02 / 0.94 / 0.96 |
+| prefix-sum | 12.93M | 11.72M | 0.91 |
+| backends, hb default / reused | 640k / 648k | 555k / 547k | 0.87 / 0.84 |
+| handles | 1.659M | 1.778M | 1.07 |
+| spill (SPILL_N=1000) | 1.202M | 1.361M | 1.13 |
+| g1-spread stream w=4, two cells | 202 | 213 | 1.06 |
+| handles-spread, two cells | 956k | 1,024k | 1.07 |
+
+Where a tile mostly switches between a few stages (switch, yield, backends, prefix-sum), the unit wins 6–28%: the step path is shorter and there is no claim word. Where steps are short and many tiles chase the same stages (handles, spill, g1 at w=1), it loses 6–13%. Each take there is a chain of dependent DRAM operations (about 16 cycles each), and the next TAKE also waits behind the previous release's atomics. The second version's cuts are aimed at those.
 
 ## 4. Design: the scheduler unit
 
