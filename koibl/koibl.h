@@ -158,6 +158,18 @@
 // each worker tile's words of the stages its tile rectangles allow (tile t:
 // KOIBL__CTL_W words from word 8 (KOIBL__CTL_W + 1) + t KOIBL__CTL_W).
 #define KOIBL__CTL_W(n) ((n) > 32 ? ((uint32_t)(n) + 31u) / 32u : 1u)
+// -DKOIBL_HWSCHED (milestone15.md H2): word 2 of each line is the home's
+// running word, the waiting mask moves to word 5, and line 0's word 6 is the
+// units' summary.
+#ifdef KOIBL_HWSCHED
+#ifdef KOIBL_RERUN
+#error "KOIBL_HWSCHED: no KOIBL_RERUN (it reads the ready words)"
+#endif
+#define KOIBL__WAITW 5
+#define KOIBL__SUMW 6
+#else
+#define KOIBL__WAITW 2
+#endif
 #define KOIBL__CTL_BYTES(n, workers) ((32u * (KOIBL__CTL_W(n) + 1u) + 4u * (uint32_t)(workers) * KOIBL__CTL_W(n) + 31u) & ~31u)
 
 typedef struct {
@@ -1735,6 +1747,15 @@ void *koibl__state;
 static local_stage *cur;                // the stage whose step is running (koibl_close)
 static uint32_t mine0;                  // stages 0-31 this tile may run (their tile rectangles)
 static volatile int *mymask;            // all its words (the control block)
+#ifdef KOIBL_HWSCHED
+// this tile's design C unit (rtl/koibl_sched/koibl_sched_c.sv): tile EPA
+// words 0x2000-0x20ff, by koibl_tile's switch
+#define KOIBL__HU_BYTE 0x8000
+enum { KOIBL__HU_TAKE = 0, KOIBL__HU_RELEASE = 1, KOIBL__HU_WAKE = 2, KOIBL__HU_BASE = 8, KOIBL__HU_STRIDE = 9,
+       KOIBL__HU_WORDS = 10, KOIBL__HU_ALLOW = 11, KOIBL__HU_SUMMARY = 12, KOIBL__HU_DONE = 13, KOIBL__HU_N = 14,
+       KOIBL__HU_ME = 15, KOIBL__HU_TILES = 16, KOIBL__HU_STAT = 24 };
+static volatile int *hu;
+#endif
 // -DKOIBL_READY_STATS (milestone14.md P4): per tile, then summed into words 3-7
 // of the done_count line: rounds, claims, claims that ran no step, clears of
 // a bit (idle_bit), wake-ups (amoor on the ready word); the hb host prints them.
@@ -1754,7 +1775,17 @@ static uint32_t st_n[5];
 static volatile int *ctl;                // the control block (KOIBL__CTL_BYTES)
 static int nw;                           // its mask words
 static int rbulk;
-static inline void wake_j(int j) { KOIBL__ST(4); koibl_amoor(ctl + 8 * (j >> 5) + 1, (int)(1u << (j & 31))); }
+// -DKOIBL_HWSCHED (milestone15.md H2): each tile's design C unit takes
+// and releases the stages (koibl_tile, hetero type 9). Its home words are
+// the ready masks: home v is mask word v, its ready word line v's word 1 and
+// its running word word 2 (so the waiting word moves to word 5); the
+// summary is line 0's word 6, and a wake-up sets the home's summary bit too.
+#ifdef KOIBL_HWSCHED
+#define KOIBL__SUM(w) koibl_amoor(ctl + KOIBL__SUMW, (int)(1u << (w)))
+#else
+#define KOIBL__SUM(w) ((void)0)
+#endif
+static inline void wake_j(int j) { KOIBL__ST(4); koibl_amoor(ctl + 8 * (j >> 5) + 1, (int)(1u << (j & 31))); KOIBL__SUM(j >> 5); }
 // Stages lo..hi (r: lo | hi << 16; lo > hi: none).
 static void __attribute__((noinline, section(".text.koibl_hot.14"))) wake_r(uint32_t r) {
     int lo = (int)(r & 0xffffu);
@@ -1763,6 +1794,7 @@ static void __attribute__((noinline, section(".text.koibl_hot.14"))) wake_r(uint
         const int w = lo >> 5, e = (w << 5) + 31 < hi ? (w << 5) + 31 : hi;
         KOIBL__ST(4);
         koibl_amoor(ctl + 8 * w + 1, (int)((0xffffffffu << (lo & 31)) & (0xffffffffu >> (31 - (e & 31)))));
+        KOIBL__SUM(w);
         lo = e + 1;
     }
 }
@@ -2173,7 +2205,7 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) closed_refres
 // (the claim's holder sets and clears it, as idle_bit; set exactly while its
 // pending word says it waits).
 static void __attribute__((noinline, section(".text.koibl_cold"))) wait_bit(int j, int waits) {
-    volatile int *w = ctl + 8 * (j >> 5) + 2;
+    volatile int *w = ctl + 8 * (j >> 5) + KOIBL__WAITW;
     const uint32_t b = 1u << (j & 31);
     if (waits) koibl_amoor(w, (int)b);
     else koibl_amoadd(w, (int)(0u - b));
@@ -2273,6 +2305,22 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) worker_init(k
         if (!w) mine0 = m;
     }
     cl_j = -1;
+#ifdef KOIBL_HWSCHED
+    // this tile's unit: home v is mask word v (one ready word, the running
+    // word after it, 8 words to the next home), allow[v] is mymask[v]
+    koibl_fence();                               // mymask in DRAM before the unit reads it
+    hu = (volatile int *)bsg_remote_ptr(__bsg_x, __bsg_y, KOIBL__HU_BYTE);
+    hu[KOIBL__HU_BASE] = (int)((uint32_t)(ctl + 1) >> 2);
+    hu[KOIBL__HU_STRIDE] = 8;
+    hu[KOIBL__HU_WORDS] = 1;
+    hu[KOIBL__HU_ALLOW] = (int)((uint32_t)mymask >> 2);
+    hu[KOIBL__HU_SUMMARY] = (int)((uint32_t)(ctl + KOIBL__SUMW) >> 2);
+    hu[KOIBL__HU_DONE] = (int)((uint32_t)ctl >> 2);
+    hu[KOIBL__HU_N] = g->n;
+    hu[KOIBL__HU_ME] = id % nw;
+    hu[KOIBL__HU_TILES] = nw;
+    (void)hu[KOIBL__HU_TILES];                   // a load: the unit has taken the stores
+#endif
 }
 
 // Stage j's descriptor into l: the first half of its image (its ports,
@@ -2330,14 +2378,20 @@ static void __attribute__((noinline, section(".text.koibl_hot.14"))) idle_bit(ko
 static void __attribute__((noinline, section(".text.koibl_cold"))) poll(koibl_rt_graph *g, int ran) {
     for (int w = 0; w < nw; w++) {
         const volatile int *c = ctl + 8 * w;
-        const uint32_t v = (uint32_t)c[1], wv = (uint32_t)c[2], pol = (uint32_t)c[3], bat = (uint32_t)c[4];
+        const uint32_t v = (uint32_t)c[1], wv = (uint32_t)c[KOIBL__WAITW], pol = (uint32_t)c[3], bat = (uint32_t)c[4];
+#ifdef KOIBL_HWSCHED
+        const uint32_t m = (uint32_t)mymask[w] & ~v & ~(uint32_t)c[2];   // not set, not running
+#else
         const uint32_t m = (uint32_t)mymask[w] & ~v;   // and not already set
+#endif
         uint32_t p = (pol | wv | (ran ? 0u : bat)) & m;
         while (p) {
             const int j = 32 * w + low_bit(p);
             p &= p - 1u;
             koibl_rt_stage *s = &g->stages[j];
+#ifndef KOIBL_HWSCHED
             if (s->claim) continue;
+#endif
             fetch(&pl, s, j, 0);
             if (runnable(g, &pl)) wake_j(j);
         }
@@ -2356,6 +2410,34 @@ int KOIBL__HOT(04) koibl_worker(koibl_rt_graph *g) {
 #endif
     int ran_total = 0;
     uint32_t round = 0;
+#ifdef KOIBL_HWSCHED
+    // the unit takes a stage (claimed in its home's ready word, marked in
+    // its running word), or answers -1 (none), or -2 (every stage done); the
+    // release sets the ready bit again (rerun) when the stage can go on, as
+    // idle_bit would have kept it, then clears the running bit. A wake-up
+    // during the step sets the ready bit, so the stage runs again after it.
+    for (;;) {
+        const int t = hu[KOIBL__HU_TAKE];
+        if (t == -2) break;
+        int ran = 0;
+        if (t != -1) {
+            const int j = (t >> 16 << 5) + (t & 31);
+            koibl_rt_stage *s = &g->stages[j];
+            if (j != cl_j) { fetch(&cl, s, j, 1); cl_j = j; }
+            io.pending = 0x7fff;                  // try_step leaves it so if no step ran
+            if (!s->done) ran = try_step(g, &cl);
+            KOIBL__ST(1);
+            if (!ran) KOIBL__ST(2);
+            const int idle = ran ? io.pending >= 2 || io.pending == KOIBL__WAIT_WORD : io.pending != 1;
+            const int rerun = !s->done && (!idle || runnable(g, &cl));
+            koibl_fence();                        // the step's writes before another tile takes it
+            hu[KOIBL__HU_RELEASE] = (t & 0xffffff) | rerun << 24;
+        }
+        ran_total += ran;
+        KOIBL__ST(0);
+        if (!ran || !(++round & 7u)) poll(g, ran);
+    }
+#else
     for (;;) {
         // one line: the done count and the first ready word (loads in flight)
         const int done = ctl[0];
@@ -2403,6 +2485,7 @@ int KOIBL__HOT(04) koibl_worker(koibl_rt_graph *g) {
         KOIBL__ST(0);
         if (!ran || !(++round & 7u)) poll(g, ran);
     }
+#endif
 #ifdef KOIBL_READY_STATS
     for (int k = 0; k < 5; k++) { koibl_amoadd(ctl + 8 * nw + k, (int)st_n[k]); st_n[k] = 0; }
 #endif
@@ -2939,8 +3022,11 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
     for (uint32_t w = 0; w < nw; w++) {
         const uint32_t n = d->n_stages - 32u * w;
         c[8 * w + 1] = (int)(n >= 32 ? 0xffffffffu : (1u << n) - 1u);
-        c[8 * w + 2] = c[8 * w + 3] = c[8 * w + 4] = 0;
+        c[8 * w + 2] = c[8 * w + 3] = c[8 * w + 4] = c[8 * w + 5] = 0;
     }
+#ifdef KOIBL_HWSCHED
+    c[KOIBL__SUMW] = (int)((1u << nw) - 1u);   // every home may hold work
+#endif
     for (uint32_t i = 0; i < d->n_stages; i++) {
         koibl_rt_stage *s = &rs[i];
         const uint32_t kinds = (uint32_t)s->img.kinds;
