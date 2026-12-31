@@ -18,9 +18,45 @@
 //     to the unit while it has one outstanding. A core load or atomic with
 //     rd = x31 waits while the unit has a request out, and the unit waits
 //     while the core has one: only one side ever expects such a response.
-// Every input of the switch goes through a FIFO, so no valid depends on a ready.
+// Every input of the switch has a FIFO with a bypass (koibl_tile_bypass_fifo):
+// a packet that finds its FIFO empty goes on in the cycle it arrives, so a
+// core's remote load costs no more cycles than on a stock tile (milestone15.md
+// H3b). A FIFO's readiness and credits come from its own state alone, so a
+// valid depends on valids, never on a ready.
 
 `include "bsg_manycore_defines.svh"
+
+// A FIFO that an arriving item passes through when it is empty and the sink
+// takes the item in that cycle. ready_param_o is the FIFO's own (independent
+// of v_i), so a valid/ready source may treat v_i & ready_param_o as accepted,
+// and a credit source's credit is a cycle after yumi_i, as without the bypass.
+// Order is kept: the bypass is used only when nothing is queued.
+module koibl_tile_bypass_fifo
+  #(`BSG_INV_PARAM(width_p), `BSG_INV_PARAM(els_p))
+  (input clk_i, input reset_i
+   , input v_i, input [width_p-1:0] data_i, output logic ready_param_o
+   , output logic v_o, output logic [width_p-1:0] data_o, input yumi_i);
+
+  logic q_v, q_enq;
+  logic [width_p-1:0] q_d;
+  assign v_o = q_v | v_i;
+  assign data_o = q_v ? q_d : data_i;
+  // queue it unless it passed straight through
+  assign q_enq = v_i & ready_param_o & ~(~q_v & yumi_i);
+
+  if (els_p == 2) begin : els_2
+    bsg_two_fifo #(.width_p(width_p)) f (
+      .clk_i, .reset_i, .v_i(q_enq), .data_i, .ready_param_o
+      , .v_o(q_v), .data_o(q_d), .yumi_i(q_v & yumi_i));
+  end
+  else begin : els_n
+    bsg_fifo_1r1w_small #(.width_p(width_p), .els_p(els_p)) f (
+      .clk_i, .reset_i, .v_i(q_enq), .data_i, .ready_param_o
+      , .v_o(q_v), .data_o(q_d), .yumi_i(q_v & yumi_i));
+  end
+endmodule
+
+`BSG_ABSTRACT_MODULE(koibl_tile_bypass_fifo)
 
 module koibl_tile
   import bsg_manycore_pkg::*;
@@ -184,24 +220,24 @@ module koibl_tile
   bsg_manycore_return_packet_s cr_d, ur_d, rr_d;
   logic cf_ready, cr_ready, uf_ready, ur_ready, rf_ready, rr_ready;
 
-  bsg_fifo_1r1w_small #(.width_p(pkt_w_lp), .els_p(core_els_lp)) cf_fifo (
+  koibl_tile_bypass_fifo #(.width_p(pkt_w_lp), .els_p(core_els_lp)) cf_fifo (
     .clk_i, .reset_i, .v_i(c_lo.fwd.v), .data_i(c_lo.fwd.data), .ready_param_o(cf_ready)
     , .v_o(cf_v), .data_o(cf_d), .yumi_i(cf_yumi));
-  bsg_fifo_1r1w_small #(.width_p(ret_w_lp), .els_p(core_els_lp)) cr_fifo (
+  koibl_tile_bypass_fifo #(.width_p(ret_w_lp), .els_p(core_els_lp)) cr_fifo (
     .clk_i, .reset_i, .v_i(c_lo.rev.v), .data_i(c_lo.rev.data), .ready_param_o(cr_ready)
     , .v_o(cr_v), .data_o(cr_d), .yumi_i(cr_yumi));
   // U: its requests by valid/ready (use_credits_for_local_fifo_p = 0), its responses by credits
-  bsg_two_fifo #(.width_p(pkt_w_lp)) uf_fifo (
+  koibl_tile_bypass_fifo #(.width_p(pkt_w_lp), .els_p(2)) uf_fifo (
     .clk_i, .reset_i, .v_i(u_lo.fwd.v), .data_i(u_lo.fwd.data), .ready_param_o(uf_ready)
     , .v_o(uf_v), .data_o(uf_d), .yumi_i(uf_yumi));
-  bsg_fifo_1r1w_small #(.width_p(ret_w_lp), .els_p(core_els_lp)) ur_fifo (
+  koibl_tile_bypass_fifo #(.width_p(ret_w_lp), .els_p(core_els_lp)) ur_fifo (
     .clk_i, .reset_i, .v_i(u_lo.rev.v), .data_i(u_lo.rev.data), .ready_param_o(ur_ready)
     , .v_o(ur_v), .data_o(ur_d), .yumi_i(ur_yumi));
   // R: valid/ready both ways
-  bsg_two_fifo #(.width_p(pkt_w_lp)) rf_fifo (
+  koibl_tile_bypass_fifo #(.width_p(pkt_w_lp), .els_p(2)) rf_fifo (
     .clk_i, .reset_i, .v_i(r_li.fwd.v), .data_i(r_li.fwd.data), .ready_param_o(rf_ready)
     , .v_o(rf_v), .data_o(rf_d), .yumi_i(rf_yumi));
-  bsg_two_fifo #(.width_p(ret_w_lp)) rr_fifo (
+  koibl_tile_bypass_fifo #(.width_p(ret_w_lp), .els_p(2)) rr_fifo (
     .clk_i, .reset_i, .v_i(r_li.rev.v), .data_i(r_li.rev.data), .ready_param_o(rr_ready)
     , .v_o(rr_v), .data_o(rr_d), .yumi_i(rr_yumi));
 
