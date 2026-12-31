@@ -11,7 +11,7 @@
 #
 # Environment: SEEDS (default 4), SCENE (default shapes-16-256, from
 # build/kvg/sweep; made with kvg-sweep.sh --prepare if missing). Builds go to
-# build/cpu/<test>. Exits non-zero if any run fails.
+# CPU_BUILD/<test> (default build/cpu). Exits non-zero if any run fails.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTS=("$@")
@@ -24,7 +24,7 @@ fails=0
 
 build() {   # build NAME SOURCE ARGS...
     local name="$1" src="$2"; shift 2
-    local out="$REPO/build/cpu/$name"
+    local out="${CPU_BUILD:-$REPO/build/cpu}/$name"
     mkdir -p "$out"
     if ! "$CC" "$src" --cpu -o "$out" "$@" > "$out/build.log" 2>&1; then
         echo "$name: build failed ($out/build.log)"; return 1

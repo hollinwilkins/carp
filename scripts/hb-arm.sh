@@ -100,11 +100,12 @@ do_run() {
     aarch64-linux-gnu-gcc "${cflags[@]}" -Dmain=koibl__user_main -c "$out/$prog.koibl.host.c" -o "$p/host.o"
     aarch64-linux-gnu-gcc "${cflags[@]}" -c "$REPO/koibl/koibl.c" -o "$p/koibl.o"
     cp "$out/tile/kernel.riscv" "$p/"
-    rsync -a "$p" "$BOARD:$REMOTE/prog/"
-    ssh "$BOARD" "cd $REMOTE && make -s prog/$prog"
+    # Short timeouts on every board step: a wedged board fails the run, not hangs it.
+    timeout 60 rsync -a -e "ssh -o ConnectTimeout=10" "$p" "$BOARD:$REMOTE/prog/" || { echo "hb-arm: copy to $BOARD failed or timed out" >&2; return 1; }
+    timeout 120 ssh -o ConnectTimeout=10 "$BOARD" "cd $REMOTE && make -s prog/$prog" || { echo "hb-arm: build on $BOARD failed or timed out" >&2; return 1; }
     # A fresh PL for every run: the tiles' and vcaches' state outlives a reset
     # (bringup.md B18). The PL may hold another project's app.
-    HB_APP="$DESIGN" "$REPO/scripts/hb-board.sh" load > /dev/null
+    HB_APP="$DESIGN" timeout 90 "$REPO/scripts/hb-board.sh" load > /dev/null || { echo "hb-arm: loading $DESIGN timed out or failed" >&2; return 1; }
     local log="$REPO/logs/hb-arm-$prog-$(date +%Y%m%d-%H%M%S).log"
     mkdir -p "$REPO/logs"
     echo "== $prog on $BOARD ($DESIGN, $(basename "$MACHINE"), ${TX}x${TY}), log $log"

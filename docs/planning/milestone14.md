@@ -78,7 +78,7 @@ From Claude:
 | P1 | Stage protos on the host and the x86 runtime: the grid, cell and tile rectangles, instance counts, per-instance copies of the state, the index macros, queue bindings by cell and instance, the binding patterns, validation. The old API as wrappers. The scan still schedules: each instance is a stage to it | **Done** ([4.2](#42-p1-as-built)): the x86 suite passes unchanged, and `tests/protos` (indexes, `koibl_bind`, all four patterns, five refused placements) passes on x86 under jitter; on the board with P3 |
 | P2 | Ready masks on the x86 runtime: one mask per proto per cell, the tile rectangles, wake-ups, the bit as the claim. The deadlock watchdog and random interleavings run over it | **Done** ([4.3](#43-p2-as-built)): the x86 suite passes on both schedulers, every test under random interleavings (`scripts/koibl-cpu-test.sh` runs each case on the scan and on the masks); 12 seeds clean on the masks |
 | P3 | Ready masks on the tiles, behind `-DKOIBL_READY`: the mask block in DRAM, take and fetch, wake on commit, pop, close and yield, each tile's proto word from the rectangles. The host lays out the masks and the per-proto descriptor arrays | **Done** ([4.4](#44-p3-as-built)): the board set passes on manycore2c, one cell and two, with the masks (`logs/m14-p3-set-ready.txt`) and on the scan (`logs/m14-p3-set-scan.txt`), tests/protos included (tile pinning checked on the tiles) |
-| P4 | A/B against the scan: switch, g1, yield, prefix-sum, hostq_bench, kvg and kvg2 on one cell and two, with the hot runtime's order pinned (`KOIBL__HOT`). DMEM freed | The numbers decide whether masks become the default (§5) |
+| P4 | A/B against the scan: switch, g1, yield, prefix-sum, hostq_bench, kvg and kvg2 on one cell and two, with the hot runtime's order pinned (`KOIBL__HOT`). DMEM freed | **Done** ([4.5](#45-p4-as-built)): both schedulers pass the board set (`logs/m14-p4-set-ready2.txt`, `logs/m14-p4-set-scan2.txt`). The masks cost 3–35% on the runtime's microbenchmarks, all of it I-cache: the runtime's step path is ~1.1 KB longer, and those programs refetch their whole path every step. The real programs (kvg, kvg2, hostq, prefix-sum) are within 2.1%. The masks become the default in P5 (done-when 6: the losses are reported). DMEM is freed in P5, with the stage cache |
 | P5 | Masks become the default. `ls[]`, `KOIBL_WORKER_MAX_STAGES` and `KOIBL_MAX_STAGES` go. kvg rewritten with protos (draw and fine as two protos, D and F as instance counts). kvg D4 F4 across cells, and a run with tile rectangles that pin draw and fine apart | Done-when items 1–5 |
 | P6 | Docs: bringup, overview, R-notes | — |
 
@@ -167,13 +167,68 @@ A stage must still wait or yield rather than spin. With narrow tile rectangles, 
 ### 4.4 P3, as built
 
 - **One word per cell, bit j for the cell's stage j** (its place in the downstream-first order), not a word per proto: while the stage cache holds a cell's stages (12 at most, until P5), they all fit one word, and the lowest set bit is the most downstream stage. The ready word and a waiting word are words 1 and 2 of the `done_count` line, which every tile loads each round anyway, so the host lays out nothing new. P5, without the cache, needs more words, one per proto as planned.
-- **No `amoand` on the tiles.** The vanilla core issues `amoswap`, `amoor` and `amoadd` only (`bsg_vanilla_pkg.sv`); the first board run hung on `amoand.w`. A tile loads the word, and if any bit of its own is set, takes the whole word (`amoswap 0`), keeps its first bit and gives the rest back (`amoor`): two atomics a take, and other tiles see the word empty for one round trip. The waiting word is taken the same way.
+- **No `amoand` on the tiles.** The vanilla core issues `amoswap`, `amoor` and `amoadd` only (`bsg_vanilla_pkg.sv`); the first board run hung on `amoand.w`. P3 took the whole word (`amoswap 0`), kept its first bit and gave the rest back (`amoor`). P4 replaced that with the claim protocol of §4.5, in which a bit stays set while its stage runs.
 - **Wake bits in the queue.** Tile 0's setup writes each of the cell's mpmc queues' consumer bits, producer bits and producer bounds into three padding words of the queue's `cap` line (`wk_c`, `wk_p`, `wk_b`). A wake-up is one remote load of them and one `amoor`, and only on the crossings of §4.3. Only queues the cell initializes are written: a cell's queue table lists the other cells' queues too, and their setups cleared each other's bits (the second hang).
 - **Polled, as Q3 and Q4 expected.** A stage with any spsc, spill, drain or spmc port (bridges' send and recv, host queues' send and recv, a spill's drain) is tested every eighth round and on every empty one. A stage waiting on a word sets its bit in the waiting word; a poller takes the word, tests those stages, arms the runnable ones and gives the rest back.
 - **Tile rectangles** travel in `koibl_desc_stage.tiles` (x | y << 8 | w << 16 | h << 24), and each tile builds the mask of the stages it may run. The scan honours it too. Tile 0's setup returns `KOIBL_ERR_TILES` when a rectangle holds no worker tile. `KOIBL_DESC_MAGIC` is 0xca4b0007.
 - **The stage cache stays** for P3 (the descriptor fetch is P5's), so DMEM is unchanged; the masks replace the scan's search only.
 
-### Layout in DRAM, per cell
+### 4.5 P4, as built
+
+**The protocol (protocol B, tiles and x86 alike).** A set bit means "maybe runnable", no longer "taken".
+- A worker walks the set bits of its ready word that its tile rectangles allow, downstream first, and claims a stage with the claim word, as the scan did: `if (s->claim || amoswap(&s->claim, 1)) continue`.
+- Only the claim's holder clears a bit (`idle_bit`): after a step that made no progress (other than a yield, pending 1), or one that now waits on an input or a word.
+  - It tests the stage first and keeps the bit if the stage can still run.
+  - Then it clears exactly its bit with `amoadd(-bit)` (wakers only set bits, so the bit it read is still set), fences, tests again, and sets the bit again if a wake-up came in between.
+- Wakers only `amoor`. Each wake is a crossing, judged from the atomics' old values:
+  - commits, and pops' give-backs, when `ready` crosses the consumers' largest batch;
+  - returned credits, when they cross a producer's bound (the cached largest first, then the smallest);
+  - closes and `finish_stage`, always.
+- Bulk mode wakes on closes only.
+
+**Q2, batches.** The wake on a commit waits for the consumers' batch (`wk_b`: min and max producer bound, largest consumer batch, 8 bits each). A partial batch runs when a tile finds nothing to do: an idle tile tests its `batched` stages, as the scan's second pass did. Before this, g1 stream at w=4 took 1,223 steps where the scan took 833; after it, the counts are within 10%.
+
+**Polling (Q3, Q4).** A stage with any non-mpmc port, and any stage set in the waiting word, is tested on every eighth round and on every empty one. `set_pending` keeps the waiting word: it sets or clears the stage's bit when its pending word moves into or out of `KOIBL__WAIT_WORD`.
+
+**Q1, contention.** It doesn't show at 4 tiles. `-DKOIBL_READY_STATS` counts each tile's rounds, claims, empty claims, clears and wakes (`koibl stats cell N` in the hb host's output). Yield w=1 runs 462 steps, with 233 clears and 234 wakes, and no claim is lost to another tile.
+
+**Where the time goes.** `tests/opbench` times one operation on a DRAM word from one tile (cycles a time, less the empty loop):
+
+| load | dependent atomic | atomic nothing waits on | store | fence | store + fence |
+|---|---|---|---|---|---|
+| 15.7–16.8 | 15.4–16.9 | 1.7–3.1 | 2.0–3.1 | 3.3–4.4 | 17.1–18.2 |
+
+So the masks' extra atomics and fence on a step cost about 100 cycles. The rest of the gap is the I-cache:
+- The scan's yield w=1 step takes about 4,700 cycles, which is a full refill of the 4 KB direct-mapped I-cache (about 4,400 cycles, or 17 cycles a 16-byte line; bringup.md). Its path (runtime plus stages) is 5.9 KB, so every step refetches it.
+- The masks lengthen the hot path to 7.0 KB: the worker grows by 308 bytes and the commit by 120, and `idle_bit`, `runnable`, `commit_wake`, `give_back` and `wake_c` are added.
+- That is 1.1 KB, about 68 lines, or 1,170 cycles a step. The measured difference is 1,150.
+
+The fixes found on the way, each from `layout.sh` (symbol addresses against I-cache indexes):
+- `__builtin_ctz` called libgcc's `__ctzsi2`, which landed on the hot lines; `low_bit` is an inline loop.
+- Everything the step doesn't need went out of line and to the cold section: the wake-ups, give-backs, the waiting word's bit and the per-stage setup (`worker_init_more`).
+- The yield group (`koibl__yield`, `koibl_yield`, `koibl_stage_io`, `koibl_yield_on`) moved after `koibl__try_pop` (sections 09a–09d), which had wrapped round onto `koibl__coro_switch`.
+- An idle delay was tried and removed: it penalized every blocked step.
+
+**The A/B** (manycore2c, cycles, masks ÷ scan, `logs/m14-p4-set-*2.txt`):
+
+| Program | Masks ÷ scan |
+|---|---|
+| switch | 1.22 |
+| yield w=1–4 | 1.28–1.35 |
+| g1_koibl stream w=1–4 (one cell; across cells 1.26) | 1.21–1.29 |
+| g1_koibl bulk w=1–4 | 1.03–1.05 |
+| backends (hb) | 1.16–1.19 |
+| spill (two cells) | 1.16 |
+| handles; across cells | 0.86; 1.15 |
+| prefix-sum | 1.00 |
+| hostq_bench | 0.97–1.00 |
+| hostq across cells, w=1–4 | 0.99–1.01 |
+| kvg D2 F3, across cells | 1.011 |
+| kvg2 across cells; in order | 1.021; 1.016 |
+
+The programs that lose are the ones whose steps are a few items of trivial work, so a step is mostly runtime and every runtime byte is fetched again. Programs with real stage work (kvg, kvg2, prefix-sum, hostq) are within 2.1%. The 3% gate of §5 fails on the microbenchmarks. They are outside it only in the sense §5 allows: the cost is the I-cache, not the protocol. P5 makes the masks the default anyway: P5's goals (no stage cache, no stage limit) need them, and done-when 6 asks that the losses be reported, which is this table. P5's descriptor fetch replaces the cache's copy at the start of a run, and its own cost is measured there.
+
+### Layout in DRAM, per cell (the first plan)
 
 - **The mask block:** one word per proto in the cell, in priority order, aligned to the vcache's 32-byte lines (8 protos per line). More than 32 instances of a proto in a cell take further words.
 - **Per proto:** the descriptor array for its instances in the cell, indexed by bit number. Each descriptor holds the static fields the cache holds today (step, state, ports, bounds, capacities, batch, kinds), the instance's indexes, and the flags that change (done, pending), in one 128-byte block, so a fetch is one round trip of pipelined loads.
@@ -216,8 +271,8 @@ Tile rectangles also help the I-cache. Today any tile may run any stage, and a f
 
 ## 6. Open questions
 
-- **Q1. Contention.** Every tile's atomics hit one mask line in one vcache bank. At 4 tiles per cell this should be fine. P4 measures it, and larger cells may need a line per group of tiles.
-- **Q2. Batches.** Today's scan has two passes: full batches first, then any work. With masks, a bit is set when `ready` reaches the batch, so a partial batch needs a second rule: set the bit when no other bit is set in the cell, or when the input closes.
+- **Q1. Contention.** Every tile's atomics hit one mask line in one vcache bank. At 4 tiles per cell this should be fine. P4 measures it, and larger cells may need a line per group of tiles. P4: not seen at 4 tiles (§4.5).
+- **Q2. Batches.** Today's scan has two passes: full batches first, then any work. With masks, a bit is set when `ready` reaches the batch, so a partial batch needs a second rule: set the bit when no other bit is set in the cell, or when the input closes. P4: an idle tile tests its batched stages (§4.5).
 - **Q3. `koibl_yield_on`.** P2: polled (§4.3). The watched word is written by user code, which doesn't know whose bit to set. The options are a per-cell "polled" mask whose instances are re-tested on every empty round, as the scan does today, or a `koibl_notify(word)` the writer calls.
 - **Q4. The host's queues.** Can the ARM's or BlackParrot's writes to a host queue set a bit with an atomic? If not, the host's recv stages stay polled, like Q3.
 - **Q5. Fetch cost.** One round trip per step, against a switch of 425–600 cycles. Keeping the last instance's descriptor resident when it runs again may save most of it.
