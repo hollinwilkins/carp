@@ -74,7 +74,7 @@ From Claude:
 
 | Phase | What | Gate |
 |---|---|---|
-| P0 | No queue-slot limit: `koibl_desc` points to a queue array the host allocates in DRAM at the graph's size; the host's graph, layout and bridge arrays grow as needed (x86 runtime too). Independent of the rest, so it goes first | The x86 suite and the board set pass; kvg D3 F3 across cells with the spill on (B40: 36 > 32) |
+| P0 | No queue-slot limit: `koibl_desc` points to a queue array the host allocates in DRAM at the graph's size; the host's graph, layout and bridge arrays grow as needed (x86 runtime too). Independent of the rest, so it goes first | **Done** ([4.1](#41-p0-as-built)): x86 suite and board set pass (`scripts/koibl-board-set.sh`, `logs/m14-p0-set*.txt`); kvg D3 F3 across cells with the spill on, shapes-1024-512: 1,073M cycles (spill off, B40: 1,356M) |
 | P1 | Stage protos on the host and the x86 runtime: the grid, cell and tile rectangles, instance counts, per-instance copies of the state, the index macros, queue bindings by cell and instance, the binding patterns, validation. The old API as wrappers. The scan still schedules: each instance is a stage to it | The x86 suite passes unchanged; new tests for protos (instances, indexes, bindings, each binding pattern, refused placements) |
 | P2 | Ready masks on the x86 runtime: one mask per proto per cell, the tile rectangles, wake-ups, the bit as the claim. The deadlock watchdog and random interleavings run over it | The x86 suite passes, every test also under random interleavings |
 | P3 | Ready masks on the tiles, behind `-DKOIBL_READY`: the mask block in DRAM, take and fetch, wake on commit, pop, close and yield, each tile's proto word from the rectangles. The host lays out the masks and the per-proto descriptor arrays | The board set passes on manycore2c, one cell and two |
@@ -83,6 +83,14 @@ From Claude:
 | P6 | Docs: bringup, overview, R-notes | — |
 
 ## 4. Design
+
+### 4.1 P0, as built
+
+- **The host's graph** holds `koibl_stage **` and `koibl_queue **`, grown by doubling (`koibl__grow`). Each stage and queue is allocated once (`koibl__stage_slot`, `koibl__queue_slot`), so the pointers a program holds stay valid, and the slots a run's teardown frees are used again.
+- **The descriptor** (`koibl_desc`, magic `0xca4b0006`) holds the addresses of its queue and stage arrays, `q` and `s`, which the host writes to DRAM at the graph's size. Tile 0's setup reads them there.
+- **Every host table sized by the old limits** is sized by the graph now: the order and the run state of `koibl_run_host` (`koibl__rh_free`), the CPU runtime's queue table, and `hb_layout`'s tables. `hb_layout` bounds its queue table by 1 + 3 × cells entries per queue, the most the bridges add.
+- **The one limit left** is `KOIBL_CELL_MAX_STAGES` (12): a cell's stages, with the bridges' added, must fit the tiles' stage cache. BlackParrot and `hb_layout` refuse more with that message, and tile 0's setup checks it too. P5 takes it away.
+- **The board set** is now a script: `scripts/koibl-board-set.sh OUT [NAME...]`, 14 programs on manycore2c, one cell and across cells.
 
 ### The host API (sketch; names settle in P1)
 

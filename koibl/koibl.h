@@ -139,9 +139,11 @@
 // (docs/planning/milestone2.md, 4.3). Only uint32_t fields, so RV64
 // (BlackParrot) and RV32 (tiles) lay it out the same way.
 
-#define KOIBL_DESC_MAGIC 0xca4b0005u
-#define KOIBL_MAX_STAGES 12          // the worker's local stage cache (the worker loop)
-#define KOIBL_MAX_QUEUES 32
+#define KOIBL_DESC_MAGIC 0xca4b0006u
+// Stages in one cell: the worker's local stage cache (the worker loop) holds
+// this many. A graph has any number of stages and queues; only a cell's
+// stages are limited, until milestone14.md P5 takes the cache away.
+#define KOIBL_CELL_MAX_STAGES 12
 #define KOIBL_STAGE_IO 4             // inputs or outputs per stage (the worker loop's KOIBL_LOCAL_IO)
 #define KOIBL_TILES 4
 #define KOIBL_BRIDGE_WORDS 256      // koibl_kernel's DMEM arena for bridge rings between cells (milestone4.md 4.3)
@@ -223,9 +225,9 @@ typedef struct {
     uint32_t error;        // koibl_kernel (cuda-lite): 0, or KOIBL_ERR_*
     uint32_t stack_heap, stack_heap_bytes;  // the blocking stages' stacks (the host sizes it, tile 0 fills it)
     uint32_t stack_need;   // KOIBL_ERR_STACKS: the bytes the stages needed
-    uint32_t _pad3;
-    koibl_desc_queue q[KOIBL_MAX_QUEUES];
-    koibl_desc_stage s[KOIBL_MAX_STAGES];   // downstream first
+    uint32_t q;            // koibl_desc_queue[n_queues], in DRAM
+    uint32_t s;            // koibl_desc_stage[n_stages], downstream first, in DRAM
+    uint32_t _pad3[3];
 } koibl_desc;
 
 // Bridges between cells (the tiles' bridges, below): stage kinds the host inserts, and
@@ -647,7 +649,7 @@ static inline int koibl_count_claim(volatile int *next, int k, int n, int *begin
 
 #define KOIBL_MAX_IO 8
 #define KOIBL_BUF_WORDS 128          // tile-memory buffer shared by a step's outputs: sum of bounds
-#define KOIBL_WORKER_MAX_STAGES 12   // stages the worker caches in tile memory
+#define KOIBL_WORKER_MAX_STAGES KOIBL_CELL_MAX_STAGES   // stages the worker caches in tile memory
 #define KOIBL_LOCAL_IO 4             // inputs or outputs per stage it caches
 
 
@@ -2440,7 +2442,7 @@ _Static_assert(sizeof(koibl_spsc) == KOIBL_SPSC_BYTES, "koibl.h descriptor: KOIB
 _Static_assert(sizeof(koibl_spill) == KOIBL_SPILL_BYTES, "koibl.h descriptor: KOIBL_SPILL_BYTES");
 _Static_assert(sizeof(koibl_mpmc) == KOIBL_MPMC_HEADER_BYTES, "koibl.h descriptor: KOIBL_MPMC_HEADER_BYTES");
 _Static_assert(__builtin_offsetof(koibl_mpmc, hwm) == KOIBL_MPMC_HWM_OFFSET, "koibl.h descriptor: KOIBL_MPMC_HWM_OFFSET");
-_Static_assert(KOIBL_LOCAL_IO >= KOIBL_STAGE_IO && KOIBL_WORKER_MAX_STAGES >= KOIBL_MAX_STAGES, "the worker caches less than koibl_desc allows");
+_Static_assert(KOIBL_LOCAL_IO >= KOIBL_STAGE_IO && KOIBL_WORKER_MAX_STAGES >= KOIBL_CELL_MAX_STAGES, "the worker caches fewer stages than a cell may have");
 
 _Static_assert(KOIBL_BUF_WORDS == KOIBL_OUT_BUF_WORDS, "koibl.h descriptor: KOIBL_OUT_BUF_WORDS");
 
@@ -2465,10 +2467,13 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
     if (d->magic != KOIBL_DESC_MAGIC) return KOIBL_ERR_MAGIC;
     koibl_rt_stage *rs = (koibl_rt_stage *)d->rt_stages;
     uint32_t heap = d->stack_heap, used = 0;
+    const koibl_desc_queue *dq = (const koibl_desc_queue *)(uintptr_t)d->q;
+    koibl_desc_stage *dsv = (koibl_desc_stage *)(uintptr_t)d->s;
+    if (d->n_stages > KOIBL_WORKER_MAX_STAGES) return KOIBL_ERR_KIND;
     for (uint32_t q = 0; q < d->n_queues; q++)
-        if (d->q[q].init & 1u) koibl_queue_init((koibl_mpmc *)d->q[q].eva, d->q[q].cap, d->q[q].producers);
+        if (dq[q].init & 1u) koibl_queue_init((koibl_mpmc *)dq[q].eva, dq[q].cap, dq[q].producers);
     for (uint32_t i = 0; i < d->n_stages; i++) {
-        koibl_desc_stage *ds = &d->s[i];
+        koibl_desc_stage *ds = &dsv[i];
         koibl_step_fn step;
         if (ds->kind == KOIBL_KIND_SEND || ds->kind == KOIBL_KIND_RECV || ds->kind == KOIBL_KIND_COPY) step = koibl__copy;
         else
@@ -2491,18 +2496,18 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
             st.state = c;
         }
         for (uint32_t k = 0; k < ds->n_in; k++) {
-            st.in[k] = (koibl_mpmc *)d->q[ds->in[k]].eva;
+            st.in[k] = (koibl_mpmc *)dq[ds->in[k]].eva;
 #ifdef KOIBL_SPMC
-            const uint32_t ik = KOIBL_DESC_KIND(d->q[ds->in[k]].init);
+            const uint32_t ik = KOIBL_DESC_KIND(dq[ds->in[k]].init);
             st.kinds |= (int)((ik == KOIBL_DESC_SPMC ? 0u : ik) << (4u * k));   // an spmc's consumers read an mpmc
 #else
-            st.kinds |= (int)(KOIBL_DESC_KIND(d->q[ds->in[k]].init) << (4u * k));
+            st.kinds |= (int)(KOIBL_DESC_KIND(dq[ds->in[k]].init) << (4u * k));
 #endif
         }
         for (uint32_t k = 0; k < ds->n_out; k++) {
-            st.out[k] = (koibl_mpmc *)d->q[ds->out[k]].eva;
+            st.out[k] = (koibl_mpmc *)dq[ds->out[k]].eva;
             st.bound[k] = ds->bound[k];
-            st.kinds |= (int)(KOIBL_DESC_KIND(d->q[ds->out[k]].init) << (KOIBL_KINDS_OUT + 4u * k));
+            st.kinds |= (int)(KOIBL_DESC_KIND(dq[ds->out[k]].init) << (KOIBL_KINDS_OUT + 4u * k));
         }
         // A host queue's ring is the stage's own spsc port (milestone11.md
         // P4): its State is the koibl_spsc, and the ring is in DRAM. Sends to
@@ -2676,8 +2681,9 @@ struct koibl_stage {
 
 struct koibl_graph {
     int n_stages, n_queues;
-    koibl_stage stages[KOIBL_MAX_STAGES];
-    koibl_queue queues[KOIBL_MAX_QUEUES];
+    koibl_stage **stages;          // n_stages of them, each allocated on its own (pointers stay valid)
+    koibl_queue **queues;
+    int stage_cap, queue_cap;    // the arrays' lengths
     int error;                   // a build error was reported
     int ran_on_host;             // the last run was koibl_run_host or the CPU runtime
     int ran_cpu;                 // the last run was the CPU runtime (x86 koibl_run)
@@ -2753,21 +2759,48 @@ koibl_graph *koibl_graph_new(void) {
     return g;
 }
 
+// Grows a pointer array to hold at least n + 1 entries.
+static void **koibl__grow(void **a, int *cap, int n) {
+    if (n < *cap) return a;
+    int c = *cap ? 2 * *cap : 16;
+    while (c <= n) c *= 2;
+    void **b = realloc(a, (size_t)c * sizeof *b);
+    if (!b) { koibl__puts("koibl: out of host memory\n"); koibl__abort(); }
+    for (int i = *cap; i < c; i++) b[i] = NULL;
+    *cap = c;
+    return b;
+}
+
+// The next stage (queue) of g, zeroed, at index n_stages (n_queues); the
+// caller counts it. Each is allocated once and kept, so a pointer to it stays
+// valid, and a slot freed by a run's teardown is used again.
+koibl_stage *koibl__stage_slot(koibl_graph *g) {
+    g->stages = (koibl_stage **)koibl__grow((void **)g->stages, &g->stage_cap, g->n_stages);
+    if (!g->stages[g->n_stages]) g->stages[g->n_stages] = malloc(sizeof(koibl_stage));
+    memset(g->stages[g->n_stages], 0, sizeof(koibl_stage));
+    return g->stages[g->n_stages];
+}
+
+koibl_queue *koibl__queue_slot(koibl_graph *g) {
+    g->queues = (koibl_queue **)koibl__grow((void **)g->queues, &g->queue_cap, g->n_queues);
+    if (!g->queues[g->n_queues]) g->queues[g->n_queues] = malloc(sizeof(koibl_queue));
+    memset(g->queues[g->n_queues], 0, sizeof(koibl_queue));
+    return g->queues[g->n_queues];
+}
+
 // cap is rounded up to a power of two: the queues index slots with cap - 1
 // as a mask (the queues, above).
 koibl_queue *koibl_queue_new(koibl_graph *g, int cap) {
-    if (g->n_queues == KOIBL_MAX_QUEUES) { koibl__fail(g, "too many queues"); return NULL; }
     if (cap < 1 || cap > (1 << 24)) { koibl__fail(g, "koibl_queue_new: capacity out of range"); return NULL; }
     int p2 = 1;
     while (p2 < cap) p2 <<= 1;
     cap = p2;
-    koibl_queue *q = &g->queues[g->n_queues];
+    koibl_queue *q = koibl__queue_slot(g);
     *q = (koibl_queue){ .g = g, .idx = g->n_queues++, .cap = cap };
     return q;
 }
 
 koibl_stage *koibl_stage_new_(koibl_graph *g, koibl_any_fn fn, const void *state, uint32_t bytes) {
-    if (g->n_stages == KOIBL_MAX_STAGES) { koibl__fail(g, "too many stages"); return NULL; }
     int kind = -1;
     for (int k = 0; k < koibl__n_kinds; k++)
         if (koibl__host_kinds[k].fn == fn) kind = k;
@@ -2777,7 +2810,7 @@ koibl_stage *koibl_stage_new_(koibl_graph *g, koibl_any_fn fn, const void *state
         koibl__puts("koibl: stage "); koibl__puts(koibl__host_kinds[kind].name);
         koibl__fail(g, ": State size differs from the stage function's");
     }
-    koibl_stage *s = &g->stages[g->n_stages];
+    koibl_stage *s = koibl__stage_slot(g);
     *s = (koibl_stage){ .g = g, .idx = g->n_stages++, .kind = kind, .state_bytes = bytes,
                        .coro = (int)koibl__host_kinds[kind].coro };
     uint32_t words = (bytes + 3) / 4;
@@ -2828,13 +2861,15 @@ void koibl_place(koibl_stage *s, int cell) {
 
 // Downstream first: reverse topological order. Returns 0 on a cycle.
 int koibl__order_stages(koibl_graph *g, int *order) {
-    int indeg[KOIBL_MAX_STAGES] = {0}, n = 0, topo[KOIBL_MAX_STAGES];
+    const int N = g->n_stages + 1;
+    int indeg[N], n = 0, topo[N], done[N];
+    memset(indeg, 0, sizeof indeg);
+    memset(done, 0, sizeof done);
     for (int t = 0; t < g->n_stages; t++)
-        for (int i = 0; i < g->stages[t].n_in; i++)
+        for (int i = 0; i < g->stages[t]->n_in; i++)
             for (int s = 0; s < g->n_stages; s++)
-                for (int o = 0; o < g->stages[s].n_out; o++)
-                    if (g->stages[s].out[o] == g->stages[t].in[i]) indeg[t]++;
-    int done[KOIBL_MAX_STAGES] = {0};
+                for (int o = 0; o < g->stages[s]->n_out; o++)
+                    if (g->stages[s]->out[o] == g->stages[t]->in[i]) indeg[t]++;
     for (int round = 0; round < g->n_stages; round++) {
         int pick = -1;
         for (int s = 0; s < g->n_stages && pick < 0; s++)
@@ -2842,11 +2877,11 @@ int koibl__order_stages(koibl_graph *g, int *order) {
         if (pick < 0) return 0;
         done[pick] = 1;
         topo[n++] = pick;
-        koibl_stage *p = &g->stages[pick];
+        koibl_stage *p = g->stages[pick];
         for (int o = 0; o < p->n_out; o++)
             for (int t = 0; t < g->n_stages; t++)
-                for (int i = 0; i < g->stages[t].n_in; i++)
-                    if (g->stages[t].in[i] == p->out[o]) indeg[t]--;
+                for (int i = 0; i < g->stages[t]->n_in; i++)
+                    if (g->stages[t]->in[i] == p->out[o]) indeg[t]--;
     }
     for (int i = 0; i < n; i++) order[i] = topo[n - 1 - i];
     return 1;
@@ -2863,7 +2898,7 @@ int koibl__check(koibl_graph *g) {
             }
     }
     for (int s = 0; s < g->n_stages; s++) {
-        koibl_stage *st = &g->stages[s];
+        koibl_stage *st = g->stages[s];
         int sum = 0;
         for (int o = 0; o < st->n_out; o++) {
             if (st->bound[o] < 1 || st->bound[o] > st->out[o]->cap) {
@@ -2880,7 +2915,7 @@ int koibl__check(koibl_graph *g) {
         }
     }
     for (int q = 0; q < g->n_queues; q++)
-        if (g->queues[q].producers == 0 || g->queues[q].consumers == 0) {
+        if (g->queues[q]->producers == 0 || g->queues[q]->consumers == 0) {
             koibl__fail(g, "a queue has no producer or no consumer");
             return 0;
         }
@@ -3130,9 +3165,9 @@ void koibl__coro_reset(koibl_stage *s) {
 struct koibl__rh {
     koibl_graph *g;
     int bulk, remaining;
-    int order[KOIBL_MAX_STAGES], done[KOIBL_MAX_STAGES], pending[KOIBL_MAX_STAGES];
-    const volatile int32_t *watch[KOIBL_MAX_STAGES];   // pending KOIBL__WAIT_WORD: the word
-    int32_t seen[KOIBL_MAX_STAGES];
+    int *order, *done, *pending;          // per stage (koibl__rh_start allocates them)
+    const volatile int32_t **watch;      // pending KOIBL__WAIT_WORD: the word
+    int32_t *seen;
     uint64_t c0;
     koibl_run_stats st;
 };
@@ -3142,6 +3177,12 @@ int koibl__rh_start(struct koibl__rh *rh, koibl_graph *g, int bulk) {
     memset(rh, 0, sizeof *rh);
     rh->g = g;
     rh->bulk = bulk;
+    const int N = g->n_stages + 1;
+    rh->order = calloc(N, sizeof *rh->order);
+    rh->done = calloc(N, sizeof *rh->done);
+    rh->pending = calloc(N, sizeof *rh->pending);
+    rh->watch = calloc(N, sizeof *rh->watch);
+    rh->seen = calloc(N, sizeof *rh->seen);
     if (!koibl__check(g) || !koibl__order_stages(g, rh->order)) {
         if (!g->error) koibl__fail(g, "the graph has a cycle (R4: no progress guarantee)");
         rh->st.error = (uint32_t)-1;
@@ -3151,13 +3192,13 @@ int koibl__rh_start(struct koibl__rh *rh, koibl_graph *g, int bulk) {
     g->ran_cpu = 0;
     koibl__ran_on_host = 1;
     for (int q = 0; q < g->n_queues; q++) {
-        koibl_queue *cq = &g->queues[q];
+        koibl_queue *cq = g->queues[q];
         if (!cq->hq) cq->hq = calloc(1, sizeof *cq->hq);
         free(cq->hq->slot);
         *cq->hq = (struct koibl_hq){ .slot = calloc(cq->cap, 4), .cap = cq->cap, .open = cq->producers };
     }
     for (int i = 0; i < g->n_stages; i++) {
-        koibl_stage *s = &g->stages[i];
+        koibl_stage *s = g->stages[i];
         uint32_t words = (s->state_bytes + 3) / 4;
         free(s->host_state);
         s->host_state = calloc(words ? words : 1, 4);
@@ -3175,7 +3216,7 @@ int koibl__rh_scan(struct koibl__rh *rh) {
     koibl_graph *g = rh->g;
     for (int i = 0; i < g->n_stages; i++) {
         int si = rh->order[i];
-        koibl_stage *s = &g->stages[si];
+        koibl_stage *s = g->stages[si];
         if (rh->done[si]) continue;
         int closed = 1, ready = 0;
         for (int k = 0; k < s->n_in; k++) {
@@ -3238,6 +3279,11 @@ koibl_run_stats koibl__rh_finish(struct koibl__rh *rh) {
     return rh->st;
 }
 
+void koibl__rh_free(struct koibl__rh *rh) {
+    free(rh->order); free(rh->done); free(rh->pending); free((void *)rh->watch); free(rh->seen);
+    free(rh);
+}
+
 koibl_run_stats koibl__run_host(koibl_graph *g, int bulk) {
     if (g->has_host) return koibl_wait(koibl__start_host(g, bulk));
     struct koibl__rh *rh = malloc(sizeof *rh);
@@ -3253,7 +3299,7 @@ koibl_run_stats koibl__run_host(koibl_graph *g, int bulk) {
     } else {
         st = rh->st;
     }
-    free(rh);
+    koibl__rh_free(rh);
     return st;
 }
 
@@ -3631,8 +3677,6 @@ void koibl__hm_setup(struct koibl__sess *S) {
     koibl_stage *h = &g->host;
     const uint32_t size = KOIBL_HOST_RING_WORDS;
     g->n_user = g->n_stages;
-    if (g->n_stages + S->n_out + S->n_in > KOIBL_MAX_STAGES)
-        sess_fail("koibl_start: too many stages with the host queues' send and recv stages added");
     for (int o = 0; o < S->n_out; o++)
         if ((uint32_t)S->out[o].bound + 1u > size) sess_fail("koibl_start: a host output's bound doesn't fit its ring (KOIBL_HOST_RING_WORDS)");
     for (int k = 0; k < S->n_out + S->n_in; k++) {
@@ -3644,7 +3688,7 @@ void koibl__hm_setup(struct koibl__sess *S) {
         if (!fed) R->tmp = malloc(4u * size);
         koibl__hstate *st = calloc(1, sizeof *st);
         *st = (koibl__hstate){ ring, size, 0, 0 };
-        koibl_stage *s = &g->stages[g->n_stages];
+        koibl_stage *s = koibl__stage_slot(g);
         *s = (koibl_stage){ .g = g, .idx = g->n_stages++, .kind = -1, .state_bytes = sizeof *st,
                            .init = (uint32_t *)st };
         if (fed) {
@@ -3662,7 +3706,7 @@ void koibl__hm_setup(struct koibl__sess *S) {
 void koibl__hm_teardown(struct koibl__sess *S) {
     koibl_graph *g = S->g;
     for (int k = g->n_user; k < g->n_stages; k++) {
-        koibl_stage *s = &g->stages[k];
+        koibl_stage *s = g->stages[k];
         free((void *)((koibl__hstate *)s->init)->ring);
         free(s->init);
         free(s->host_state);
@@ -3687,8 +3731,6 @@ void koibl__dev_setup(struct koibl__sess *S, uint32_t (*ring_new)(koibl_queue *q
     koibl_stage *h = &g->host;
     const uint32_t size = KOIBL_HOST_RING_WORDS;
     g->n_user = g->n_stages;
-    if (g->n_stages + S->n_out + S->n_in > KOIBL_MAX_STAGES)
-        sess_fail("koibl_start: too many stages with the host queues' send and recv stages added");
     for (int o = 0; o < S->n_out; o++)
         if ((uint32_t)S->out[o].bound + 1u > size) sess_fail("koibl_start: a host output's bound doesn't fit its ring (KOIBL_HOST_RING_WORDS)");
     for (int k = 0; k < S->n_out + S->n_in; k++) {
@@ -3707,15 +3749,15 @@ void koibl__dev_setup(struct koibl__sess *S, uint32_t (*ring_new)(koibl_queue *q
         if (q->producers == 1 && q->consumers == 1) {
             int b = -1;
             for (int i = 0; i < g->n_user && b < 0; i++)
-                for (int k = 0; k < g->stages[i].n_out; k++)
-                    if (g->stages[i].out[k] == q) b = g->stages[i].bound[k];
+                for (int k = 0; k < g->stages[i]->n_out; k++)
+                    if (g->stages[i]->out[k] == q) b = g->stages[i]->bound[k];
             if (fed ? (KOIBL_HOST_DIRECT & 2) && (uint32_t)q->cap <= size
                     : (KOIBL_HOST_DIRECT & 1) && b >= 0 && (uint32_t)b + 1u <= size) {
                 q->spsc_eva = KOIBL__RING_STATE(ring, size);
                 continue;
             }
         }
-        koibl_stage *s = &g->stages[g->n_stages];
+        koibl_stage *s = koibl__stage_slot(g);
         *s = (koibl_stage){ .g = g, .idx = g->n_stages++, .cell = cell };
         koibl_spsc *st = calloc(1, sizeof *st);   // the tiles' side of the ring (KOIBL_KIND_SEND, _RECV)
         *st = (koibl_spsc){ ring, size, 0, 0 };
@@ -3732,8 +3774,8 @@ void koibl__dev_setup(struct koibl__sess *S, uint32_t (*ring_new)(koibl_queue *q
 
 void koibl__dev_teardown(struct koibl__sess *S) {
     koibl_graph *g = S->g;
-    for (int q = 0; q < g->n_queues; q++) g->queues[q].spsc_eva = 0;
-    for (int k = g->n_user; k < g->n_stages; k++) free(g->stages[k].init);
+    for (int q = 0; q < g->n_queues; q++) g->queues[q]->spsc_eva = 0;
+    for (int k = g->n_user; k < g->n_stages; k++) free(g->stages[k]->init);
     g->n_stages = g->n_user;
 }
 
@@ -3754,7 +3796,7 @@ static int rh_advance(struct koibl__sess *S, int waiting) {
 
 static koibl_run_stats rh_finish(struct koibl__sess *S) {
     koibl_run_stats st = koibl__rh_finish(S->rt);
-    free(S->rt);
+    koibl__rh_free(S->rt);
     koibl__hm_teardown(S);
     return st;
 }
@@ -4002,7 +4044,7 @@ static void window_write(uint32_t eva, const void *src, uint32_t bytes) {
 // Lays out g (and the host queues' stages, if koibl_start added them) from
 // `heap` on. Returns the descriptor's address, or 0 with st->error set.
 static uint32_t bp_layout(koibl_graph *g, koibl_run_opts opts, koibl_run_stats *st) {
-    int order[KOIBL_MAX_STAGES];
+    int order[g->n_stages + 1];
     if (!koibl__check(g) || !koibl__order_stages(g, order)) {
         if (!g->error) fail(g, "the graph has a cycle (R4: no progress guarantee)");
         st->error = (uint32_t)-1;
@@ -4021,18 +4063,23 @@ static uint32_t bp_layout(koibl_graph *g, koibl_run_opts opts, koibl_run_stats *
     d.n_queues = g->n_queues;
     d.bulk = opts.bulk;
     d.workers = opts.workers;
+    if (g->n_stages > KOIBL_CELL_MAX_STAGES) { fail(g, "too many stages in a cell (KOIBL_CELL_MAX_STAGES)"); st->error = (uint32_t)-1; return 0; }
     d.rt_stages = alloc(KOIBL_RT_STAGE_BYTES * g->n_stages, 128);
     d.done_count = alloc(32, 32);
+    koibl_desc_queue *dq = calloc(g->n_queues ? g->n_queues : 1, sizeof *dq);
+    koibl_desc_stage *dsv = calloc(g->n_stages ? g->n_stages : 1, sizeof *dsv);
+    d.q = alloc(sizeof *dq * (g->n_queues ? g->n_queues : 1), 128);
+    d.s = alloc(sizeof *dsv * (g->n_stages ? g->n_stages : 1), 128);
     for (int q = 0; q < g->n_queues; q++) {
-        koibl_queue *cq = &g->queues[q];
+        koibl_queue *cq = g->queues[q];
         cq->eva = alloc(koibl_mpmc_bytes_rv32(cq->cap), 128);
-        d.q[q] = cq->spsc_eva ? (koibl_desc_queue){ cq->spsc_eva, (uint32_t)cq->cap, 1, KOIBL_DESC_SPSC << 8 }   // a host ring, direct
+        dq[q] = cq->spsc_eva ? (koibl_desc_queue){ cq->spsc_eva, (uint32_t)cq->cap, 1, KOIBL_DESC_SPSC << 8 }   // a host ring, direct
                               : (koibl_desc_queue){ cq->eva, (uint32_t)cq->cap, (uint32_t)cq->producers, 1 };
     }
     for (int i = 0; i < g->n_stages; i++) {
-        koibl_stage *s = &g->stages[order[i]];
+        koibl_stage *s = g->stages[order[i]];
         s->state_eva = alloc(s->state_bytes ? s->state_bytes : 4, 128);
-        koibl_desc_stage *ds = &d.s[i];
+        koibl_desc_stage *ds = &dsv[i];
         ds->kind = (uint32_t)s->kind;
         ds->state = s->state_eva;
         ds->n_in = s->n_in;
@@ -4051,6 +4098,10 @@ static uint32_t bp_layout(koibl_graph *g, koibl_run_opts opts, koibl_run_stats *
             }
         }
     }
+    window_write(d.q, dq, sizeof *dq * g->n_queues);
+    window_write(d.s, dsv, sizeof *dsv * g->n_stages);
+    free(dq);
+    free(dsv);
     if (heap > HEAP_END) { fail(g, "the graph doesn't fit in the koibl heap (64 MB)"); st->error = (uint32_t)-1; return 0; }
     window_write(desc_eva, &d, sizeof d);
     koibl_bp_fence();
@@ -4427,7 +4478,7 @@ typedef struct {
 typedef struct {
     int n, bulk, jitter, buf_words;
     cstage *st;                           // n, downstream first
-    koibl_mpmc *q[KOIBL_MAX_QUEUES];
+    koibl_mpmc **q;                       // the graph's queues
     volatile int done_count;   int _p0[15];
     volatile int steps;        int _p1[15];
     volatile int stop;         int _p2[15];
@@ -4678,7 +4729,7 @@ static cworker cpu_w[MAX_THREADS];
 
 // Starts the workers and the watchdog; NULL if the graph doesn't check.
 static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
-    int order[KOIBL_MAX_STAGES];
+    int order[g->n_stages + 1];
     if (!koibl__check(g) || !koibl__order_stages(g, order)) {
         if (!g->error) koibl__fail(g, "the graph has a cycle (R4: no progress guarantee)");
         return NULL;
@@ -4697,15 +4748,16 @@ static crt *cpu_start(koibl_graph *g, koibl_run_opts opts) {
     r->api = koibl_get_api();
     r->st = aligned_alloc(64, sizeof(cstage) * (size_t)(g->n_stages ? g->n_stages : 1));
     memset(r->st, 0, sizeof(cstage) * (size_t)(g->n_stages ? g->n_stages : 1));
+    r->q = calloc(g->n_queues ? g->n_queues : 1, sizeof *r->q);
     for (int q = 0; q < g->n_queues; q++) {
-        koibl_queue *cq = &g->queues[q];
+        koibl_queue *cq = g->queues[q];
         size_t bytes = (koibl_mpmc_bytes(cq->cap) + 63u) & ~(size_t)63u;
         r->q[q] = aligned_alloc(64, bytes);
         koibl_mpmc_init(r->q[q], cq->cap);
         r->q[q]->open = cq->producers;
     }
     for (int i = 0; i < g->n_stages; i++) {
-        koibl_stage *s = &g->stages[order[i]];
+        koibl_stage *s = g->stages[order[i]];
         cstage *c = &r->st[i];
         uint32_t words = (s->state_bytes + 3) / 4;
         free(s->host_state);
@@ -4773,9 +4825,10 @@ static koibl_run_stats cpu_finish(koibl_graph *g, crt *r) {
     st.steps = (uint32_t)r->steps;
     if (st.error) dump(g, r, w, threads);
     for (int q = 0; q < g->n_queues; q++) {
-        g->queues[q].cpu_hwm = (uint32_t)r->q[q]->hwm;
+        g->queues[q]->cpu_hwm = (uint32_t)r->q[q]->hwm;
         free(r->q[q]);
     }
+    free(r->q);
     free(r->st);
     free(r);
     return st;
@@ -5089,7 +5142,7 @@ static int hb_live;                     // a koibl_start run's kernels are runni
 // error set if g can't run.
 static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     koibl_run_stats st = { 0 };
-    int order[KOIBL_MAX_STAGES];
+    int order[g->n_stages + 1];
     if (!koibl__check(g) || !koibl__order_stages(g, order)) {
         if (!g->error) koibl__fail(g, "the graph has a cycle (R4: no progress guarantee)");
         st.error = (uint32_t)-1;
@@ -5099,15 +5152,19 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     g->ran_on_host = 0;
     koibl__ran_on_host = 0;
 
+    // The run's sizes: NVQ bounds the queue table (each bridged queue adds at
+    // most 3 per producer cell), NSV a cell's stages with the bridges' added.
+    const int NQ = g->n_queues + 1, NVQ = g->n_queues * (1 + 3 * MAX_CELLS) + 1, NSV = g->n_stages + NVQ;
     // Each queue lives in its consumers' cell (or, with none, its first producer's).
-    int qcell[KOIBL_MAX_QUEUES], used[MAX_CELLS] = { 0 };
-    int pc[KOIBL_MAX_QUEUES][MAX_CELLS], mb[KOIBL_MAX_QUEUES][MAX_CELLS];   // producers, their largest bound
+    int qcell[NQ], used[MAX_CELLS] = { 0 };
+    int pc[NQ][MAX_CELLS], mb[NQ][MAX_CELLS];   // producers, their largest bound
     memset(pc, 0, sizeof pc);
     memset(mb, 0, sizeof mb);
     for (int q = 0; q < g->n_queues; q++) qcell[q] = -1;
-    int ncons[KOIBL_MAX_QUEUES] = { 0 };   // consumer instances
+    int ncons[NQ];                         // consumer instances
+    memset(ncons, 0, sizeof ncons);
     for (int i = 0; i < g->n_stages; i++) {
-        koibl_stage *s = &g->stages[i];
+        koibl_stage *s = g->stages[i];
         if (s->cell >= n_cells) return run_fail(g, "koibl_run: a stage is placed in a cell this machine lacks");
         used[s->cell] = 1;
         for (int j = 0; j < s->n_in; j++) {
@@ -5118,7 +5175,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         }
     }
     for (int i = 0; i < g->n_stages; i++) {
-        koibl_stage *s = &g->stages[i];
+        koibl_stage *s = g->stages[i];
         for (int j = 0; j < s->n_out; j++) {
             int q = s->out[j]->idx;
             if (qcell[q] < 0) qcell[q] = s->cell;
@@ -5133,19 +5190,23 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
 
     // The queue table: the graph's queues, then per (bridged queue, producer
     // cell) its spsc ring and, unless the producer writes the ring itself, q_p.
-    static vqueue vq[KOIBL_MAX_QUEUES];
-    static vstage vs[MAX_CELLS][KOIBL_MAX_STAGES];
+    // (On the heap, kept until the next run: the layout's tables.)
+    static void *tables[3];
+    for (int t = 0; t < 3; t++) free(tables[t]);
+    vqueue *vq = tables[0] = calloc((size_t)NVQ, sizeof *vq);
+    vstage (*vs)[NSV] = tables[1] = calloc(MAX_CELLS, sizeof *vs);
+    vstage (*recv_list)[NSV] = tables[2] = calloc(MAX_CELLS, sizeof *recv_list);
+    if (!vq || !vs || !recv_list) return run_fail(g, "koibl_run: out of host memory");
     int nvq = g->n_queues, nvs[MAX_CELLS] = { 0 };
     // each cell's rings: the spsc queue, q_p (-1: none), its producers'
     // largest bound, send (0: none)
-    int rq[MAX_CELLS][KOIBL_MAX_QUEUES], rqp[MAX_CELLS][KOIBL_MAX_QUEUES], rmb[MAX_CELLS][KOIBL_MAX_QUEUES], nr[MAX_CELLS] = { 0 };
-    vstage *rsend[MAX_CELLS][KOIBL_MAX_QUEUES];
-    int remap[KOIBL_MAX_QUEUES][MAX_CELLS], inmap[KOIBL_MAX_QUEUES];   // what a producer in cell p, and the consumers, use for q
-    vstage recv_list[MAX_CELLS][KOIBL_MAX_STAGES];
+    int rq[MAX_CELLS][NVQ], rqp[MAX_CELLS][NVQ], rmb[MAX_CELLS][NVQ], nr[MAX_CELLS] = { 0 };
+    vstage *rsend[MAX_CELLS][NVQ];
+    int remap[NQ][MAX_CELLS], inmap[NQ];   // what a producer in cell p, and the consumers, use for q
     int nrecv[MAX_CELLS] = { 0 };
-    int bq[KOIBL_MAX_QUEUES], bqb[KOIBL_MAX_QUEUES], nbq = 0, dcons_ok[KOIBL_MAX_QUEUES];   // each ring: its queue; may its consumer read it
+    int bq[NVQ], bqb[NVQ], nbq = 0, dcons_ok[NQ];   // each ring: its queue; may its consumer read it
     for (int q = 0; q < g->n_queues; q++) {
-        koibl_queue *cq = &g->queues[q];
+        koibl_queue *cq = g->queues[q];
         int C = qcell[q] < 0 ? 0 : qcell[q], producers = pc[q][C], pcells = 0;   // producers: recvs add theirs (below)
         inmap[q] = q;
         for (int p = 0; p < n_cells; p++) pcells += p != C && pc[q][p];
@@ -5158,8 +5219,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
             // one producer instance in p: it writes the ring
             const int dprod = (KOIBL_BRIDGE_DIRECT & 1) && pc[q][p] == 1;
             if (opts.bulk) return run_fail(g, "koibl_run: bulk mode can't run queues between cells");
-            if (nvq + (dprod ? (KOIBL_BRIDGE_SPILL ? 3 : 1) : 2) > KOIBL_MAX_QUEUES) return run_fail(g, "koibl_run: too many queues with the bridges' added");
-            if (nvs[p] == KOIBL_MAX_STAGES) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
+            if (nvs[p] == NSV) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
             int qb = nvq++, qp = -1;
             vq[qb] = (vqueue){ 0, 0, 1, p, 0, C, 0 };
             vstage *sv = 0;
@@ -5198,8 +5258,8 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     // have room for such frames, else the producers' largest bound, rounded
     // up to a power of two.
     for (int c = 0; c < n_cells; c++) {
-        uint32_t ring[KOIBL_MAX_QUEUES], size[KOIBL_MAX_QUEUES];
-        int B[KOIBL_MAX_QUEUES], fit = 0;
+        uint32_t ring[NVQ], size[NVQ];
+        int B[NVQ], fit = 0;
         for (int level = 0; level < 2 && nr[c] && !fit; level++) {
             for (int r = 0; r < nr[c]; r++) {
                 int b = 1;
@@ -5224,9 +5284,9 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     // 7-11% longer without recv: the queues' room went.)
     for (int k = 0; k < nbq; k++) {
         const int q = bq[k], qb = bqb[k], C = vq[q].cell;
-        if (dcons_ok[q] && vq[qb].cap >= (uint32_t)g->queues[q].cap) { inmap[q] = qb; continue; }
-        if (g->queues[q].cap < (int)KOIBL_BRIDGE_MAX_BATCH) return run_fail(g, "koibl_run: a queue between cells needs a capacity of at least KOIBL_BRIDGE_MAX_BATCH");
-        if (nrecv[C] == KOIBL_MAX_STAGES) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
+        if (dcons_ok[q] && vq[qb].cap >= (uint32_t)g->queues[q]->cap) { inmap[q] = qb; continue; }
+        if (g->queues[q]->cap < (int)KOIBL_BRIDGE_MAX_BATCH) return run_fail(g, "koibl_run: a queue between cells needs a capacity of at least KOIBL_BRIDGE_MAX_BATCH");
+        if (nrecv[C] == NSV) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
         vq[q].producers++;
         vstage *rv = &recv_list[C][nrecv[C]++];
         *rv = (vstage){ .d = { .kind = KOIBL_KIND_COPY, .n_in = 1, .in = { (uint32_t)qb },
@@ -5234,9 +5294,9 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     }
     // The graph's stages, then the recvs, per cell.
     for (int i = 0; i < g->n_stages; i++) {
-        koibl_stage *s = &g->stages[order[i]];
+        koibl_stage *s = g->stages[order[i]];
         int c = s->cell;
-        if (nvs[c] == KOIBL_MAX_STAGES) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
+        if (nvs[c] == NSV) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
         vstage *v = &vs[c][nvs[c]++];
         *v = (vstage){ .d = { .kind = (uint32_t)s->kind, .n_in = (uint32_t)s->n_in, .n_out = (uint32_t)s->n_out,
                               .batch = (uint32_t)s->batch },
@@ -5249,7 +5309,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
     }
     for (int c = 0; c < n_cells; c++)
         for (int k = 0; k < nrecv[c]; k++) {
-            if (nvs[c] == KOIBL_MAX_STAGES) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
+            if (nvs[c] == NSV) return run_fail(g, "koibl_run: too many stages in a cell with the bridges' added");
             vs[c][nvs[c]++] = recv_list[c][k];
         }
 
@@ -5279,7 +5339,7 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         vq[q].eva = run_alloc(vq[q].cell, KOIBL_SPSC_BYTES, 32);
         dev_write(vq[q].eva, &side, sizeof side);
     }
-    for (int q = 0; q < g->n_queues; q++) g->queues[q].eva = vq[q].eva;
+    for (int q = 0; q < g->n_queues; q++) g->queues[q]->eva = vq[q].eva;
 
     koibl_desc *d = hb_d;
     uint32_t *desc_eva = hb_desc_eva;
@@ -5289,7 +5349,13 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         if (!used[c]) continue;
         koibl_desc *dc = &d[c];
         memset(dc, 0, sizeof *dc);
+        if (nvs[c] > KOIBL_CELL_MAX_STAGES)
+            return run_fail(g, "koibl_run: too many stages in a cell, with the bridges' added (KOIBL_CELL_MAX_STAGES, the tiles' stage cache)");
         desc_eva[c] = run_alloc(c, sizeof *dc, 128);
+        koibl_desc_queue dq[nvq];
+        koibl_desc_stage dsv[nvs[c] + 1];
+        memset(dq, 0, sizeof dq);
+        memset(dsv, 0, sizeof dsv);
         dc->magic = KOIBL_DESC_MAGIC;
         dc->n_queues = (uint32_t)nvq;
         dc->bulk = (uint32_t)opts.bulk;
@@ -5297,34 +5363,34 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         dc->done_count = run_alloc(c, 32, 32);
         for (int q = 0; q < nvq; q++) {
             if (vq[q].role >= 2)                // the drain's ports, in the producer's cell
-                dc->q[q] = c == vq[q].cell ? (koibl_desc_queue){ vq[q].eva, vq[q].cap, 1,
+                dq[q] = c == vq[q].cell ? (koibl_desc_queue){ vq[q].eva, vq[q].cap, 1,
                                                                  (vq[q].role == 2 ? KOIBL_DESC_DRAIN : KOIBL_DESC_SPSC) << 8 }
                                            : (koibl_desc_queue){ 0, 0, 0, 0 };
             else if (vq[q].cell2 >= 0)
-                dc->q[q] = (koibl_desc_queue){ c == vq[q].cell ? vq[q].eva : c == vq[q].cell2 ? vq[q].eva2 : 0,
+                dq[q] = (koibl_desc_queue){ c == vq[q].cell ? vq[q].eva : c == vq[q].cell2 ? vq[q].eva2 : 0,
                                                vq[q].cap, 1, (vq[q].role == 1 && c == vq[q].cell ? KOIBL_DESC_SPILL : KOIBL_DESC_SPSC) << 8 };
             else
-                dc->q[q] = (koibl_desc_queue){ vq[q].eva, vq[q].cap, vq[q].producers, (uint32_t)(vq[q].cell == c) };
+                dq[q] = (koibl_desc_queue){ vq[q].eva, vq[q].cap, vq[q].producers, (uint32_t)(vq[q].cell == c) };
 #ifdef KOIBL_SPMC
             // one producer instance, in this cell: its output writes in place (4.12);
             // -DKOIBL_SPMC_AUTO=0 keeps every such queue mpmc (the macro's code alone)
-            if (KOIBL_SPMC_AUTO && vq[q].cell2 < 0 && !vq[q].role && vq[q].cell == c && vq[q].producers == 1) dc->q[q].init |= KOIBL_DESC_SPMC << 8;
+            if (KOIBL_SPMC_AUTO && vq[q].cell2 < 0 && !vq[q].role && vq[q].cell == c && vq[q].producers == 1) dq[q].init |= KOIBL_DESC_SPMC << 8;
 #endif
             // a host ring that its one stage uses directly (4.13), in the ring's cell
-            if (q < g->n_queues && g->queues[q].spsc_eva && vq[q].cell == c)
-                dc->q[q] = (koibl_desc_queue){ g->queues[q].spsc_eva, vq[q].cap, 1, KOIBL_DESC_SPSC << 8 };
+            if (q < g->n_queues && g->queues[q]->spsc_eva && vq[q].cell == c)
+                dq[q] = (koibl_desc_queue){ g->queues[q]->spsc_eva, vq[q].cap, 1, KOIBL_DESC_SPSC << 8 };
         }
         for (int i = 0; i < nvs[c]; i++) {
             vstage *v = &vs[c][i];
             uint32_t eva = run_alloc(c, v->state_bytes ? v->state_bytes : 4, 128);
             if (v->src) v->src->state_eva = eva;
             dev_write(eva, v->init, v->state_bytes);
-            dc->s[i] = v->d;
-            dc->s[i].state = eva;
+            dsv[i] = v->d;
+            dsv[i].state = eva;
             if (v->src && v->src->coro) {  // its koibl_coro (sp 0: not started); tile 0 gives it its stack
                 koibl_coro co = { .state = eva };
-                dc->s[i].coro = run_alloc(c, KOIBL_CORO_BYTES, 32);
-                dev_write(dc->s[i].coro, &co, sizeof co);
+                dsv[i].coro = run_alloc(c, KOIBL_CORO_BYTES, 32);
+                dev_write(dsv[i].coro, &co, sizeof co);
                 if (!dc->stack_heap) {     // this cell's stack heap, in its DRAM
                     dc->stack_heap_bytes = koibl__stack_heap_bytes(opts);
                     dc->stack_heap = run_alloc(c, dc->stack_heap_bytes, 128);
@@ -5333,6 +5399,10 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         }
         dc->n_stages = (uint32_t)nvs[c];
         dc->rt_stages = run_alloc(c, KOIBL_RT_STAGE_BYTES * (nvs[c] ? nvs[c] : 1), 128);
+        dc->q = run_alloc(c, sizeof dq, 128);
+        dc->s = run_alloc(c, sizeof dsv, 128);
+        dev_write(dc->q, dq, sizeof dq);
+        dev_write(dc->s, dsv, sizeof dsv);
         dev_write(desc_eva[c], dc, sizeof *dc);
         hb_mc_dimension_t grid = { .x = 1, .y = 1 }, tg = { .x = (hb_mc_idx_t)hb_tgx, .y = (hb_mc_idx_t)hb_tgy };
         uint32_t argv[1] = { desc_eva[c] };
@@ -5389,7 +5459,7 @@ static uint32_t hb_ring_new(koibl_queue *q, int fed, uint32_t words, int *cell_o
     koibl_graph *g = q->g;
     int c = -1;
     for (int i = 0; i < g->n_user && c < 0; i++) {
-        koibl_stage *s = &g->stages[i];
+        koibl_stage *s = g->stages[i];
         if (fed) { for (int j = 0; j < s->n_in; j++) if (s->in[j] == q) c = s->cell; }
         else     { for (int j = 0; j < s->n_out; j++) if (s->out[j] == q) c = s->cell; }
     }

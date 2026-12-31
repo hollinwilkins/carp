@@ -309,7 +309,7 @@ static const config configs[] = {
 #elif KVG_CONFIGS == 5
     { 2, 2, 4, 0 }, { 2, 4, 4, 0 }, { 4, 2, 4, 0 },   // more stages for all 8 tiles of manycore2c
 #elif KVG_CONFIGS == 6
-    { 3, 3, 4, 0 },                 // across cells, only with -DKOIBL_BRIDGE_SPILL=0 (9 + 27 queues > KOIBL_MAX_QUEUES)
+    { 3, 3, 4, 0 },                 // (B40: across cells only with -DKOIBL_BRIDGE_SPILL=0, until M14 P0 took the queue limit away)
 #elif KVG_CONFIGS == 7
     { 4, 4, 4, 0 },                 // one cell only: across cells, 16 recvs > KOIBL_MAX_STAGES
 #else
