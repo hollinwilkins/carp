@@ -850,7 +850,7 @@ static void build_groups(void) {
 }
 
 static int run(const config *c, int print_png) {
-    const int G = c->G, F = c->F, bound = 128 / F;
+    const int G = c->G, F = c->F, part = 128 / F;
     static uint32_t owner[4096];
     for (uint32_t d = 0; d < hd->draws_n; d++) {
         const kvgs_draw *dr = (const kvgs_draw *)((const uint32_t *)hd + hd->draws_off) + d;
@@ -873,14 +873,12 @@ static int run(const config *c, int print_png) {
             order_t st = { .pool = d_pool[f], .join = d_join[f], .units = d_groups, .n_groups = n_groups };
             os[f] = koibl_stage_new(g, kvg_order, &st, sizeof st);
             koibl_consume(os[f], q[0][f]);
-            // whole records; a queue that crosses cells carries at most
-            // KOIBL_BRIDGE_MAX_BATCH words a step
-            koibl_produce(os[f], oq[f], band_cell(f) != 0 ? 9 * REC : 18 * REC);
+            koibl_produce(os[f], oq[f]);
         }
     } else {
         for (int k = 0; k < G; k++)
             for (int f = 0; f < F; f++)
-                q[k][f] = koibl_queue_new(g, c->bulk ? (int)popped[k][f] + bound : STREAM_CAP);
+                q[k][f] = koibl_queue_new(g, c->bulk ? (int)popped[k][f] + part : STREAM_CAP);
     }
     for (int k = 0; k < G; k++) {
         geom_t st = { .scene = d_scene[0], .owner = d_owner[0], .scratch = d_gscratch[k], .seg_bytes = SEG_BYTES, .L = KVG2_L, .tiles_cap = TILES_CAP,
@@ -888,7 +886,7 @@ static int run(const config *c, int print_png) {
                       .counter = d_counter, .group_start = d_groups, .n_groups = n_groups };
         for (int f = 0; f < F; f++) { st.pool[f] = d_pool[f]; st.join[f] = d_join[f]; st.chunk[f] = -1; }
         gs[k] = koibl_stage_new(g, kvg_geom, &st, sizeof st);
-        for (int f = 0; f < F; f++) koibl_produce(gs[k], q[KVG2_ORDER ? 0 : k][f], bound);
+        for (int f = 0; f < F; f++) koibl_produce(gs[k], q[KVG2_ORDER ? 0 : k][f]);
     }
     for (int f = 0; f < F; f++) {
         const int c = band_cell(f);

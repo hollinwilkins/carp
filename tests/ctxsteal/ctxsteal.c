@@ -91,9 +91,9 @@ static uint32_t run(int kind) {
         koibl_proto_instances(s[i], C0, 1);
     }
 #define END(i) ((koibl_end){ s[i], C0, 0 })
-    for (int i = 0; i < 3; i++) { koibl_proto_produce(END(i), q[i], 5); koibl_proto_consume(END(i + 1), q[i]); }
+    for (int i = 0; i < 3; i++) { koibl_proto_produce(END(i), q[i]); koibl_proto_consume(END(i + 1), q[i]); }
     koibl_proto_consume(END(3), q[3]);
-    for (int i = 4; i < 6; i++) koibl_proto_produce(END(i), q[3], 6);
+    for (int i = 4; i < 6; i++) koibl_proto_produce(END(i), q[3]);
     const koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = 4 });
     uint32_t bad = rs.error ? 1000u : 0u, outside = 0;
     koibl_print("ctxsteal "); koibl_print_u((uint64_t)kind); koibl_print(" tiles=");

@@ -146,8 +146,8 @@ static int run_once(int workers) {
     koibl_queue *jobs = koibl_queue_new(g, 64), *control = koibl_queue_new(g, 16);
     koibl_queue *results = koibl_queue_new(g, 32), *echo = koibl_queue_new(g, 64), *ticks = koibl_queue_new(g, 32);
     koibl_stage *host = koibl_host_stage(g);
-    koibl_produce(host, jobs, 4 * JOB);              // host output 0
-    koibl_produce(host, control, 4);                 // host output 1
+    koibl_produce(host, jobs);              // host output 0
+    koibl_produce(host, control);                 // host output 1
     koibl_consume(host, results);                    // host input 0
     koibl_consume(host, echo);                       // host input 1
     koibl_consume(host, ticks);                      // host input 2
@@ -155,12 +155,12 @@ static int run_once(int workers) {
     for (int w = 0; w < 2; w++) {
         work[w] = koibl_stage_new(g, hq_work, &(work_t){ ECHO, 0 }, sizeof(work_t));
         koibl_consume(work[w], jobs);
-        koibl_produce(work[w], results, 8);
-        koibl_produce(work[w], echo, 8);
+        koibl_produce(work[w], results);
+        koibl_produce(work[w], echo);
     }
     koibl_stage *gen = koibl_stage_new(g, hq_gen, &(gen_t){ 0, 0 }, sizeof(gen_t));
     koibl_consume(gen, control);
-    koibl_produce(gen, ticks, 8);
+    koibl_produce(gen, ticks);
     if (HOSTQ_SPREAD && koibl_cells() > 1) {         // host rings in other cells' DRAM
         koibl_place(work[0], 1); koibl_place(work[1], 1);   // jobs' consumers share a cell
         koibl_place(gen, koibl_cells() > 2 ? 2 : 1);

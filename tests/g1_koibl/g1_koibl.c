@@ -68,17 +68,17 @@ static void build(koibl_graph *g, int bulk, koibl_queue **q_out, koibl_stage **a
     koibl_queue *q_bin[SINKS];
     for (int k = 0; k < SINKS; k++) q_bin[k] = koibl_queue_new(g, bulk ? 32768 : 64);
     koibl_stage *src = koibl_stage_new(g, g1_src, &(src_t){ 0, N_IDS }, sizeof(src_t));
-    koibl_produce(src, q_src, 16);
+    koibl_produce(src, q_src);
     for (int e = 0; e < 2; e++) {
         koibl_stage *ex = koibl_stage_new(g, g1_exp, 0, 0);
         koibl_consume(ex, q_src);
-        koibl_produce(ex, q_exp, 16);
+        koibl_produce(ex, q_exp);
         koibl_batch(ex, 4);
     }
     for (int b = 0; b < 2; b++) {
         koibl_stage *bin = koibl_stage_new(g, g1_bin, 0, 0);
         koibl_consume(bin, q_exp);
-        for (int k = 0; k < SINKS; k++) koibl_produce(bin, q_bin[k], BIN_POP);
+        for (int k = 0; k < SINKS; k++) koibl_produce(bin, q_bin[k]);
         koibl_batch(bin, BIN_POP);
     }
     for (int k = 0; k < SINKS; k++) {

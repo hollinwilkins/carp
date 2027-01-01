@@ -134,7 +134,7 @@ int main(void) {                                         // BlackParrot
 | `koibl_graph_new()` | An empty graph in BlackParrot's memory |
 | `koibl_queue_new(g, cap)` | A bounded queue of `cap` 32-bit items. Producer count is filled in from the connections. |
 | `koibl_stage_new(g, fn, state, bytes)` | A stage running `fn` with a copy of `state` as its State |
-| `koibl_consume(s, q)`, `koibl_produce(s, q, bound)` | Connect; `bound` is the most items one step may emit (R4's reserve rule) |
+| `koibl_consume(s, q)`, `koibl_produce(s, q, bound)` | Connect; `bound` is the most items one step may emit (R4's reserve rule). Since milestone 16 there is no bound: `koibl_produce(s, q)` |
 | `koibl_batch(s, n)` | Prefer running `s` when `n` input items are ready ([milestone1.md 4.4](milestone1.md#44-which-stage-a-worker-picks)) |
 | `koibl_run(g, opts)` | Run to completion on `opts.workers` tiles (1–4), streaming or `opts.bulk`; returns cycles and queue high-water marks |
 | `koibl_run_host(g)` | The same graph on BlackParrot alone (P4) |

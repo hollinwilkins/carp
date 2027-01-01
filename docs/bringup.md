@@ -1972,7 +1972,7 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 
 - **New bitstream,** still firmware `manycore2ctx`: a thief can give a context back with a new wait. 86,991 LUTs (74.3%), +6.5 ns of slack at 40 MHz. The unit test passes on the board (`rtl/koibl_ctx/board.sh run ctx`).
 - **The board set passes,** 15 of 15, at 0.75× vanilla (geometric mean). `tests/ctxsteal` is new.
-- **Host switches** (environment; `HB_ENV=` for hb-arm.sh): `KOIBL_HWCTX_MAP=1` prints the placement, `KOIBL_HWCTX_NONE=1` leaves all stages to the workers, `KOIBL_HWCTX_NOSTEAL=1` turns stealing off, `KOIBL_HWCTX_DUMP=SECONDS` prints every context of a run that hangs, `KOIBL_WAIT_STEPS=1..15` sets how many steps a producer may have waiting beside a full queue (milestone16.md 4.5).
+- **Host switches** (environment; `HB_ENV=` for hb-arm.sh): `KOIBL_HWCTX_MAP=1` prints the placement, `KOIBL_HWCTX_NONE=1` leaves all stages to the workers, `KOIBL_HWCTX_NOSTEAL=1` turns stealing off, `KOIBL_HWCTX_DUMP=SECONDS` prints every context of a run that hangs, `KOIBL_WAIT_ITEMS=1..511` sets how many items a producer may have waiting beside a full queue, a buffer-full at least (milestone16.md 4.5).
 - **Run it more than once.** Stealing depends on timing, and two of its problems showed in only some runs (g1 across cells: 78 or 128 cycles an item). One run a program is not enough here.
 
 #### B48. Turns in a full DRAM queue, and records split at a bridge (M16 step 4, 2026-12-31)
@@ -2006,3 +2006,19 @@ Two things this work showed about the cost of code that runs when a queue is ful
 
 - **A stage's stack is in DRAM.** One more call level, or a register more to save, costs at least 100 cycles. One flat function was faster than three small ones.
 - **That code is rarely in the I-cache,** so its size counts more than its instructions: about 35–40 cycles for every 16 bytes that run. `-Os` beat `-O2` there.
+
+#### B51. koibl_yield_on that never lets anyone else run (2027-01-01)
+
+`tests/order` with `-DKOIBL_HWCTX` hung at `concat w=1`. The test wasn't in the board set, so nobody had seen it.
+
+- **Cause:** in a context, `koibl_yield_on(p, old)` returned at once, without a switch, if the word had already changed. A stage that changes the word itself between reading it and waiting (`koibl_pool_take` counts the pool's `gen` up) then called it in a loop, and no other stage of its tile ever ran.
+- **Fix:** it gives the other contexts at least one turn, whatever the word says.
+- `order` and `sharedq` are in the board set now.
+
+#### B52. 30% from two functions on the same I-cache lines (2027-01-01)
+
+While the bound was being removed (milestone16.md 4.5), ctxmix at w=4 became 30% slower. Several changes to the design that should have helped didn't.
+
+- **Cause:** the contexts' hot code had grown by about 1 KB. The linker puts the stages right after it, so one of the test's busiest stages moved onto the same sets of the 4 KB I-cache as `koibl__try_pop` and `ctx_mq_pop`, which it calls for every item.
+- **How to see it:** compare `nm -S` of the two builds, address modulo 4,096, for the functions that call each other in a loop. Do that before changing a design because of one program's number.
+- **Fix:** the group marks and the lanes' window moved into functions of their own, which made the hot code small again.

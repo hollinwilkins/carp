@@ -25,6 +25,8 @@ SET=(
   "handles|60|handles||(PASS|FAIL|cycles)"
   "spill|60|spill||(PASS|FAIL|cycles)"
   "protos|60|protos||(ok|FAIL)"
+  "order|60|order||(PASS|FAIL)"
+  "sharedq|60|sharedq||^sharedq"
   "hostq_bench|180|hostq_bench||(round|cycles|PASS|FAIL)"
   "g1-spread|60|g1_koibl|-DG1_SPREAD=1 -DG1_PHASES=0x108|^(stream|bulk|BlackParrot)"
   "hostq-spread|60|hostq|-DHOSTQ_SPREAD=1|^hostq"

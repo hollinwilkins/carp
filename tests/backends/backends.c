@@ -29,7 +29,7 @@ static koibl_graph *build(koibl_stage **sum) {
     koibl_queue *q = koibl_queue_new(g, 64);
     for (int i = 0; i < G; i++) {
         gen_t st = { .id = (uint32_t)i };
-        koibl_produce(koibl_stage_new(g, be_gen, &st, sizeof st), q, 16);
+        koibl_produce(koibl_stage_new(g, be_gen, &st, sizeof st), q);
     }
     *sum = koibl_stage_new(g, be_sum, &(sum_t){ 0 }, sizeof(sum_t));
     koibl_consume(*sum, q);

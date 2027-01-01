@@ -50,11 +50,11 @@ static koibl_graph *build(void) {
     koibl_graph *g = koibl_graph_new();
     koibl_queue *in = koibl_queue_new(g, 256), *out = koibl_queue_new(g, 256);
     koibl_stage *host = koibl_host_stage(g);
-    koibl_produce(host, in, CHUNK);
+    koibl_produce(host, in);
     koibl_consume(host, out);
     koibl_stage *p = koibl_stage_new(g, hqb_pass, &(pass_t){ 0 }, sizeof(pass_t));
     koibl_consume(p, in);
-    koibl_produce(p, out, 64);
+    koibl_produce(p, out);
     return g;
 }
 
@@ -116,13 +116,13 @@ static void one_way(int workers, int to_device) {
     koibl_queue *q = koibl_queue_new(g, 256);
     koibl_stage *host = koibl_host_stage(g), *s;
     if (to_device) {
-        koibl_produce(host, q, CHUNK);
+        koibl_produce(host, q);
         s = koibl_stage_new(g, hqb_sink, &(sink_t){ 0, 0 }, sizeof(sink_t));
         koibl_consume(s, q);
     } else {
         koibl_consume(host, q);
         s = koibl_stage_new(g, hqb_gen, &(gen_t){ STREAM_N }, sizeof(gen_t));
-        koibl_produce(s, q, 64);
+        koibl_produce(s, q);
     }
     koibl_io *io = koibl_start(g, (koibl_run_opts){ .workers = workers });
     const uint64_t c0 = koibl_cycles();

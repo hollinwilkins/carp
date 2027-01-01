@@ -109,8 +109,8 @@ static void test_indexes(void) {
     koibl_stage_proto *coll = koibl_stage_proto_new(g, pr_coll, &(coll_t){ 0 }, sizeof(coll_t));
     koibl_proto_instances(coll, C0, 1);
     koibl_proto_instances(coll, C1, 1);
-    koibl_queue *q0 = koibl_bind_merge(g, (koibl_end){ idx, C0, 0 }, (koibl_end){ coll, C0, 0 }, 64, 6);
-    koibl_queue *q1 = koibl_bind_merge(g, (koibl_end){ idx, C1, 0 }, (koibl_end){ coll, C1, 0 }, 64, 6);
+    koibl_queue *q0 = koibl_bind_merge(g, (koibl_end){ idx, C0, 0 }, (koibl_end){ coll, C0, 0 }, 64);
+    koibl_queue *q1 = koibl_bind_merge(g, (koibl_end){ idx, C1, 0 }, (koibl_end){ coll, C1, 0 }, 64);
     check("indexes: merge made two queues", q0 && q1);
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = 4 });
     check("indexes: run", !rs.error);
@@ -141,8 +141,8 @@ static void test_all_each(int each) {
     koibl_proto_cells(chk, (koibl_rect){ 1, 0, 1, 1 });
     koibl_proto_instances(chk, C1, nb);
     koibl_queue *qs[6];
-    const int k = each ? koibl_bind_each(g, (koibl_end){ fan, C0, 0 }, (koibl_end){ chk, C1, 0 }, 64, 4, qs)
-                       : koibl_bind_all(g, (koibl_end){ fan, C0, 0 }, (koibl_end){ chk, C1, 0 }, 64, 4, qs);
+    const int k = each ? koibl_bind_each(g, (koibl_end){ fan, C0, 0 }, (koibl_end){ chk, C1, 0 }, 64, qs)
+                       : koibl_bind_all(g, (koibl_end){ fan, C0, 0 }, (koibl_end){ chk, C1, 0 }, 64, qs);
     check(each ? "each: two queues" : "all: six queues", k == (each ? 2 : 6));
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = 4 });
     check(each ? "each: run" : "all: run", !rs.error);
@@ -166,7 +166,7 @@ static void test_split(void) {
     koibl_stage_proto *chk = koibl_stage_proto_new(g, pr_chk, &(chk_t){ 2, 2, 0, 0 }, sizeof(chk_t));
     koibl_proto_instances(chk, C0, 2);
     koibl_proto_instances(chk, C1, 2);
-    const int k = koibl_bind_split(g, (koibl_end){ fan, C0, 0 }, chk, (koibl_rect){ 0, 0, 2, 1 }, 64, 4, NULL);
+    const int k = koibl_bind_split(g, (koibl_end){ fan, C0, 0 }, chk, (koibl_rect){ 0, 0, 2, 1 }, 64, NULL);
     check("split: four queues", k == 4);
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = 4 });
     check("split: run", !rs.error);
@@ -190,7 +190,7 @@ static void test_many(void) {
     koibl_proto_instances(fan, C0, PR_MANY);
     koibl_stage_proto *cnt = koibl_stage_proto_new(g, pr_cnt, &(cnt_t){ 0 }, sizeof(cnt_t));
     koibl_proto_instances(cnt, C0, 1);
-    koibl_queue *q = koibl_bind_merge(g, (koibl_end){ fan, C0, 0 }, (koibl_end){ cnt, C0, 0 }, 64, 4);
+    koibl_queue *q = koibl_bind_merge(g, (koibl_end){ fan, C0, 0 }, (koibl_end){ cnt, C0, 0 }, 64);
     check("many: one merged queue", q != NULL);
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = 4 });
     check("many: run", !rs.error);
@@ -214,7 +214,7 @@ static void test_tiles(void) {
     koibl_proto_tiles(dst, (koibl_rect){ tx - 1, ty - 1, 1, 1 });
     koibl_proto_instances(dst, C0, 2);
     koibl_queue *qs[2];
-    check("tiles: two queues", koibl_bind_each(g, (koibl_end){ src, C0, 0 }, (koibl_end){ dst, C0, 0 }, 16, 4, qs) == 2);
+    check("tiles: two queues", koibl_bind_each(g, (koibl_end){ src, C0, 0 }, (koibl_end){ dst, C0, 0 }, 16, qs) == 2);
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = tx * ty });
     check("tiles: run", !rs.error);
     uint32_t st = 0, dt = 0, got = 0;
@@ -247,7 +247,7 @@ static void test_refused(void) {
         koibl_proto_instances(p, C0, 2);
         koibl_stage_proto *c = koibl_stage_proto_new(g, pr_coll, &(coll_t){ 0 }, sizeof(coll_t));
         koibl_proto_instances(c, C0, 1);
-        koibl_bind(g, (koibl_end){ p, C0, 5 }, (koibl_end){ c, C0, 0 }, 64, 6);   // no instance 5
+        koibl_bind(g, (koibl_end){ p, C0, 5 }, (koibl_end){ c, C0, 0 }, 64);   // no instance 5
         check("refused: instance index out of range", koibl_run(g, (koibl_run_opts){ .workers = 2 }).error != 0);
     }
     {
@@ -256,7 +256,7 @@ static void test_refused(void) {
         koibl_proto_instances(p, C0, 2);
         koibl_stage_proto *c = koibl_stage_proto_new(g, pr_coll, &(coll_t){ 0 }, sizeof(coll_t));
         koibl_proto_instances(c, C0, 1);
-        koibl_bind(g, (koibl_end){ p, C0, 0 }, (koibl_end){ c, C0, 0 }, 64, 6);   // instance 1 has no output
+        koibl_bind(g, (koibl_end){ p, C0, 0 }, (koibl_end){ c, C0, 0 }, 64);   // instance 1 has no output
         check("refused: instances with different ports", koibl_run(g, (koibl_run_opts){ .workers = 2 }).error != 0);
     }
     {
@@ -265,7 +265,7 @@ static void test_refused(void) {
         koibl_proto_instances(p, C0, 1);
         koibl_stage_proto *c = koibl_stage_proto_new(g, pr_coll, &(coll_t){ 0 }, sizeof(coll_t));
         koibl_proto_cells(c, (koibl_rect){ 0, 0, 1, 1 });
-        koibl_bind(g, (koibl_end){ p, C0, 0 }, (koibl_end){ c, C1, 0 }, 64, 6);   // c has no cell 1
+        koibl_bind(g, (koibl_end){ p, C0, 0 }, (koibl_end){ c, C1, 0 }, 64);   // c has no cell 1
         check("refused: a binding outside the proto's cells", koibl_run(g, (koibl_run_opts){ .workers = 2 }).error != 0);
     }
     if (koibl_cells() > 1) {
@@ -276,7 +276,7 @@ static void test_refused(void) {
         koibl_stage_proto *c = koibl_stage_proto_new(g, pr_coll, &(coll_t){ 0 }, sizeof(coll_t));
         koibl_proto_cells(c, (koibl_rect){ 0, 0, 1, 1 });
         koibl_proto_instances(c, C0, 1);
-        koibl_bind(g, (koibl_end){ p, C0, 0 }, (koibl_end){ c, C0, 0 }, 64, 6);
+        koibl_bind(g, (koibl_end){ p, C0, 0 }, (koibl_end){ c, C0, 0 }, 64);
         check("refused: a grid with more cells than the machine", koibl_run(g, (koibl_run_opts){ .workers = 2 }).error != 0);
     }
 }

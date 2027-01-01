@@ -18,9 +18,6 @@
 #ifndef SPMC_GENERIC
 #define SPMC_GENERIC 0                  // 1: koibl_emit on the spmc port (its generic mode)
 #endif
-#ifndef SPMC_BOUND
-#define SPMC_BOUND 64
-#endif
 
 typedef struct { uint32_t next, typed; } gen_t;
 typedef struct { uint32_t n, sum, bad; } sink_t;
@@ -64,7 +61,7 @@ int main(void) {
     koibl_queue *q = koibl_queue_new(g, 128);
     koibl_stage *gen = koibl_stage_new(g, sp_gen, &(gen_t){ 0, 0 }, sizeof(gen_t));
     koibl_stage *sink = koibl_stage_new(g, sp_sink, &(sink_t){ 0, 0, 0 }, sizeof(sink_t));
-    koibl_produce(gen, q, SPMC_BOUND);
+    koibl_produce(gen, q);
     koibl_consume(sink, q);
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = 2 });
     sink_t r;

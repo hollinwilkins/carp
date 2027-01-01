@@ -13,9 +13,6 @@
 #ifndef SPILL_SLOW
 #define SPILL_SLOW 40
 #endif
-#ifndef SPILL_BOUND
-#define SPILL_BOUND 16
-#endif
 
 typedef struct { uint32_t next; } gen_t;
 typedef struct { uint32_t n, sum, bad, spin; } sink_t;
@@ -40,7 +37,7 @@ int main(void) {
     koibl_queue *q = koibl_queue_new(g, 64);
     koibl_stage *gen = koibl_stage_new(g, sl_gen, &(gen_t){ 0 }, sizeof(gen_t));
     koibl_stage *sink = koibl_stage_new(g, sl_sink, &(sink_t){ 0, 0, 0, 0 }, sizeof(sink_t));
-    koibl_produce(gen, q, SPILL_BOUND);
+    koibl_produce(gen, q);
     koibl_consume(sink, q);
     if (koibl_cells() > 1) koibl_place(sink, 1);
     koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = 2 });

@@ -18,7 +18,7 @@
 // draw k takes the draws the owner table gives it, in order, and runs the CPU
 // backend's per-draw work on each (flatten, tile, sort, strips: the loop body
 // of kvg__cpu_batch_draws, koivg.h:44615). It sends each strip, in pieces
-// that fit an output's bound, to the fine instance that owns the strip's
+// that fit an output's part of the output buffer, to the fine instance that owns the strip's
 // tile row, then an end-of-draw marker to every fine instance. fine f merges
 // the draws in order: draw d comes from queue q[owner[d]][f] (koibl_pop waits
 // on that queue), and blends into its rows of the float target as the CPU
@@ -52,7 +52,7 @@ typedef struct {
     koibl_dptr scene, owner, scratch;
     koibl_dptr scratch_k[MAX_D];   // each instance's; scratch: its own (set at its start)
     uint32_t temp_cap, alphas_cap, strips_cap;   // bytes, words, strips
-    uint32_t k, F, bound;      // its index (set at its start), fine instances, words per output a step
+    uint32_t k, F, part;       // its index (set at its start), fine instances, words in an output's part of the buffer
     uint32_t lines_path;       // the path whose lines are in the scratch (~0: none)
     uint32_t lines_n, draw_mark;
     uint32_t overflow;         // kvg__cpu_overflow bits seen (a draw dropped)
@@ -155,14 +155,14 @@ static NOINLINE void draw_strips(draw_t *s, uint32_t *sc, kvg__cpu_scratch *x, u
     if (x->strips_n > s->strips_hwm) s->strips_hwm = x->strips_n;
 }
 
-// Sends the draw's strips. A strip goes out in pieces of at most bound - 3
+// Sends the draw's strips. A strip goes out in pieces of at most part - 3
 // dense columns; only the last keeps the solid run (milestone3.md 4.3).
 // Each queue has one producer, so a piece's words stay together.
 static void send_strips(draw_t *s, const kvg__cpu_scratch *x, koibl_io *io) {
     for (uint32_t si = 0; si < x->strips_n; si++) {
         const kvg__strip p = x->strips[si];
         const int q = (int)(((p.xy >> 16) / KVG__TILE_HEIGHT) % s->F);
-        const uint32_t dense = kvg__strip_dense(p), most = s->bound - 3u;
+        const uint32_t dense = kvg__strip_dense(p), most = s->part - 3u;
         uint32_t col = 0;
         do {
             const uint32_t m = dense - col < most ? dense - col : most;
@@ -308,7 +308,7 @@ __stage__ void kvg_fine(fine_t *s, koibl_io *io) {
 typedef struct { int D, F, workers, bulk, pin; } config;
 // KVG_CONFIGS 0: the check set; 1: the P4 sweep (workers, then D x F at 4
 // workers); 2: the multi-cell check; 4: the memory comparison (B20's
-// streaming and bulk D2 F2 w4; F = 2 keeps the bound at 64, so it spreads);
+// streaming and bulk D2 F2 w4; F = 2 keeps an output's part at 64, so it spreads);
 // 5-7: streaming, the D x F that fill two cells (B40); 8: draws and fines
 // on separate tiles (pin). A bulk run sizes its queues from the last
 // streaming run with the same D and F, so each bulk config follows one.
@@ -378,7 +378,7 @@ static uint32_t bad_rows(void) {
 }
 
 static int run(const config *c, int print_png) {
-    const int D = c->D, F = c->F, bound = 128 / F;
+    const int D = c->D, F = c->F, part = 128 / F;
     uint32_t owner[4096];
     for (uint32_t d = 0; d < hd->draws_n; d++) {
         const kvgs_draw *dr = (const kvgs_draw *)((const uint32_t *)hd + hd->draws_off) + d;
@@ -392,7 +392,7 @@ static int run(const config *c, int print_png) {
     koibl_graph *g = koibl_graph_new_grid(fc + 1, 1);
     draw_t dst = { .scene = d_scene[0], .owner = d_owner[0],
                    .temp_cap = TEMP_BYTES, .alphas_cap = ALPHA_WORDS, .strips_cap = STRIPS_N,
-                   .F = (uint32_t)F, .bound = (uint32_t)bound, .lines_path = ~0u };
+                   .F = (uint32_t)F, .part = (uint32_t)part, .lines_path = ~0u };
     for (int k = 0; k < MAX_D; k++) dst.scratch_k[k] = d_scratch[k];
     koibl_stage_proto *draw = koibl_stage_proto_new(g, kvg_draw, &dst, sizeof dst);
     koibl_proto_cells(draw, (koibl_rect){ 0, 0, 1, 1 });
@@ -414,10 +414,10 @@ static int run(const config *c, int print_png) {
     if (c->bulk) {                      // the largest queue the last streaming run saw
         cap = 0;
         for (int k = 0; k < D; k++)
-            for (int f = 0; f < F; f++) if ((int)popped[k][f] + bound > cap) cap = (int)popped[k][f] + bound;
+            for (int f = 0; f < F; f++) if ((int)popped[k][f] + part > cap) cap = (int)popped[k][f] + part;
     }
     koibl_queue *qs[MAX_D * MAX_F];
-    if (koibl_bind_all(g, (koibl_end){ draw, C0, 0 }, (koibl_end){ fine, FC, 0 }, cap, bound, qs) != D * F) {
+    if (koibl_bind_all(g, (koibl_end){ draw, C0, 0 }, (koibl_end){ fine, FC, 0 }, cap, qs) != D * F) {
         koibl_print("kvg: binding failed\n");
         return 1;
     }

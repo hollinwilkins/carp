@@ -179,7 +179,7 @@ int main(void) {
         koibl_queue *tot = VARIANT == 'L' ? 0 : koibl_queue_new(g, 64);
         for (int p = 0; p < PROD; p++) {
             koibl_stage *s = koibl_stage_new(g, ps_prod, &(prod_t){ in, out, counter, join }, sizeof(prod_t));
-            if (tot) koibl_produce(s, tot, 16);
+            if (tot) koibl_produce(s, tot);
         }
         koibl_stage *own = 0;
 #if VARIANT == 'J' || VARIANT == 'R'
@@ -188,7 +188,7 @@ int main(void) {
 #endif
 #if VARIANT == 'R'
         koibl_queue *pre = koibl_queue_new(g, 64);
-        koibl_produce(own, pre, 16);
+        koibl_produce(own, pre);
         for (int p = 0; p < PROD; p++) koibl_consume(koibl_stage_new(g, ps_prop, &(prop_t){ out }, sizeof(prop_t)), pre);
 #endif
         koibl_run_stats rs = koibl_run(g, (koibl_run_opts){ .workers = workers });

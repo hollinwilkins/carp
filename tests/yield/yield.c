@@ -71,7 +71,7 @@ static koibl_graph *build(koibl_stage **gens, koibl_stage **chk) {
     for (int i = 0; i < G; i++) {
         gen_t st = { .id = (uint32_t)i };
         gens[i] = i == 0 ? koibl_stage_new(g, yield_gen_deep, &st, sizeof st) : koibl_stage_new(g, yield_gen, &st, sizeof st);
-        koibl_produce(gens[i], q, 16);
+        koibl_produce(gens[i], q);
     }
     *chk = koibl_stage_new(g, yield_check, &(check_t){ 0 }, sizeof(check_t));
     koibl_consume(*chk, q);

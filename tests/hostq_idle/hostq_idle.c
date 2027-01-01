@@ -42,17 +42,17 @@ static koibl_graph *build(int host, int k_idle) {
     koibl_graph *g = koibl_graph_new();
     koibl_queue *q = koibl_queue_new(g, 256);
     koibl_stage *gen = koibl_stage_new(g, hqi_gen, &(gen_t){ N }, sizeof(gen_t));
-    koibl_produce(gen, q, 64);
+    koibl_produce(gen, q);
     koibl_stage *sink = koibl_stage_new(g, hqi_sink, &(sink_t){ 0, (uint32_t)host }, sizeof(sink_t));
     koibl_consume(sink, q);
     if (!host) return g;
     koibl_queue *done = koibl_queue_new(g, 4);
-    koibl_produce(sink, done, 1);
+    koibl_produce(sink, done);
     koibl_stage *h = koibl_host_stage(g);
     koibl_consume(h, done);
     for (int k = 0; k < k_idle; k++) {
         koibl_queue *iq = koibl_queue_new(g, 16);
-        koibl_produce(h, iq, 1);
+        koibl_produce(h, iq);
         koibl_stage *nap = koibl_stage_new(g, hqi_nap, &(nap_t){ 0 }, sizeof(nap_t));
         koibl_consume(nap, iq);
     }

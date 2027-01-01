@@ -178,7 +178,7 @@ int main(void) {
         koibl_queue *desc = VARIANT == 'C' ? koibl_queue_new(g, 64) : 0;
         for (int p = 0; p < PROD; p++) {
             koibl_stage *s = koibl_stage_new(g, pc_prod, &(prod_t){ out, counter, join, pool, scratch, (uint32_t)p }, sizeof(prod_t));
-            if (desc) koibl_produce(s, desc, 16);
+            if (desc) koibl_produce(s, desc);
         }
         koibl_stage *own = 0;
 #if VARIANT == 'C'
