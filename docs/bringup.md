@@ -1984,4 +1984,12 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 - **Soak a queue change.** The failure came once in 2 to 36 runs, so a clean board set said nothing about it.
 - **A killed run can wedge the board.** Every later run then fails at the copy step and looks like a failing test. Check that it answers, and power-cycle it if not.
 - **`-DKOIBL__HELP`:** 1 (default) asks another tile to hand out turns, 0 leaves it to the consumer, 2 asks nobody. `-DKOIBL__TEST_STRICT` turns off the exception that keeps a graph from stopping, and must hang `tests/ctxturns`.
-- **Known, not fixed:** `koibl-cpu-test.sh`'s hostq-small (24-word host rings, 3 threads, jitter) fails in about 1 of 75 runs with "the run ended while the host was still sending". f8af8ea does it too (4 of 300), and its CPU code is identical.
+
+#### B49. A stage that never wakes after koibl_yield_on (2026-12-31)
+
+`koibl-cpu-test.sh`'s hostq-small failed in about 1 of 75 runs: "the run ended while the host was still sending", or a deadlock. The watchdog's dump had a send stage asleep (bit 0, pending 0) with 60 items in its queue.
+
+- **Cause:** worker A reads the ready word. Worker B runs the same stage, which now waits on a word, and clears its bit. The word changes. A still has the old bits, takes the stage and runs it. The stage has stopped waiting on a word, so idle workers no longer look at it, and its bit is 0. If its next input is there already, nothing sets the bit again.
+- **The tiles' worker had it too,** vanilla and the workers of `-DKOIBL_HWCTX`. `tests/wordwait` (pairs of stages that wait on each other's word, then yield) hung in all 5 runs that got going on the KV260, with 3 workers. Bridges and host queues on the tiles were safe: they are polled all the time.
+- **Fix:** whoever ends a stage's wait on a word also sets its ready bit (`wait_bit`, and `worker_ready` on the CPU). That path is cold, so a normal step costs nothing more.
+- **Widening the gap is a good test:** with a sleep between reading the bits and the claim, hostq-small failed in 26 of 30 runs, and in none with the fix. At normal timing: 0 of 800, against 4 of 300.

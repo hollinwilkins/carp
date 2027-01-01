@@ -2752,12 +2752,14 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) closed_refres
 
 // Stage j starts or stops waiting on a word: its bit in the waiting word
 // (the claim's holder sets and clears it, as idle_bit; set exactly while its
-// pending word says it waits).
+// pending word says it waits). At the end of the wait its ready bit is set
+// too: mostly poll did that, but this tile may have read the ready word before
+// another cleared the bit for the wait, and then nobody else sets it.
 static void __attribute__((noinline, section(".text.koibl_cold"))) wait_bit(int j, int waits) {
     volatile int *w = ctl + 8 * (j >> 5) + KOIBL__WAITW;
     const uint32_t b = 1u << (j & 31);
     if (waits) koibl_amoor(w, (int)b);
-    else koibl_amoadd(w, (int)(0u - b));
+    else { wake_j(j); koibl_amoadd(w, (int)(0u - b)); }
 }
 static inline __attribute__((always_inline)) void set_pending(local_stage *l) {
     if (io.pending == KOIBL__WAIT_WORD) { l->s->watch = io.watch; l->s->seen = io.seen; }
@@ -7275,6 +7277,9 @@ static void worker_ready(cworker *w, int *buf) {
                 koibl__tile_xy = w->wtile[(start + k) % nw];
                 const int p0 = c->pending;
                 if (!c->done) ran = try_step(r, c, buf, w);
+                // It no longer waits on a word. v may be from before another worker
+                // cleared its bit for that wait, and nobody else sets it then.
+                if (p0 == KOIBL__WAIT_WORD && c->pending != p0) cpu_arm(r, c);
                 if (!ran) {
                     if (r->ready > 2) c->ep[p0 == KOIBL__WAIT_WORD ? 3 : p0 >= 2 ? 2 : p0]++;
                     if (!cpu_runnable(r, c) && (unsigned)*m >> b & 1u) {   // runnable by its own state: the bit stays
