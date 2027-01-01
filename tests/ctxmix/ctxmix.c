@@ -31,6 +31,9 @@
 #else
 #define CAP(n) (n)
 #endif
+#ifndef BOUND
+#define BOUND 7                              // the record producers' bounds: this, + 1 and + 2
+#endif
 #define FEW 5
 #ifndef MANY
 #define MANY 12
@@ -161,7 +164,7 @@ static uint32_t run(int workers) {
 #endif
     for (int m = 0; m < 2; m++) {
         koibl_queue *q = koibl_queue_new(g, CAP(64));
-        for (uint32_t i = 0; i < gens[m]; i++) gen(g, q, i, 7 + (int)i % 3);
+        for (uint32_t i = 0; i < gens[m]; i++) gen(g, q, i, BOUND + (int)i % 3);
         merge[m] = stage_in(koibl_stage_new(g, cm_merge, &(merge_t){ { 0 }, 0, 0, 0 }, sizeof(merge_t)));
         koibl_consume(merge[m], q);
     }

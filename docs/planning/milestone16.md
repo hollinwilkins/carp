@@ -136,7 +136,11 @@ What stealing changes, same bitstream, off → on (`KOIBL_HWCTX_NOSTEAL=1`):
 
 ## 6. What is still slower, and why
 
-1. **ctxmix with one worker a cell, 1.03–1.21×.** Not traced.
+1. **ctxmix with one worker a cell, 1.03–1.21×.** It is the price of the turns (section 4), with no second worker to absorb it.
+   - **Short turns:** a turn is one step's items, at most the producer's bound (7–9 here). Vanilla lets one producer fill the queue in a step. In the worst layout (`SPREAD=4`) the producers of the busiest cell take 1,796 steps instead of 727. With bounds of 28 (`-DBOUND=28`), the loss there falls from 1.22× to 1.07×, and vanilla hardly changes.
+   - **Hand-outs:** about 1–2k cycles a turn, 0.4–1.7M cycles a run in a cell, because the items are written twice and every turn has its own round trips to DRAM. That is most of the 1.03–1.07× left. Handing out several turns with one set of atomics would make it cheaper. Not built.
+   - **Not the cause:** stealing (off: the same) and the contexts (without them it is slower still).
+   - **For a program:** give the producers of a busy shared queue larger bounds.
 2. **A queue whose producers are all behind one bridge** (`SPREAD=5`, w=3: 1.12×): section 4.3.
 3. **ctxsteal with very long steps** (`SPIN=4000`): 2.67M cycles against vanilla's 2.53M. All tiles are nearly full there, and each steal costs some 600 cycles.
 4. **A plain wait of a stage that may be lent** costs about 40 cycles more than one that can't (switch).
