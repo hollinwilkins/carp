@@ -110,7 +110,7 @@ ASSERT(DEFINED(koibl_mbox) ? koibl_mbox == 0x10 : 1, "koibl: koibl_mbox is not a
   *(.text.koibl_wk.10)
   *(SORT_BY_NAME(.text.koibl_wk.*))
   . = DEFINED(koibl_mq_set) ? ALIGN(4096) + koibl_mq_set : .;
-  *(.text.koibl_mq)
+  *(SORT_BY_NAME(.text.koibl_mq.*))
   *(.text.*)
   PROVIDE (__.text.dram_end = .);
   ASSERT((__.text.dram_end <= 0x01000000), "Error: .text.dram section exceeded limit 0x01000000");

@@ -1974,3 +1974,14 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 - **The board set passes,** 15 of 15, at 0.75× vanilla (geometric mean). `tests/ctxsteal` is new.
 - **Host switches** (environment; `HB_ENV=` for hb-arm.sh): `KOIBL_HWCTX_MAP=1` prints the placement, `KOIBL_HWCTX_NONE=1` leaves all stages to the workers, `KOIBL_HWCTX_NOSTEAL=1` turns stealing off, `KOIBL_HWCTX_DUMP=SECONDS` prints every context of a run that hangs.
 - **Run it more than once.** Stealing depends on timing, and two of its problems showed in only some runs (g1 across cells: 78 or 128 cycles an item). One run a program is not enough here.
+
+#### B48. Turns in a full DRAM queue, and records split at a bridge (M16 step 4, 2026-12-31)
+
+[milestone16.md](planning/milestone16.md) §4.
+
+- **Split records, vanilla too:** two producers that commit at once can finish out of order, and then `ready` ends inside a commit. The bridge's send took that as a frame. It now takes everything up to the queue's tail.
+- **Finding it:** a changed copy of the test never failed (0 of 40), because its timing was different. Dumping the queue's slots and the consumer's state from the host, after an unchanged test had hung, showed a record without its last item. A delay in the commit then made vanilla split frames in both runs tried.
+- **Soak a queue change.** The failure came once in 2 to 36 runs, so a clean board set said nothing about it.
+- **A killed run can wedge the board.** Every later run then fails at the copy step and looks like a failing test. Check that it answers, and power-cycle it if not.
+- **`-DKOIBL__HELP`:** 1 (default) asks another tile to hand out turns, 0 leaves it to the consumer, 2 asks nobody. `-DKOIBL__TEST_STRICT` turns off the exception that keeps a graph from stopping, and must hang `tests/ctxturns`.
+- **Known, not fixed:** `koibl-cpu-test.sh`'s hostq-small (24-word host rings, 3 threads, jitter) fails in about 1 of 75 runs with "the run ended while the host was still sending". f8af8ea does it too (4 of 300), and its CPU code is identical.
