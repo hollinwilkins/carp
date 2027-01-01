@@ -3859,7 +3859,18 @@ int KOIBL__HOT(12) koibl_pop_any(koibl_io *iop, int *in, int *out, int max) {
 KOIBL__BRIDGE koibl_status koibl__copy(void *s, koibl_io *io) {
     (void)s;
     koibl_out_head *h = &io->out[0].h;
-    const int n = koibl_try_pop(io, 0, h->buf + h->count, h->bound - h->count);
+    int n, room = h->bound - h->count;
+    if (KOIBL_IN_KIND(io->kinds, 0) == KOIBL_KIND_MPMC) {
+        // Up to the tail as it is now: the end of a commit. ready alone may
+        // end inside one: it counts the commits that are complete, and of two
+        // at the same time the later one may be complete first. The rest is
+        // on its way (its producer is between the tail and ready).
+        const koibl_mpmc *q = io->in[0].mpmc.q;
+        const int whole = q->tail - q->head;
+        if (whole < room) room = whole;
+        n = room > 0 ? koibl_try_pop(io, 0, h->buf + h->count, room) : 0;
+        if (n) while (n < room) n += koibl_try_pop(io, 0, h->buf + h->count + n, room - n);
+    } else n = koibl_try_pop(io, 0, h->buf + h->count, room);
     h->count += n;
     // A host queue's recv (its ring in DRAM) that has emptied the ring waits
     // on the tail word, which the scan tests inline (has_work), not with
