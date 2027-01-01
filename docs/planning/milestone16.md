@@ -59,16 +59,18 @@ A queue with more producers than its consumer has lanes, or with several consume
 | A producer asks for exactly what it has | "I think producers, instead of over reserving room, should write their data into a buffer, then request an exact amount in the queue." |
 | Items that wait don't count in the capacity | "no, don't count it towards capacity. The user can if they want to." |
 | Another tile hands out the turns when it can | agreed in a side thread, software first, no RTL for now |
+| A producer goes on while its queue is full, and its turn takes everything it has waiting | "Yes, we should definitely do that. Why do producers sleep when they haven't filled their buffer?" |
+| How much may wait is a setting | "Make it configurable how large those buffers are, that seems like a good thing to tune" |
 
 The version these replace woke all producers once a queue was half empty (*from user*: "I am not a fan of the half-full stragegy").
 
 ### 4.2 How it works
 
 - **A step runs without room.** Its items are in the tile's output buffer. The commit takes exactly their number of slots.
-- **No room:** the items go to the producer's own area beside the queue, and the producer joins the round. Its stage doesn't take its next step until they are in the queue. So each producer can have up to one step's items, at most its bound, on top of a full queue.
-- **Room comes back:** the next producer's items are moved into the queue, then that producer is woken. If they don't fit, all wait for that one.
+- **No room:** the items go to the producer's own area beside the queue, and the producer joins the round. Its stage goes on, and its next steps' items go there too, until there is no room for another step (section 4.5).
+- **Room comes back:** all items of the next producer are moved into the queue, then that producer is woken if it waits. If they don't fit, all wait for that one.
 - **Who moves them:** a consumer that is busy popping writes the queue's address into another tile's memory and goes on. That tile's worker does it between two steps. The consumer does it itself when the queue is three quarters empty and no help came, and always when it stops popping. So no turn depends on the helper.
-- **One exception to the order:** while no consumer is popping, whoever fits goes. A consumer may be waiting elsewhere for a producer that is stalled here behind a larger one. `tests/ctxturns` hangs without the exception (`-DKOIBL__TEST_STRICT`).
+- **One exception to the order:** while no consumer is popping, whoever fits goes, with as many of its steps as fit. A consumer may be waiting elsewhere for a producer that is stalled here behind a larger one. `tests/ctxturns` hangs without the exception (`-DKOIBL__TEST_STRICT`).
 - **A visible difference:** the items one step emits to two queues no longer appear at the same moment.
 
 ### 4.3 Results
@@ -83,6 +85,8 @@ ctxmix, w=4, M cycles, average of 3 runs. Logs: `logs/rr-base-vanilla.txt`, `rr-
 | `SPREAD=3` | 8.59 | 8.14 | 6.88 | 7.16 |
 | `SPREAD=4` | 6.96 | 7.20 | 8.89 | 6.83 |
 | `SPREAD=5` | 8.05 | 8.13 | 6.74 | 7.12 |
+
+These are from before section 4.5, when a producer had room for one step.
 
 Geometric mean against vanilla: 0.90 at w=4, 0.94 at w=3, 0.94 at w=2, 1.07 at w=1.
 
@@ -101,6 +105,50 @@ A record from `koibl_emit_n` could be split between cells. ctxmix `SPREAD=2` at 
 - **Cause:** the bridge's send took all items that `ready` counted, and milestone 4 assumed that this ends at a commit. When two producers commit at the same time, the later one can finish first. `ready` then ends inside the other's commit, and another producer of the consumer's queue can get between the two frames.
 - **Vanilla has it since milestone 4.** It was never seen failing there. With an artificial delay in the commit and a check in send, vanilla splits frames on the board (`SPREAD=2` and `5`, w=2).
 - **Fix (`koibl__copy`):** send takes everything up to the queue's tail as it is when it starts, which is always the end of a commit. The same test then passes. No cost was measurable on vanilla's board set (1.00×).
+
+### 4.5 How much a producer may have waiting
+
+**The setting** is a number of steps, 1–15. Each step's items are at most the producer's bound.
+
+| Where | How |
+|---|---|
+| one queue | `koibl_queue_wait_steps(q, n)` |
+| a run | `koibl_run_opts.wait_steps` |
+| without rebuilding | `KOIBL_WAIT_STEPS=n` in the program's environment |
+| the default | `KOIBL_WAIT_STEPS_DEFAULT`, 4, lowered so that one producer's items are at most a quarter of the capacity |
+
+The first one that is set counts. It does nothing on vanilla tiles and on the CPU backend.
+
+- **A ring of frames.** Each producer has one frame per step beside the queue, and one word with its counts. It adds frames with one atomic, and whoever hands out takes frames with one atomic.
+- **A frame is one commit,** never more than the bound. A record stays whole, and the exception to the order still works. A version with several steps in one wide frame stopped `ctxturns`: no frame fit any more.
+- **Announced together.** A stage that emits many times in a row writes its frames at once and counts them together: at its next wait, when the ring is full, or after 4,096 cycles.
+
+**More waiting room is slower.** ctxmix, 6 layouts, w=1–4, 3 runs each, geometric mean of cycles relative to the version before (commit 67827d2). g1 stream in one cell, 4 runs each:
+
+| Steps | ctxmix | g1 w=1 | g1 w=2 | g1 w=3 | g1 w=4 |
+|---|---|---|---|---|---|
+| 1 | 1.03 | 1.05 | 1.08 | 1.11 | 1.03 |
+| 2 | 1.06 | 1.10 | 1.11 | 1.22 | 1.10 |
+| 3 | 1.06 | | | | |
+| 4 (default) | 1.06 | 1.08 | 1.11 | 1.35 | 1.18 |
+| 6 | 1.08 | | | | |
+| 8 | 1.08 | | | | |
+
+- **Why it doesn't help:** a full queue means that the consumer is the limit. A producer that runs on only makes items that wait longer, and they are written twice. Nothing leaves the queue sooner.
+- **Why even 1 step costs something:** the code is longer and seldom in the 4 KB I-cache when a queue fills up. Every 16 bytes of it are a trip to DRAM.
+- **By these numbers 1 is the best default.** It is 4 because that is what was agreed before the measurement (decision open, *from Claude*).
+
+**It acts like a larger capacity,** and that can stop a graph which runs only because a record does *not* fit yet. In `ctxturns`' `join`, two records (4 and R items) share a 16-slot queue with a small producer. If both records fill the queue and the waiting room exactly, nobody can go on. Measured: 1, 2, 3 and 4 steps hang at R = 13, 14, 15 and 16, each at that one size only. Under vanilla's rules the same size is R = 12: the CPU backend stops there in 25 of 25 runs, and in none at 11 or 13. The vanilla tiles passed the one run tried at 12, because it depends on who goes first. So a program near that edge can run on one setting and stop on another, as it would with another capacity. Its queue should be larger.
+
+### 4.6 A producer that closes a full queue and goes on
+
+A stage whose items still waited beside a full queue could close that output, go on with another one, and never wake (bringup.md B50). Found with the new graph `shut` in `tests/ctxturns`, fixed in this version.
+
+### 4.7 Checks
+
+- **Board sets** (`logs/vanilla-v13.txt`, `logs/hwctx-v13.txt`): all pass. The second is 0.79× the first over 31 results, 1.03× `hwctx-v12.txt`. The vanilla code is byte for byte the same, and its two sets still differ by 1.02×, so single runs of a set say little about a few percent.
+- **ctxturns** passes with 1, 2, 3, 4, 5, 6, 8, 11, 13 and 15 steps.
+- **ctxmix, ctxsteal, wordwait** and the CPU backend's whole test set pass.
 
 ## 5. Measurements
 
@@ -132,13 +180,13 @@ What stealing changes, same bitstream, off → on (`KOIBL_HWCTX_NOSTEAL=1`):
 | g1 stream across cells, cycles an item | 82.1 | 76.5–80.4 (24 runs) | 122.5–128.6 (7 runs) |
 | switch, cycles a yield | 86 (before stealing existed) | 128 | 703 |
 
-**Tests:** `tests/ctxmix` has 57 stages that wait in every way koibl has. `SPREAD=seed` spreads them over the cells. `tests/ctxsteal` has six stages with uneven steps on four tiles, and fails if a stage ever runs outside its tile rectangle. `tests/ctxturns` has two graphs in which a stalled round could stop everything. All pass on the CPU backend, on vanilla and with `-DKOIBL_HWCTX`, also with `-DKOIBL_DEBUG_HANDLES`.
+**Tests:** `tests/ctxmix` has 57 stages that wait in every way koibl has. `SPREAD=seed` spreads them over the cells. `tests/ctxsteal` has six stages with uneven steps on four tiles, and fails if a stage ever runs outside its tile rectangle. `tests/ctxturns` has two graphs in which a stalled round could stop everything, and one whose producers close a full queue and go on. All pass on the CPU backend, on vanilla and with `-DKOIBL_HWCTX`, also with `-DKOIBL_DEBUG_HANDLES`.
 
 ## 6. What is still slower, and why
 
 1. **ctxmix with one worker a cell, 1.03–1.21×.** It is the price of the turns (section 4), with no second worker to absorb it.
-   - **Short turns:** a turn is one step's items, at most the producer's bound (7–9 here). Vanilla lets one producer fill the queue in a step. In the worst layout (`SPREAD=4`) the producers of the busiest cell take 1,796 steps instead of 727. With bounds of 28 (`-DBOUND=28`), the loss there falls from 1.22× to 1.07×, and vanilla hardly changes.
-   - **Hand-outs:** about 1–2k cycles a turn, 0.4–1.7M cycles a run in a cell, because the items are written twice and every turn has its own round trips to DRAM. That is most of the 1.03–1.07× left. Handing out several turns with one set of atomics would make it cheaper. Not built.
+   - **Small commits:** an item costs more when few of them go at once, and a commit is at most the producer's bound (7–9 here). With bounds of 28 (`-DBOUND=28`), the loss in the worst layout (`SPREAD=4`) falls from 1.22× to 1.07×, and vanilla hardly changes. This section first said that the number of turns was the reason. It isn't: with more steps a turn (section 4.5) ctxmix doesn't get faster, and in one cell the larger bounds save 30% of the producers' time over the same 835 runs.
+   - **Hand-outs:** about 1–2k cycles a turn, 0.4–1.7M cycles a run in a cell, because the items are written twice and every turn has its own round trips to DRAM. That is most of the 1.03–1.07× left. Handing out several producers' turns with one set of atomics would make it cheaper. Not built.
    - **Not the cause:** stealing (off: the same) and the contexts (without them it is slower still).
    - **For a program:** give the producers of a busy shared queue larger bounds.
 2. **A queue whose producers are all behind one bridge** (`SPREAD=5`, w=3: 1.12×): section 4.3.

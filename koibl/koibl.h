@@ -152,9 +152,25 @@
 #define KOIBL_MPMC_HWM_OFFSET 160u   // koibl_mpmc.hwm
 #define koibl_mpmc_bytes_rv32(cap) (KOIBL_MPMC_HEADER_BYTES + 8u * (uint32_t)(cap))
 // -DKOIBL_HWCTX, after the slots: which producers wait for room (a bit each),
-// a word per producer, then room for the items each waits with, at most its
-// bound (koibl__hand_out).
-#define KOIBL__ROUND_BYTES(producers, bound) (4u * (((uint32_t)(producers) + 31u) / 32u + (uint32_t)(producers) * (1u + (uint32_t)(bound))))
+// two words per producer, then room for the items each waits with: so many
+// steps' (koibl__wait_steps), each a count and at most its bound
+// (koibl__hand_out).
+#define KOIBL__ROUND_WORDS(producers) (((uint32_t)(producers) + 31u) / 32u + 2u * (uint32_t)(producers))
+#define KOIBL__WAIT_STEPS_MAX 15u
+#define KOIBL__WAIT_ITEMS_MAX 511u
+#ifndef KOIBL_WAIT_STEPS_DEFAULT
+#define KOIBL_WAIT_STEPS_DEFAULT 4u
+#endif
+// How many steps' items a producer may have waiting beside a full queue:
+// want (koibl_queue_wait_steps; 0: koibl chooses), or as many as fit. For
+// the host, which makes the room, and tile 0's setup, which shares it out.
+static inline uint32_t koibl__wait_steps(uint32_t want, uint32_t cap, uint32_t bound) {
+    uint32_t n = want ? want : KOIBL_WAIT_STEPS_DEFAULT, most = want ? cap : cap / 4u;
+    if (n > KOIBL__WAIT_STEPS_MAX) n = KOIBL__WAIT_STEPS_MAX;
+    if (most > KOIBL__WAIT_ITEMS_MAX) most = KOIBL__WAIT_ITEMS_MAX;
+    while (n > 1u && n * bound > most) n--;
+    return n;
+}
 // A cell's control block (koibl_desc.done_count; milestone14.md P5), in
 // 32-byte lines. Line w (one per 32 stages, KOIBL__CTL_W): word 0 the done
 // count (line 0), then stages 32w..32w+31's ready, waiting, polled and
@@ -188,10 +204,11 @@
 // stay koibl_mpmcs; lane 7, the stage's bell, stands for them: who
 // changes such a queue rings the bells of the stages that may go on. When
 // such a queue is full, its producers take turns (koibl__hand_out), and what
-// a producer's step emitted waits beside the queue meanwhile. Two things a
-// program can see of that: a full queue has up to one step's items of each
-// producer (at most its bound) more than its capacity, and of a step's items
-// for two queues, those for one may be there before those for the other. The
+// its producers' next steps emit waits beside the queue meanwhile. Two things
+// a program can see of that: a full queue has up to so many steps' items of
+// each producer (koibl_queue_wait_steps; a step's are at most its bound)
+// more than its capacity, and what a producer emitted to one queue may be
+// there before what it emitted to another one earlier. The
 // remaining stages (bridges, host queues, step functions, bulk runs) run on
 // the vanilla worker, in context 0.
 #ifdef KOIBL_HWCTX
@@ -263,7 +280,8 @@ typedef struct {
     uint32_t producers;    // stages that output to it
     uint32_t init;         // bit 0: tile 0's setup initializes it (a koibl_mpmc);
                            // bits 8-11: its kind here (KOIBL_DESC_*); an spsc
-                           // side's eva is its koibl_spsc, which the host wrote
+                           // side's eva is its koibl_spsc, which the host wrote;
+                           // bits 12-15: -DKOIBL_HWCTX, koibl__wait_steps' want
 } koibl_desc_queue;
 #define KOIBL_DESC_KIND(init) ((init) >> 8 & 15u)
 #define KOIBL_DESC_SPSC 1u         // an spsc ring's side in this cell (milestone11.md 4.2)
@@ -611,8 +629,8 @@ static inline int koibl_ring_wait(koibl_ring_cons *c) {
 typedef struct {
 #ifdef KOIBL_HWCTX
     volatile int credits;                // less KOIBL__TURNS while a producer waits for room (koibl__hand_out)
-    volatile int need, next, next_n;     // then: the free slots at which there are turns to hand out, whose turn is next (-1: look), and its items
-    int _p0[4];
+    volatile int need, next;             // then: the free slots at which there are turns to hand out, and whose turn is next (-1: look)
+    int _p0[5];
 #else
     volatile int credits;  int _p0[7];
 #endif
@@ -638,7 +656,7 @@ typedef struct {
 #ifdef KOIBL_HWCTX
     volatile uint32_t bell_c[2];         // its consumers in contexts that wait now: bit tile * 8 + context
     int n_prod;                          // producers in the round
-    int *park;                           // the first one's items that wait; the next one's are the largest bound (wk_b) further
+    int *park;                           // the items that wait: each producer's frames (KOIBL__AREA)
 #else
     int _p4[4];
 #endif
@@ -649,6 +667,15 @@ static inline unsigned koibl_mpmc_bytes(int cap) { return sizeof(koibl_mpmc) + 8
 #ifdef KOIBL_HWCTX
 #define KOIBL__TURNS (1 << 28)
 static inline volatile uint32_t *round_of(koibl_mpmc *q) { return (volatile uint32_t *)&q->slot[2 * q->cap]; }   // KOIBL__ROUND_BYTES
+#define KOIBL__FRAME 512u                // in a producer's word (koibl__hand_out): a frame
+#define KOIBL__FRAMES(v) ((int)((uint32_t)(v) >> 9 & 15u))
+#define KOIBL__HOME_WAY 0x2000u          // it lives in a context (to wake: its home, else its number)
+#define KOIBL__SHUT 0x4000u              // it has closed the queue: who moves its last items does that
+#define KOIBL__WAITS 0x8000u             // it waits for a frame, or did: its next frames' amoadd clears this
+#define KOIBL__AREA(at, size, steps) ((uint32_t)(at) | (uint32_t)(size) << 20 | (uint32_t)(steps) << 28)   // the next word: its frames, from park + at: so many, each of `size` words (a count and its bound)
+#define KOIBL__AREA_AT(a) ((a) & 0xfffffu)
+#define KOIBL__AREA_SIZE(a) ((a) >> 20 & 255u)
+#define KOIBL__AREA_STEPS(a) ((int)((a) >> 28))
 #endif
 
 // One tile initializes, then fences before anyone uses it.
@@ -849,7 +876,11 @@ enum { KOIBL_KIND_MPMC = 0, KOIBL_KIND_SPSC = 1, KOIBL_KIND_SPMC = 2,
 #define KOIBL_OUT_KIND(kinds, o) ((int)((uint32_t)(kinds) >> (KOIBL_KINDS_OUT + 4 * (o)) & 15u))
 typedef struct { int *buf; int count, bound; } koibl_out_head;   // buf: bound words; count emitted this step
 #ifdef KOIBL_HWCTX
-typedef struct { koibl_out_head h; koibl_mpmc *q; int cap; uint32_t wk; } koibl_mpmc_out;   // wk: q->wk_b (a context's port)
+// batch: of wk_b (a context's port). word: a context's, its word in the
+// queue's round. added: frames it has filled beside the queue that are not
+// counted in that word yet, as they will be (mq_park); then at: where the
+// next one goes, and left: how many more it may fill.
+typedef struct { koibl_out_head h; koibl_mpmc *q; int cap; uint16_t added; uint8_t at, left; volatile uint32_t *word; uint32_t batch; } koibl_mpmc_out;
 typedef struct { koibl_mpmc *q; uint32_t wk; } koibl_mpmc_in;
 // pos: the next item's place; mask: the capacity - 1; peer: the other end's
 // lane (lane_peer). buf points into the ring, or to pool when a frame of
@@ -918,7 +949,7 @@ typedef struct koibl_io {
 #else
     int emitted;                     // items committed during this step (a blocking stage)
 #endif
-    int held;                        // outputs whose items the step's end commits (a bit each); a context's: outputs whose items wait beside a full queue, and from bit 16 inputs it counts itself popping (koibl_mpmc.popping)
+    int held;                        // outputs whose items the step's end commits (a bit each); a context's: outputs with items beside a full queue, from bit 4 those with no room for another step's there, and from bit 16 inputs it counts itself popping (koibl_mpmc.popping)
 #ifdef KOIBL_HWCTX
     union { int wait; int share; };  // a context's: the bytes of its memory if other tiles may run it, else 0
 #else
@@ -952,7 +983,7 @@ typedef koibl_status (*koibl_step_fn)(void *state, koibl_io *io);
 // out_max) and its consumers' largest batch (out_b). kinds: as
 // koibl_io.kinds; coro: a blocking stage (step is koibl__coro_step).
 #ifdef KOIBL_HWCTX
-#define KOIBL__IMG_PAD uint32_t in_round; uint16_t ord[4]; int img_p1[3];   // inputs with several producers (a bit each); its number among each output's producers
+#define KOIBL__IMG_PAD uint32_t in_round; volatile uint32_t *word[4]; int img_p1;   // inputs with several producers (a bit each); each output's word in its queue's round (koibl__hand_out)
 #else
 #define KOIBL__IMG_PAD int img_p1[6];
 #endif
@@ -1269,6 +1300,7 @@ typedef struct {
     int bulk;       // 1: a stage runs only when all its inputs are closed
     uint32_t stack_heap;   // bytes for the blocking stages' tile stacks, per cell
                            // (0: KOIBL_STACK_HEAP_DEFAULT); tile 0 assigns them at setup
+    int wait_steps;        // -DKOIBL_HWCTX: koibl_queue_wait_steps for the queues that don't say (0: koibl chooses)
 } koibl_run_opts;
 #define KOIBL_STACK_HEAP_DEFAULT (1u << 20)
 
@@ -1296,6 +1328,18 @@ __host__ koibl_stage *koibl_stage_new_(koibl_graph *g, koibl_any_fn fn, const vo
 __host__ void koibl_consume(koibl_stage *s, koibl_queue *q);
 __host__ void koibl_produce(koibl_stage *s, koibl_queue *q, int bound);
 __host__ void koibl_batch(koibl_stage *s, int n);
+// -DKOIBL_HWCTX: how many steps' items a producer of q may have waiting
+// beside it while q is full (1-15), each step's at most its bound.
+// They don't count in q's capacity. With more, a producer runs longer before
+// it waits, and its turn brings more at once; but everybody else's turn
+// comes later, and the turn needs that much room. koibl lowers n if so many
+// items wouldn't fit in q. 0: the run's (koibl_run_opts.wait_steps, or
+// KOIBL_WAIT_STEPS in the program's environment), else koibl chooses.
+// To a graph it is as if q were larger: one that runs only because some
+// record does not fit in q yet may stop with another n, as with another
+// capacity (tests/ctxturns, join).
+// Elsewhere (the vanilla tiles, the CPU backend) it does nothing.
+__host__ void koibl_queue_wait_steps(koibl_queue *q, int n);
 // Cells (milestone4.md 4.2): 1 on the board and x86, where placement is ignored.
 __host__ int koibl_cells(void);
 __host__ void koibl_place(koibl_stage *s, int cell);              // default cell 0
@@ -2058,12 +2102,29 @@ static inline void wake_credits(koibl_mpmc *q, int oc, int n, int max) {
  * The producers of a full koibl_mpmc take turns (*from user*: "take producer
  * output in order and stall until there is enough room in the queue for the
  * next producer"). One whose items don't fit leaves them beside the queue
- * (park: the output buffer is every stage's) and joins the round; its stage
- * goes on when they are in the queue. Who makes room moves them there: the
- * next producer's, after the one served last, if they fit; if not, all wait
- * for it. So no room is held for a stage that isn't running, and none wakes
- * for nothing. These items don't count in the queue's capacity: each
- * producer may have up to its bound beside a full queue.
+ * (park: the output buffer is every stage's) and joins the round. Its stage
+ * goes on, and what its next steps emit goes there too, until no frame is
+ * free for another step: then it waits. Who makes room moves them: all that
+ * the next producer has there, after the one served last, if they fit; if
+ * not, everybody waits for it. So no room is held for a stage that isn't
+ * running, and none wakes for nothing. These items don't count in the
+ * queue's capacity. How many frames a producer has is the host's choice
+ * (koibl_queue_wait_steps): with more of them a turn carries more, and a
+ * stage runs longer before it waits.
+ *
+ * Each commit's items are in a frame of their own, so that a record never
+ * splits, and a frame is never more than the producer's bound. A stage that
+ * goes on emitting writes its frames there as it fills them, and counts them
+ * in its word together (mq_park): at its next wait, when there is no room
+ * for more, or after KOIBL__STAGE_CYCLES.
+ *
+ * A producer's word: its items there (bits 0-8), its frames in use (9-12),
+ * KOIBL__HOME_WAY, KOIBL__SHUT, KOIBL__WAITS, whom to wake (16-27), and its
+ * first frame in use (28-31). The producer adds its frames in
+ * one amoadd; the gate's holder takes frames, in one amoadd. So
+ * neither waits for the other, and each amoadd's result tells who has to set
+ * the producer's bit in the round: the producer, if it had no frame there;
+ * the gate's holder, who cleared the bit first, if one came meanwhile.
  *
  * While someone waits, credits is KOIBL__TURNS less than the free slots:
  * every commit then fails by itself, and a newcomer joins the round too;
@@ -2080,14 +2141,19 @@ static inline void wake_credits(koibl_mpmc *q, int oc, int n, int max) {
  *   nothing reserved, so two such can't wait for each other.
  * - A consumer may wait elsewhere for a producer that is stalled here behind
  *   a larger one. So while no consumer is popping (koibl_mpmc.popping: from
- *   a pop to its next wait or the end of its step), whoever fits goes. */
+ *   a pop to its next wait or the end of its step), whoever fits goes, and
+ *   with as many of its frames as fit. */
 static void lane_ring(uint32_t home);
-#define KOIBL__HOME_WAY 256u             // in a producer's word: it lives in a context (its home, else its number, from bit 16)
-#define KOIBL__SHUT 512u                 // it has closed the queue: who moves its items does that
-static inline volatile uint32_t *who_of(koibl_mpmc *q, uint32_t ord) { return round_of(q) + ((q->n_prod + 31) >> 5) + ord; }
-static inline int parked(koibl_mpmc *q, uint32_t ord) { return (*who_of(q, ord) & 255u) != 0; }
+// What runs when a queue is full is seldom in the I-cache, so its bytes cost
+// more than its instructions: each 16 are a round trip.
+#define KOIBL__SMALL(n) __attribute__((noinline, optimize("Os"), section(".text.koibl_mq." #n)))
+// No frame free for a producer's next step (w: its word)? Then who takes one wakes it.
+static int __attribute__((noinline, section(".text.koibl_mq.9"))) no_frame(volatile uint32_t *w) {
+    const int f = KOIBL__FRAMES(w[0]), steps = KOIBL__AREA_STEPS(w[1]);
+    return f >= steps && KOIBL__FRAMES(koibl_amoor((volatile int *)w, (int)KOIBL__WAITS)) >= steps;
+}
 // The next producer that waits, after `last`; -1: none.
-static inline int round_next(const volatile uint32_t *m, int nw, int last) {
+static KOIBL__SMALL(4) int round_next(const volatile uint32_t *m, int nw, int last) {
     const int s = last + 1;
     int w = s >> 5;
     uint32_t some = 0xffffffffu << (s & 31);
@@ -2107,9 +2173,7 @@ static inline void mq_shut(koibl_mpmc *q) {
 // about to be (koibl_mpmc_wait_free); a consumer that claims one before its
 // mark lands waits for it, so one fence is enough: what the stage wrote,
 // and the values, before the marks.
-static int __attribute__((noinline, section(".text.koibl_mq.7"))) mq_fill(koibl_mpmc *q, const int *items, int n, int cap) {
-    const int t = koibl_amoadd(&q->tail, n), m = cap - 1;
-    volatile int *const slot = q->slot;
+static inline __attribute__((always_inline)) void mq_values(volatile int *slot, int t, const int *items, int n, int m) {
     int i = 0;
     for (; i + 4 <= n; i += 4) {                     // eight loads in flight (the items may be in DRAM)
         volatile int *const s0 = slot + 2 * ((t + i) & m), *const s1 = slot + 2 * ((t + i + 1) & m);
@@ -2126,22 +2190,63 @@ static int __attribute__((noinline, section(".text.koibl_mq.7"))) mq_fill(koibl_
         while (s[0] != t + i) { }
         s[1] = v;
     }
+}
+static int __attribute__((noinline, section(".text.koibl_mq.7"))) mq_fill(koibl_mpmc *q, const int *items, int n, int cap) {
+    const int t = koibl_amoadd(&q->tail, n), m = cap - 1;
+    volatile int *const slot = q->slot;
+    mq_values(slot, t, items, n, m);
     koibl_fence();
-    for (i = 0; i < n; i++) slot[2 * ((t + i) & m)] = t + i + 1;
+    for (int i = 0; i < n; i++) slot[2 * ((t + i) & m)] = t + i + 1;
+    return koibl_amoadd(&q->ready, n);
+}
+// The same for `take` frames (a producer's words: w, a), one after the other
+// in one piece of the queue.
+static int __attribute__((noinline, section(".text.koibl_mq.9"))) mq_frames(koibl_mpmc *q, uint32_t w, uint32_t a, int take, int n, int cap) {
+    const int t = koibl_amoadd(&q->tail, n), m = cap - 1;
+    const uint32_t size = KOIBL__AREA_SIZE(a);
+    const int *const area = q->park + KOIBL__AREA_AT(a);
+    volatile int *const slot = q->slot;
+    uint32_t h = w >> 28;
+    for (int at = t; take; take--) {
+        const int *const p = area + h * size;
+        const int c = p[0];
+        if ((int)++h == KOIBL__AREA_STEPS(a)) h = 0;
+        mq_values(slot, at, p + 1, c, m);
+        at += c;
+    }
+    koibl_fence();
+#pragma GCC unroll 1
+    for (int i = 0; i < n; i++) slot[2 * ((t + i) & m)] = t + i + 1;
     return koibl_amoadd(&q->ready, n);
 }
 #ifndef KOIBL__TEST_STRICT                           // tests/ctxturns hangs without this
-// Producer j's items don't fit, and no consumer is popping: another's that do, or -1.
-static int __attribute__((noinline, section(".text.koibl_cold"))) round_any(const volatile uint32_t *m, int nw, int j, int free, int *need) {
-    for (int i = round_next(m, nw, j); i != j; i = round_next(m, nw, i)) {
-        const int n = (int)(m[nw + i] & 255u);
-        if (n <= free) return i;
-        if (n < *need) *need = n;
-    }
-    return -1;
+// All of producer j's items don't fit, and no consumer is popping: the first
+// one, from j, whose first frame does, with the frames and items that fit
+// (i | frames << 12 | items << 16); or, negative, the smallest first frame.
+// (Nothing through pointers: a stage's stack is in DRAM.)
+static int __attribute__((noinline, section(".text.koibl_cold"))) round_any(koibl_mpmc *q, int j, int free) {
+    const int nw = (q->n_prod + 31) >> 5;
+    const volatile uint32_t *const m = round_of(q);
+    int i = j, need = 1 << 20;
+    do {
+        const uint32_t v = m[nw + 2 * i], a = m[nw + 2 * i + 1];
+        int k = 0, sum = 0;
+        for (uint32_t h = v >> 28; k < KOIBL__FRAMES(v); k++) {
+            const int c = q->park[KOIBL__AREA_AT(a) + h * KOIBL__AREA_SIZE(a)];
+            if (sum + c > free) {
+                if (!k && c < need) need = c;
+                break;
+            }
+            sum += c;
+            if ((int)++h == KOIBL__AREA_STEPS(a)) h = 0;
+        }
+        if (k) return i | k << 12 | sum << 16;
+        i = round_next(m, nw, i);
+    } while (i != j);
+    return -need;
 }
 #endif
-static void __attribute__((noinline, section(".text.koibl_mq.4"))) koibl__hand_out(koibl_mpmc *q) {
+static KOIBL__SMALL(4) void koibl__hand_out(koibl_mpmc *q) {
     if (koibl_amoadd(&q->gate, 1)) return;           // whoever is inside looks again
     volatile uint32_t *const m = round_of(q);
     const int nw = (q->n_prod + 31) >> 5;
@@ -2150,9 +2255,10 @@ static void __attribute__((noinline, section(".text.koibl_mq.4"))) koibl__hand_o
         // Mostly a consumer comes for one turn, so round trips are what this
         // costs: loads go out together, and what the last one here knew of
         // the next turn is kept (need, next).
-        int last = q->turn, turns = q->turns, free = q->credits, n = q->next_n, j = q->next;
+        int last = q->turn, turns = q->turns, free = q->credits, j = q->next;
         const uint32_t b = q->wk_b;
         const int cap = q->cap, popping = q->popping;
+        int *const park = q->park;
         seen = q->gate;
         koibl_fence();
         free += KOIBL__TURNS;                        // at least so many slots are: only the gate's holder takes room now
@@ -2170,21 +2276,20 @@ static void __attribute__((noinline, section(".text.koibl_mq.4"))) koibl__hand_o
                     continue;                        // one that joined before that may count on the round
                 }
                 if (!turns) { free = koibl_amoadd(&q->credits, -KOIBL__TURNS); turns = 1; }
-                n = (int)(m[nw + j] & 255u);
             }
-            int k = j;                               // whose items go
+            uint32_t w = m[nw + 2 * j], a = m[nw + 2 * j + 1];
+            int k = j, n = (int)(w & 511u), take = KOIBL__FRAMES(w);   // whose items go, how many, in how many frames
             if (n <= free) last = j;
             else {
-                int need = n;
 #ifndef KOIBL__TEST_STRICT
-                k = popping ? -1 : round_any(m, nw, j, free, &need);   // who stops popping comes here after that
+                k = popping ? -n : round_any(q, j, free);   // who stops popping comes here after that
 #else
-                k = -1;
+                k = -n;
 #endif
                 if (k < 0) {
+                    const int need = -k;
                     q->need = need;
                     q->next = j;
-                    q->next_n = n;
                     q->turn = last;
                     q->turns = turns;
                     koibl_fence();
@@ -2193,26 +2298,37 @@ static void __attribute__((noinline, section(".text.koibl_mq.4"))) koibl__hand_o
                     j = -1;
                     continue;
                 }
-                n = (int)(m[nw + k] & 255u);
+                n = k >> 16;
+                take = k >> 12 & 15;
+                k &= 0xfff;
+                w = m[nw + 2 * k];
+                a = m[nw + 2 * k + 1];
             }
             free -= n;
             koibl_amoadd(&q->credits, -n);
 #ifdef KOIBL_STATS
             if (cap - free > q->hwm) q->hwm = cap - free;
 #endif
-            const int orr = mq_fill(q, q->park + (uint32_t)k * (b >> 8 & 255u), n, cap), was = n;
+            uint32_t h = w >> 28;
+            const int orr = take == 1 ? mq_fill(q, park + KOIBL__AREA_AT(a) + h * KOIBL__AREA_SIZE(a) + 1, n, cap) : mq_frames(q, w, a, take, n, cap);
+            h += (uint32_t)take;
+            if ((int)h >= KOIBL__AREA_STEPS(a)) h -= (uint32_t)KOIBL__AREA_STEPS(a);
             const uint32_t bit = 1u << (k & 31), v = (uint32_t)koibl_amoadd((volatile int *)&m[k >> 5], (int)(0u - bit)) & ~bit;
             j = -1;
             if (nw == 1 && v) {                      // the next one, from the same word
                 const uint32_t up = v & (0xfffffffeu << (last & 31));
                 j = low_bit(last >= 0 && up ? up : v);
             }                                        // v is here: the bit is clear before the producer may set it again
-            const uint32_t who = (uint32_t)koibl_amoswap((volatile int *)&m[nw + k], 0);
-            if (j >= 0) n = (int)(m[nw + j] & 255u);
-            wake_ready(q, orr, was, (int)(b >> 16 & 255u));
-            if (who & KOIBL__SHUT) { koibl_fence(); mq_shut(q); }
-            else if (who & KOIBL__HOME_WAY) lane_ring(who >> 16);
-            else wake_j((int)(who >> 16));
+            const uint32_t was = (uint32_t)koibl_amoadd((volatile int *)&m[nw + 2 * k],
+                                                        (int)(((h - (w >> 28)) << 28) - (uint32_t)take * KOIBL__FRAME - (uint32_t)n));
+            const int more = KOIBL__FRAMES(was) - take;
+            if (more) koibl_amoor((volatile int *)&m[k >> 5], (int)bit);   // it came back meanwhile: to the round's end
+            wake_ready(q, orr, n, (int)(b >> 16 & 255u));
+            if (was & KOIBL__WAITS) {
+                if (was & KOIBL__HOME_WAY) lane_ring(was >> 16 & 0xfffu);
+                else wake_j((int)(was >> 16 & 0xfffu));
+            }
+            if ((was & KOIBL__SHUT) && !more) { koibl_fence(); mq_shut(q); }
         }
     } while (koibl_amoadd(&q->gate, -seen) != seen);
 }
@@ -2275,20 +2391,6 @@ static void __attribute__((noinline, section(".text.koibl_mq.0"))) room_back(koi
 static inline void wake_credits(koibl_mpmc *q, int oc, int n, int max) {
     if (__builtin_expect(oc < -(KOIBL__TURNS / 2), 0)) room_back(q, oc + n, max);
 }
-// Producer ord's n items don't fit: they wait beside the queue. who: whom to
-// wake once they are in it (parked), as in its word.
-static void __attribute__((noinline, section(".text.koibl_mq.3"))) round_join(koibl_mpmc *q, uint32_t ord, const int *items, int n, uint32_t who) {
-    int *const p = q->park + ord * (q->wk_b >> 8 & 255u);
-    for (int i = 0; i < n; i++) p[i] = items[i];
-    *who_of(q, ord) = who | (uint32_t)n;
-    koibl_fence();
-    koibl_amoor((volatile int *)&round_of(q)[ord >> 5], (int)(1u << (ord & 31)));
-    koibl_fence();
-    // others wait already, and there is no room for the next or for this one: whoever makes it sees this one
-    const int free = q->credits + KOIBL__TURNS, need = q->need;
-    if (free < KOIBL__TURNS / 2 && free < need && free < n) return;
-    koibl__hand_out(q);
-}
 // Commits n > 0 items if they fit: 1, else 0 and nothing done. b: the consumers' batch.
 static inline __attribute__((always_inline)) int mq_commit(koibl_mpmc *q, const int *items, int n, int cap, int b) {
     const int c = koibl_amoadd(&q->credits, -n);
@@ -2300,9 +2402,78 @@ static inline __attribute__((always_inline)) int mq_commit(koibl_mpmc *q, const 
     wake_ready(q, mq_fill(q, items, n, cap), n, b);
     return 1;
 }
-// Producer ord, whose last items may still wait beside the queue, closes it.
-static void __attribute__((noinline, section(".text.koibl_cold"))) round_shut(koibl_mpmc *q, uint32_t ord) {
-    if (!((uint32_t)koibl_amoor((volatile int *)who_of(q, ord), (int)KOIBL__SHUT) & 255u)) mq_shut(q);
+// A producer (w: its word) whose last items may still wait beside the queue, closes it.
+static void __attribute__((noinline, section(".text.koibl_cold"))) round_shut(koibl_mpmc *q, volatile uint32_t *w) {
+    if (!KOIBL__FRAMES(koibl_amoor((volatile int *)w, (int)KOIBL__SHUT))) mq_shut(q);
+}
+// What a stage has written beside its outputs' queues is counted in its words
+// before every wait, so a tile has only one stage's that isn't.
+#ifndef KOIBL__STAGE_CYCLES
+#define KOIBL__STAGE_CYCLES 4096u
+#endif
+static uint32_t staged_t;                // since when
+static int8_t mq_more;                   // this commit is koibl__emit_wait's: the stage goes on
+static int __attribute__((noinline, section(".text.koibl_mq.9"))) mq_try(koibl_mpmc *q, const int *items, int n, int cap, int b) { return mq_commit(q, items, n, cap, b); }
+// Output x's items for a queue that had no room for them (on 0), or that had
+// some of its earlier ones beside it (on 1: then these go there too, so that
+// they stay in order). Returns what is beside it now: 0: nothing; 1:
+// something; 3: and no frame is free. All in one function: a call more is
+// registers saved on the stage's stack, which is in DRAM.
+static int __attribute__((noinline, section(".text.koibl_mq.9"))) mq_park(koibl_mpmc_out *x, volatile uint32_t *w, int b, int on) {
+    koibl_mpmc *const q = x->q;
+    const int n = x->h.count, np = q->n_prod;
+    uint32_t v = w[0], add = x->added;
+    const uint32_t a = w[1];
+    int *const park = q->park;
+    const int steps = KOIBL__AREA_STEPS(a);
+    int at, left;
+    if (__builtin_expect(add != 0, 0)) { at = x->at; left = x->left; x->added = 0; }
+    else {
+        const int f = KOIBL__FRAMES(v);
+        if (!n) return 1;
+        if (on && !f && mq_try(q, x->h.buf, n, x->cap, b)) return 0;
+        at = (int)(v >> 28) + f;
+        if (at >= steps) at -= steps;
+        left = steps - f;
+    }
+    if (n) {
+        const int *const items = x->h.buf;
+        int *const p = park + KOIBL__AREA_AT(a) + (uint32_t)at * KOIBL__AREA_SIZE(a);
+        p[0] = n;
+#pragma GCC unroll 1
+        for (int i = 0; i < n; i++) p[i + 1] = items[i];
+        if (__builtin_expect(mq_more && left > 1, 0)) {
+            const uint32_t now = KOIBL__CSRR(0x7d4);
+            if (!add) staged_t = now;
+            if (now - staged_t < KOIBL__STAGE_CYCLES) {   // the next one may come soon
+                x->at = (uint8_t)(at + 1 == steps ? 0 : at + 1);
+                x->left = (uint8_t)(left - 1);
+                x->added = (uint16_t)(add + KOIBL__FRAME + (uint32_t)n);
+                return 1;
+            }
+        }
+        add += KOIBL__FRAME + (uint32_t)n;
+    }
+    // what is there now, in its word
+    if (KOIBL__FRAMES(v)) {
+        koibl_fence();
+        add -= v & KOIBL__WAITS;
+        v = (uint32_t)koibl_amoadd((volatile int *)w, (int)add);
+    } else {                                         // nobody else looks at it until its bit is set
+        v &= ~KOIBL__WAITS;
+        w[0] = v + add;
+        koibl_fence();
+    }
+    if (!KOIBL__FRAMES(v)) {
+        volatile uint32_t *const m = round_of(q);
+        const int j = (int)(w - m - ((np + 31) >> 5)) >> 1;
+        koibl_amoor((volatile int *)&m[j >> 5], (int)(1u << (j & 31)));
+        koibl_fence();
+        // others wait already, and there is no room for the next or for this one (its first frame): whoever makes it sees this one
+        const int free = q->credits + KOIBL__TURNS, need = q->need;
+        if (!(free < KOIBL__TURNS / 2 && free < need && free < (add >> 9 == 1u ? n : 1))) koibl__hand_out(q);
+    }
+    return KOIBL__FRAMES(v + add) < steps ? 1 : 3;
 }
 // The inputs in m of a consumer stop now (a wait, or the step's end).
 static void __attribute__((noinline, section(".text.koibl_mq.3"))) round_leave(const koibl_io *o, int m) {
@@ -2314,8 +2485,9 @@ static void __attribute__((noinline, section(".text.koibl_mq.3"))) round_leave(c
             if (q->credits < -(KOIBL__TURNS / 2)) koibl__hand_out(q);
         }
 }
-static int wk_parked;                    // outputs of the worker's step whose items wait beside the queue (a bit each)
-static int wk_popping;                   // the inputs the worker's step counts itself popping
+static uint8_t wk_parked;                // outputs of the worker's step with items beside the queue (a bit each)
+static uint8_t wk_full;                      // those of them with no frame free
+static uint8_t wk_popping;                   // the inputs the worker's step counts itself popping
 #endif
 #define KOIBL__IN_MAX(l, i) ((int)((l)->in_max >> (8 * (i)) & 255u))
 #define KOIBL__OUT_MAX(l, o) ((int)((l)->out_max >> (8 * (o)) & 255u))
@@ -2549,7 +2721,7 @@ void KOIBL__COLD koibl__spmc_more(koibl_spmc_out *x) {
 static inline int out_reserve(koibl_io *iop, int o) {   // spmc: through spsc_reserve
     if (KOIBL_OUT_KIND(iop->kinds, o)) return spsc_reserve(o);
 #ifdef KOIBL_HWCTX
-    return !(wk_parked >> o & 1);                // the commit took what it needed
+    return !(wk_full >> o & 1);                  // the commit took what it needed; is there a frame for the next?
 #endif
     int oc;
     koibl_mpmc *q = iop->out[o].mpmc.q;
@@ -2687,9 +2859,9 @@ static int KOIBL__HOT(03) has_work(koibl_rt_graph *g, local_stage *l, koibl_io *
 
 static int has_room(local_stage *l) {
 #ifdef KOIBL_HWCTX
-    // Nothing of its last step may still wait beside a koibl_mpmc.
+    // A frame free beside each koibl_mpmc that had no room for its last steps.
     for (uint32_t k = (uint32_t)pend_word >> 24, o = 0; k; o++, k >>= 1)
-        if ((k & 1u) && parked(l->out[o], l->s->img.ord[o])) return 0;
+        if ((k & 1u) && no_frame(l->s->img.word[o])) return 0;
     return (l->kinds >> KOIBL_KINDS_OUT) == 0 || has_room_k(l);
 #endif
     if (__builtin_expect((l->kinds >> KOIBL_KINDS_OUT) != 0, 0)) return has_room_k(l);
@@ -2705,7 +2877,7 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) finish_stage(
         if (!(l->closed >> o & 1)) {
             if (KOIBL__SPSC(KOIBL_OUT_KIND(l->kinds, o))) spsc_close(l->out[o], KOIBL_OUT_KIND(l->kinds, o));
 #ifdef KOIBL_HWCTX
-            else if (wk_parked >> o & 1) round_shut(l->out[o], l->s->img.ord[o]);
+            else if (wk_parked >> o & 1) round_shut(l->out[o], l->s->img.word[o]);
 #endif
             else {
                 koibl_amoadd(&l->out[o]->open, -1);
@@ -2725,17 +2897,18 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) finish_stage(
 // progress; a KOIBL_BLOCKED step counts as not run, so the scan goes on.
 // One copy of the commit, for try_step and koibl__emit_wait (I-cache).
 #ifdef KOIBL_HWCTX
-static void __attribute__((noinline, section(".text.koibl_mq.5"))) wk_park(int o) {
+static KOIBL__SMALL(9) void wk_park(int o) {
     koibl_mpmc_out *m = &io.out[o].mpmc;
-    wk_parked |= 1 << o;
-    round_join(m->q, cur->s->img.ord[o], m->h.buf, m->h.count, (uint32_t)cur->j << 16);
+    const int r = mq_park(m, cur->s->img.word[o], KOIBL__OUT_B(cur, o), wk_parked >> o & 1);
+    wk_parked = (uint8_t)((wk_parked & ~(1 << o)) | (r & 1) << o);
+    wk_full |= (uint8_t)((r >> 1) << o);
 }
 #endif
 static void __attribute__((noinline)) KOIBL__HOT(02) koibl__commit(int o) {
     if (__builtin_expect(KOIBL_OUT_KIND(io.kinds, o) != 0, 0)) { spsc_commit(o); return; }   // spsc, spmc
     koibl_mpmc_out *m = &io.out[o].mpmc;
 #ifdef KOIBL_HWCTX
-    if (m->h.count && !mq_commit(m->q, m->h.buf, m->h.count, m->cap, KOIBL__OUT_B(cur, o))) wk_park(o);
+    if ((wk_parked >> o & 1) || (m->h.count && !mq_commit(m->q, m->h.buf, m->h.count, m->cap, KOIBL__OUT_B(cur, o)))) wk_park(o);
     return;
 #endif
     int orr, oc;
@@ -2787,16 +2960,24 @@ static void __attribute__((noinline)) KOIBL__HOT(13) give_back(int o) {
 // copy of this for stages with an spsc port made g1_koibl across cells 20%
 // slower).
 #ifdef KOIBL_HWCTX
-// Into the stage's pending word (its top byte): the outputs whose items wait.
+// Into the stage's pending word (its top byte): the outputs with items beside the queue.
 static KOIBL__COLD void wk_wait(local_stage *l) {
     l->s->pending = (int)(((uint32_t)l->s->pending & 0xffffffu) | (uint32_t)wk_parked << 24);
-    wk_parked = 0;
+    wk_parked = wk_full = 0;
 }
-// They are all in their queues?
+// A frame free beside each? Then which still have items there (wk_parked).
 static KOIBL__COLD int wk_landed(local_stage *l) {
+    int on = 0;
     for (uint32_t k = (uint32_t)pend_word >> 24, o = 0; k; o++, k >>= 1)
-        if ((k & 1u) && parked(l->out[o], l->s->img.ord[o])) return 0;
-    l->s->pending = (int)((uint32_t)l->s->pending & 0xffffffu);
+        if (k & 1u) {
+            volatile uint32_t *const w = l->s->img.word[o];
+            const int f = KOIBL__FRAMES(w[0]);
+            if (f >= KOIBL__AREA_STEPS(w[1])) return 0;
+            if (f) on |= 1 << o;
+        }
+    wk_parked = on;
+    wk_wait(l);
+    wk_parked = on;
     return 1;
 }
 #endif
@@ -2845,6 +3026,9 @@ static int try_step(koibl_rt_graph *g, local_stage *l) {
     }
     if (o < l->n_out) {                         // not enough room: undo, skip
         while (o-- > 0) give_back(o);
+#ifdef KOIBL_HWCTX
+        wk_parked = 0;                          // still in its pending word
+#endif
         return 0;
     }
     io.pending = 0;
@@ -3018,8 +3202,8 @@ static void __attribute__((noinline, section(".text.koibl_cold"))) poll(koibl_rt
  * one output buffer (pool), and a tile's own code never races itself.
  *
  * What holds whenever a stage's code runs: each open output has its whole
- * bound free in its buffer (a lane: count >= bound), and nothing it emitted
- * waits beside a full koibl_mpmc.
+ * bound free in its buffer (a lane: count >= bound), and a frame free beside
+ * each full koibl_mpmc.
  * ---------------------------------------------------------------- */
 #define KOIBL__CTX(n) __attribute__((noinline, section(".text.koibl_hot.0" #n)))   // the contexts' hot code: first, then the stages (koibl-tile.ld)
 #define KOIBL__CTX_MQ(n) __attribute__((noinline, section(".text.koibl_mq." #n)))   // their koibl_mpmc ports: after the stages
@@ -3253,16 +3437,15 @@ static KOIBL__COLD void ctx_all_done(void) {
     for (uint32_t t = 0; t < (uint32_t)(bsg_tiles_X * bsg_tiles_Y); t++) lane_kick(lane_peer(t, KOIBL__BELL), 1);
 }
 
-// koibl_mpmc ports of a stage in a context: x->wk is the queue's wk_b.
-static __attribute__((noinline, section(".text.koibl_mq.3"))) void ctx_mq_park(koibl_io *o, int k) {
+// koibl_mpmc ports of a stage in a context: x->batch is from the queue's wk_b.
+static KOIBL__SMALL(9) void ctx_mq_park(koibl_io *o, int k) {
     koibl_mpmc_out *x = &o->out[k].mpmc;
-    o->held |= 1 << k;
-    round_join(x->q, x->wk & 0xffffu, x->h.buf, x->h.count, KOIBL__HOME_WAY | o->bell << 16);
+    const int r = mq_park(x, x->word, (int)x->batch, o->held >> k & 1);
+    o->held = (o->held & ~(1 << k)) | (r & 1) << k | (r >> 1) << (4 + k);
 }
 static KOIBL__CTX_MQ(2) void ctx_mq_commit(koibl_io *o, int k) {
     koibl_mpmc_out *x = &o->out[k].mpmc;
-    if (!x->h.count) return;
-    if (!mq_commit(x->q, x->h.buf, x->h.count, x->cap, (int)(x->wk >> 16 & 255u))) ctx_mq_park(o, k);
+    if ((o->held >> k & 1) || (x->h.count && !mq_commit(x->q, x->h.buf, x->h.count, x->cap, (int)x->batch))) ctx_mq_park(o, k);
     x->h.count = 0;
 }
 
@@ -3308,22 +3491,22 @@ static void KOIBL__CTX(3) ctx_flush(koibl_io *o) {
     for (int k = 0; k < o->n_out; k++) ctx_commit(o, k);
     if (o->held >> 16) { round_leave(o, o->held >> 16); o->held &= 0xffff; }
 }
-// It waits until what it left beside full queues is in them.
+// It waits until a frame is free beside each full queue.
 static __attribute__((noinline, section(".text.koibl_mq.5"))) void ctx_room_mq(koibl_io *o) {
     if (o->held >> 16) { round_leave(o, o->held >> 16); o->held &= 0xffff; }
     for (int k = 0; k < o->n_out; k++)
-        if (o->held >> k & 1)
+        if (o->held >> (4 + k) & 1)
             for (;;) {
                 bell_take(o);                    // before the test: a later bell ends the wait
-                if (!parked(o->out[k].mpmc.q, o->out[k].mpmc.wk & 0xffffu)) break;
+                if (!no_frame(o->out[k].mpmc.word)) break;
                 ctx_wait(o, 1u << KOIBL__BELL);
             }
-    o->held = 0;
+    o->held &= ~0xf0;
 }
-// After a wait: every open lane has its bound free, and nothing waits beside a koibl_mpmc.
+// After a wait: every open lane has its bound free, and every koibl_mpmc room for a step's items in it or beside it.
 static void KOIBL__CTX(3b) ctx_room(koibl_io *o) {
     if (o->omask) ctx_wait(o, o->omask << 8);
-    if (o->held & 0xffff) ctx_room_mq(o);
+    if (o->held & 0xf0) ctx_room_mq(o);
 }
 
 // A lane input's next producer with items: x->left becomes how many it has
@@ -3432,7 +3615,7 @@ int KOIBL__CTX(1) koibl__pop_wait(koibl_io *o, int i, int *out, int max) {
         ctx_wait(o, o->in[i].lane.live | o->omask << 8);
         n = koibl__try_pop(o, i, out, max);
     } while (!n && o->in[i].lane.live);
-    if (o->held & 0xffff) ctx_room(o);
+    if (o->held & 0xf0) ctx_room(o);
     return n;
 }
 int KOIBL__CTX_MQ(8) koibl_pop_any(koibl_io *o, int *in, int *out, int max) {
@@ -3476,14 +3659,16 @@ int KOIBL__CTX(5) koibl_pop_n(koibl_io *iop, int i, int *out, int n) {
 void KOIBL__CTX(4) koibl__emit_wait(koibl_io *o, int k, int n) {
     if (!o->ctx) { koibl__wk_emit_wait(o, k, n); return; }
     if (n > o->out[k].h.bound) bsg_fail();        // closed, or a record bigger than the bound
+    mq_more = 1;
     ctx_commit(o, k);
+    mq_more = 0;
 #ifdef KOIBL_DEBUG_HANDLES
     o->gen++;
 #endif
     if (KOIBL_OUT_KIND(o->kinds, k) == KOIBL_KIND_LANE) {
         const int l = o->out[k].lane.ln;
         if ((int)((o->ctx > 0 ? lane_count(l) : ctx_lane(o, l)) & 0xffffu) >= o->out[k].h.bound) return;
-    } else if (!(o->held >> k & 1)) return;
+    } else if (!(o->held >> (4 + k) & 1)) return;
     ctx_flush(o);
     ctx_room(o);
 }
@@ -3515,7 +3700,7 @@ static KOIBL__COLD void ctx_close_out(koibl_io *o, int k) {
 #endif
         lane_kick(o->out[k].lane.peer, KOIBL__LANE_CLOSE);
         o->omask &= ~(1u << o->out[k].lane.ln);
-    } else if (o->held >> k & 1) round_shut(q, o->out[k].mpmc.wk & 0xffffu);
+    } else if (o->held >> k & 1) round_shut(q, o->out[k].mpmc.word);
     else mq_shut(q);
     o->out[k].h.bound = 0;
 }
@@ -3623,7 +3808,8 @@ KOIBL__COLD void koibl__ctx_build(koibl_rt_graph *g, const koibl_ctx_home *homes
             if (lanes >> (8 + k) & 1u) continue;
             x->q = s->img.out[k];
             x->cap = x->q->cap;
-            x->wk = (x->q->wk_b & 0xff0000u) | s->img.ord[k];
+            x->batch = x->q->wk_b >> 16 & 255u;
+            x->word = s->img.word[k];
         }
         for (int l = 0; l < (int)h->n_lanes; l++) {
             const koibl_ctx_lane *a = &h->lane[l];
@@ -4138,7 +4324,13 @@ void KOIBL__HOT(10) koibl__emit_wait(koibl_io *iop, int o, int n) {
 #else
     if (!iop->coro || n > iop->out[o].h.bound) bsg_fail();   // past a step's bound, or a record bigger than it
 #endif
+#ifdef KOIBL_HWCTX
+    mq_more = 1;
+#endif
     koibl__commit(o);
+#ifdef KOIBL_HWCTX
+    mq_more = 0;
+#endif
     iop->emitted += iop->out[o].h.count;
     iop->out[o].h.count = 0;
     gen_bump();                                  // o's buffer starts over: spans are stale
@@ -4171,7 +4363,7 @@ KOIBL__COLD void koibl_close(koibl_io *iop, int o) {
     koibl_fence();                               // the commit lands before the close
     if (KOIBL__SPSC(KOIBL_OUT_KIND(iop->kinds, o))) spsc_close(l->out[o], KOIBL_OUT_KIND(iop->kinds, o));
 #ifdef KOIBL_HWCTX
-    else if (wk_parked >> o & 1) round_shut(l->out[o], l->s->img.ord[o]);
+    else if (wk_parked >> o & 1) round_shut(l->out[o], l->s->img.word[o]);
 #endif
     else {
         koibl_amoadd(&iop->out[o].mpmc.q->open, -1);
@@ -4468,6 +4660,8 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
 #ifdef KOIBL_HWCTX
             m->bell_c[0] = m->bell_c[1] = 0;
             m->need = m->gate = m->popping = m->turns = m->n_prod = 0;
+            m->park = (int *)(uintptr_t)&round_of(m)[KOIBL__ROUND_WORDS(dq[q].producers)];
+            m->next = 0;                                  // here: how much of it has an owner
             m->turn = -1;
             for (uint32_t w = 0; w < (dq[q].producers + 31u) / 32u; w++) round_of(m)[w] = 0;
 #endif
@@ -4524,14 +4718,19 @@ static int setup(koibl_desc *d, koibl_step_fn const *kinds, int n_kinds) {
             if (!(e->init & 1u) || KOIBL_DESC_KIND(e->init)) continue;
             koibl_mpmc *m = (koibl_mpmc *)e->eva;
             const uint32_t j = (uint32_t)m->n_prod++;
-            if (j >= e->producers || ds->bound[k] > 255u) return KOIBL_ERR_KIND;
+            if (j >= e->producers || ds->bound[k] > 254u || i > 0xfffu) return KOIBL_ERR_KIND;
             volatile uint32_t *const who = round_of(m) + (e->producers + 31u) / 32u;
-            who[j] = 0;
-            m->park = (int *)(uintptr_t)(who + e->producers);
-            rs[i].img.ord[k] = (uint16_t)j;
+            who[2u * j] = rs[i].home ? KOIBL__HOME_WAY | (rs[i].home & 255u) << 16 : i << 16;
+            const uint32_t steps = koibl__wait_steps(e->init >> 12 & 15u, e->cap, ds->bound[k]), size = ds->bound[k] + 1u;
+            if ((uint32_t)m->next + steps * size > 0xfffffu) return KOIBL_ERR_KIND;
+            who[2u * j + 1u] = KOIBL__AREA(m->next, size, steps);
+            m->next += (int)(steps * size);
+            rs[i].img.word[k] = who + 2u * j;
             if (j) m->wk_b |= 1u << 24;
         }
     }
+    for (uint32_t q = 0; q < d->n_queues; q++)          // the round's words are laid out for so many
+        if ((dq[q].init & 1u) && !KOIBL_DESC_KIND(dq[q].init)) ((koibl_mpmc *)dq[q].eva)->n_prod = (int)dq[q].producers;
 #endif
     // Each stage's ports: their queues' largest producer bound and batch
     // (the wake-ups' thresholds), and the polled and batched masks.
@@ -4722,6 +4921,7 @@ struct koibl_queue {
     uint32_t cpu_hwm;            // the CPU runtime's high-water mark
     uint32_t spsc_eva;           // a host queue its one stage uses directly: the tiles' koibl_spsc
                                  // on its ring (koibl__dev_setup); 0: an mpmc
+    int wait_steps;              // koibl_queue_wait_steps
 };
 
 struct koibl_stage {
@@ -4945,6 +5145,11 @@ void koibl_produce(koibl_stage *s, koibl_queue *q, int bound) {
 }
 
 void koibl_batch(koibl_stage *s, int n) { s->batch = n; }
+
+void koibl_queue_wait_steps(koibl_queue *q, int n) {
+    if (n < 0 || n > (int)KOIBL__WAIT_STEPS_MAX) { koibl__fail(q->g, "koibl_queue_wait_steps: 0 to 15"); return; }
+    q->wait_steps = n;
+}
 
 // The host stage (milestone7.md 4.1): outside stages[], so no runtime
 // schedules it and the cycle check never sees it.
@@ -8123,7 +8328,7 @@ static koibl_run_stats run_fail(koibl_graph *g, const char *msg) {
 // own koibl_spsc (eva, eva2); cap is the ring's size. cell2 is -1 for mpmc.
 // role (KOIBL_BRIDGE_SPILL): 1 a ring that spills (link: its overflow),
 // 2 the drain's port into it (link: the ring), 3 the overflow's drain side.
-typedef struct { uint32_t eva, cap, producers; int cell; uint32_t eva2; int cell2; uint32_t ring; int role, link; } vqueue;
+typedef struct { uint32_t eva, cap, producers; int cell; uint32_t eva2; int cell2; uint32_t ring; int role, link; uint32_t want; } vqueue;
 typedef struct { koibl_desc_stage d; uint32_t state_bytes; const void *init; koibl_stage *src; } vstage;
 
 // Each run starts the run heaps over (the rings koibl_start adds first, then the layout).
@@ -8595,13 +8800,15 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
         if (vq[q].role == 3) continue;          // with its ring (role 1, before it)
         if (vq[q].cell2 < 0) { 
 #ifdef KOIBL_HWCTX
-            uint32_t most = 0;                  // its producers' largest bound
+            const int want = q < g->n_queues && g->queues[q]->wait_steps ? g->queues[q]->wait_steps : opts.wait_steps;
+            vq[q].want = want < 0 ? 0u : want > (int)KOIBL__WAIT_STEPS_MAX ? KOIBL__WAIT_STEPS_MAX : (uint32_t)want;
+            uint32_t words = KOIBL__ROUND_WORDS(vq[q].producers);   // and each producer's frames
             for (int i = 0; i < nvs[vq[q].cell]; i++) {
                 const koibl_desc_stage *d = &vs[vq[q].cell][i].d;
                 for (uint32_t k = 0; k < d->n_out; k++)
-                    if (d->out[k] == (uint32_t)q && d->bound[k] > most) most = d->bound[k];
+                    if (d->out[k] == (uint32_t)q) words += koibl__wait_steps(vq[q].want, vq[q].cap, d->bound[k]) * (d->bound[k] + 1u);
             }
-            vq[q].eva = run_alloc(vq[q].cell, koibl_mpmc_bytes_rv32(vq[q].cap) + KOIBL__ROUND_BYTES(vq[q].producers, most), 128); continue;
+            vq[q].eva = run_alloc(vq[q].cell, koibl_mpmc_bytes_rv32(vq[q].cap) + 4u * words, 128); continue;
 #else
             vq[q].eva = run_alloc(vq[q].cell, koibl_mpmc_bytes_rv32(vq[q].cap), 128); continue;
 #endif
@@ -8658,6 +8865,9 @@ static koibl_run_stats hb_layout(koibl_graph *g, koibl_run_opts opts) {
                                                vq[q].cap, 1, (vq[q].role == 1 && c == vq[q].cell ? KOIBL_DESC_SPILL : KOIBL_DESC_SPSC) << 8 };
             else
                 dq[q] = (koibl_desc_queue){ vq[q].eva, vq[q].cap, vq[q].producers, (uint32_t)(vq[q].cell == c) };
+#ifdef KOIBL_HWCTX
+            if (vq[q].cell2 < 0 && !vq[q].role) dq[q].init |= vq[q].want << 12;
+#endif
 #ifdef KOIBL_SPMC
             // one producer instance, in this cell: its output writes in place (4.12);
             // -DKOIBL_SPMC_AUTO=0 keeps every such queue mpmc (the macro's code alone)
@@ -9026,6 +9236,7 @@ void koibl_options_init(koibl_options *o) {
     if (o->is_initialized) return;
     o->is_initialized = 1;
     if (!o->run.stack_heap) o->run.stack_heap = KOIBL_STACK_HEAP_DEFAULT;
+    if (!o->run.wait_steps) { const char *e = getenv("KOIBL_WAIT_STEPS"); if (e) o->run.wait_steps = atoi(e); }
 }
 
 const char *koibl_backend_name(koibl_backend b) {
@@ -9129,6 +9340,7 @@ static koibl_run_opts koibl__run_defaults(koibl_api *api, koibl_run_opts o) {
     if (!o.workers) o.workers = api->options.run.workers;
     if (!o.bulk) o.bulk = api->options.run.bulk;
     if (!o.stack_heap) o.stack_heap = api->options.run.stack_heap;
+    if (!o.wait_steps) o.wait_steps = api->options.run.wait_steps;
     return o;
 }
 int koibl_cells(void) { return koibl_get_api()->ops->cells(); }

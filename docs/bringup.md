@@ -1972,7 +1972,7 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 
 - **New bitstream,** still firmware `manycore2ctx`: a thief can give a context back with a new wait. 86,991 LUTs (74.3%), +6.5 ns of slack at 40 MHz. The unit test passes on the board (`rtl/koibl_ctx/board.sh run ctx`).
 - **The board set passes,** 15 of 15, at 0.75× vanilla (geometric mean). `tests/ctxsteal` is new.
-- **Host switches** (environment; `HB_ENV=` for hb-arm.sh): `KOIBL_HWCTX_MAP=1` prints the placement, `KOIBL_HWCTX_NONE=1` leaves all stages to the workers, `KOIBL_HWCTX_NOSTEAL=1` turns stealing off, `KOIBL_HWCTX_DUMP=SECONDS` prints every context of a run that hangs.
+- **Host switches** (environment; `HB_ENV=` for hb-arm.sh): `KOIBL_HWCTX_MAP=1` prints the placement, `KOIBL_HWCTX_NONE=1` leaves all stages to the workers, `KOIBL_HWCTX_NOSTEAL=1` turns stealing off, `KOIBL_HWCTX_DUMP=SECONDS` prints every context of a run that hangs, `KOIBL_WAIT_STEPS=1..15` sets how many steps a producer may have waiting beside a full queue (milestone16.md 4.5).
 - **Run it more than once.** Stealing depends on timing, and two of its problems showed in only some runs (g1 across cells: 78 or 128 cycles an item). One run a program is not enough here.
 
 #### B48. Turns in a full DRAM queue, and records split at a bridge (M16 step 4, 2026-12-31)
@@ -1993,3 +1993,16 @@ Millions of cycles at 40 MHz. "Best" includes the queues' memory:
 - **The tiles' worker had it too,** vanilla and the workers of `-DKOIBL_HWCTX`. `tests/wordwait` (pairs of stages that wait on each other's word, then yield) hung in all 5 runs that got going on the KV260, with 3 workers. Bridges and host queues on the tiles were safe: they are polled all the time.
 - **Fix:** whoever ends a stage's wait on a word also sets its ready bit (`wait_bit`, and `worker_ready` on the CPU). That path is cold, so a normal step costs nothing more.
 - **Widening the gap is a good test:** with a sleep between reading the bits and the claim, hostq-small failed in 26 of 30 runs, and in none with the fix. At normal timing: 0 of 800, against 4 of 300.
+
+#### B50. A producer that closes a full queue never wakes (2026-12-31)
+
+With `-DKOIBL_HWCTX`, a stage whose items waited beside a full koibl_mpmc could call `koibl_close` on that output and go on with another one. Then it could sleep for good.
+
+- **Cause:** whoever moved its last items into the queue looked at one flag: closed, so close the queue, otherwise wake the producer. A producer that had closed the output and still waited for the move got the close and no wake-up.
+- **Fix:** two flags. `KOIBL__WAITS` says that the stage waits, `KOIBL__SHUT` that it closed the queue, and the mover acts on both.
+- **Test:** the graph `shut` in `tests/ctxturns`. The version before (67827d2) hung in 2 of 6 runs, with one step's room for everyone. This one passed all.
+
+Two things this work showed about the cost of code that runs when a queue is full:
+
+- **A stage's stack is in DRAM.** One more call level, or a register more to save, costs at least 100 cycles. One flat function was faster than three small ones.
+- **That code is rarely in the I-cache,** so its size counts more than its instructions: about 35–40 cycles for every 16 bytes that run. `-Os` beat `-O2` there.
