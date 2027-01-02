@@ -18,7 +18,7 @@ scripts/zp-patches.sh revert         # before committing
 | Path | What |
 |---|---|
 | `zynq-parrot/` | Upstream ZynqParrot as a git submodule. **Never edited in place.** |
-| `patches/<submodule-path>/NNNN-*.patch` | Our patches to upstream; `scripts/zp-patches.sh apply/revert/status` |
+| `patches/<submodule-path>/NNNN-*.patch` | Our patches to upstream; `scripts/zp-patches.sh apply/revert/status`. `.gitmodules` has `ignore = dirty`, so `git status` hides them; `git status --ignore-submodules=none` shows them |
 | `scripts/` | `build-host-tools.sh`, `env.sh`, `hb-sim.sh`, `zp-patches.sh`, `hb-fpga.sh` (bitstream), `hb-board.sh` (KV260 package/install/load/run) |
 | `board/kv260/` | PYNQ-free `bsg_zynq_pl.h`, on-board Makefile, overlay `.dts`, probe tools |
 | `sim/debug/` | Debug-only SV (e.g. a `bind`-based BP trap monitor) |
