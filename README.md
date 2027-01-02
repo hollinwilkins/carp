@@ -10,7 +10,7 @@ Graphs are composed of stages and specialized queues for joining, sorting, and l
 
 ## Getting Started
 
-A koi-blade program is both host and device code in a C source file, similar to how CUDA works. `koibl.h` provides both the API definitions and implemention in a single file. `koiblcc` compiles host and device code. A CPU runtime is available for quickly testing programs, this is especially useful because the HammerBlade manycore exists only in a lab. The `--cpu` flag for `koiblcc` compiles device stages for use on the CPU runtime.
+A koi-blade program is both host and device code in a single C source file, similar to how CUDA works. `koibl.h` provides both the API definitions and implemention in a single file. `koiblcc` compiles host and device code. A CPU runtime is available for quickly testing programs, this is especially useful because the HammerBlade manycore exists only in a lab. The `--cpu` flag for `koiblcc` compiles device stages for use on the CPU runtime.
 
 ### Requirements
 
@@ -28,53 +28,90 @@ typedef struct ex_scale {
     int factor;
 } ex_scale;
 
-// A stage: pop from input 0, emit on output 0, until the input ends.
+/**
 
-// __stage__ defines code that runs on the device
-//  it is not compiled for the host unless `--cpu` is passed to `koiblcc`.
-__stage__ void scale(ex_scale *st, koibl_io *io) {
+__stage__ defines code that runs on the device.
+it is not compiled for the host unless `--cpu` is passed to `koiblcc`.
+ 
+ Arguments:
+    args - host-provided arguments to the materialized stage
+    io - input/output ports to queues
+
+ **/
+__stage__ void scale(ex_scale * args, koibl_io * io) {
     int v;
+
+    // - pops values from input 0
+    // - yields when queue is empty
+    // - resumes when queue is available
     while (koibl_pop(io, 0, &v, 1) == 1)
     {
-        koibl_emit(io, 0, v * st->factor);
+        // - emits values to output 0
+        // - yields when buffer is full
+        // - resumes when buffer has space
+        koibl_emit(io, 0, v * args->factor);
     }
 }
 
 int main(void) {
-    koibl_graph *g = koibl_graph_new();
-    koibl_queue *in = koibl_queue_new(g, 64), *out = koibl_queue_new(g, 64);
+    // create a graph
+    koibl_graph * g = koibl_graph_new();
 
-    koibl_stage *host = koibl_host_stage(g);     // the host is a stage too
+    // create a queue for input numbers
+    koibl_queue * in = koibl_queue_new(g, 64), *out = koibl_queue_new(g, 64);
+
+    // create a special host stage,
+    // which can stream data in/out of a materialized graph
+    koibl_stage * host = koibl_host_stage(g);
+
+    // attach the host stage to write to the in queue at output port 0
     koibl_produce(host, in, 16);
+
+    // attach the host stage to read from the out queue at input port 0
     koibl_consume(host, out);
 
-    koibl_stage *s = koibl_stage_new(g, scale, &(scale_t){ 2 }, sizeof(scale_t));
-    koibl_consume(s, in);
-    koibl_produce(s, out, 16);
+    // create a scale stage instance
+    koibl_stage * scale = koibl_stage_new(g, scale, &(scale_t){ 2 }, sizeof(scale_t));
 
+    // attach the scale stage to read from the in queue at input port 0
+    koibl_consume(scale, in);
+
+    // attach the scale stage to write to the out queue at output port 0
+    koibl_produce(scale, out, 16);
+
+    // materialize the graph, either on the CPU or HammerBlade device depending on configuration
     koibl_io *io = koibl_start(g, (koibl_run_opts){ .workers = 2 });
-    for (int i = 1; i <= 5; i++) koibl_emit(io, 0, i);
-    koibl_close(io, 0);                          // end of the input stream
+
+    // emit 5 integers to output port 0 (the in queue)
+    for (int i = 1; i <= 5; i++)
+    {
+        koibl_emit(io, 0, i);
+    }
+
+    // close output stream at port 0 on the host stage
+    koibl_close(io, 0);
 
     int v;
-    while (koibl_pop(io, 0, &v, 1) == 1) printf("%d\n", v);
+
+    // read scaled values from input port 0 (the out queue)
+    while (koibl_pop(io, 0, &v, 1) == 1)
+    {
+        printf("%d\n", v);
+    }
+
+    // closes host stage output ports and waits for graph to complete execution
     koibl_wait(io);
+
     return 0;
 }
 ```
 
-- **Stages** are plain loops. `koibl_pop` waits for input and returns 0 once the input has ended. `koibl_emit` waits for room. Underneath, each stage is a coroutine, so a stage that waits gives its worker to another stage.
-- **Queues** are bounded, with a capacity fixed when they are made. `koibl_consume` and `koibl_produce` connect a stage to them. Inputs and outputs are numbered in the order you connect them.
-- **An output's bound** (16 here) is the size of the stage's buffer for it: the most it emits before those items are committed to the queue.
-- **The struct** passed to `koibl_stage_new` is copied to the device for the stage. Here it carries the factor. A stage can also write results into it, which the host reads back with `koibl_state_read`.
-- **The host** is a stage of the graph. `koibl_start` launches the graph and returns the host's `koibl_io`, and the host then uses `koibl_emit`, `koibl_pop` and `koibl_close` as any stage does. `koibl_wait` waits for the graph to finish.
-
 ### Build and run on the CPU
 
-The CPU runtime runs on any host with threads (tested on x86-64 and aarch64 Linux). `--cpu` builds for the machine you're on:
+The CPU runtime runs on any host with threads (tested on x86-64 and aarch64 Linux). `--cpu` builds for the machine you're on.
 
 ```sh
-koibl/driver/koiblcc double.c --cpu      # writes build/koibl/double/
+koibl/driver/koiblcc double.c --cpu
 build/koibl/double/double.cpu
 ```
 
@@ -92,15 +129,9 @@ cc -Ikoibl gen/double.koibl.host.c koibl/koibl.c -lm -pthread
 For [clangd](https://clangd.llvm.org/) (the VS Code clangd extension, for example):
 
 ```sh
-cmake -S . -B build/cmake                # writes build/cmake/compile_commands.json
+cmake -S . -B build/cmake
 cp .clangd.template .clangd
 ```
-
-## Examples
-
-### Prefix Sum
-
-### Prefix Sum on Out-of-Order Data
 
 ## Background
 
@@ -124,11 +155,11 @@ All of these solutions make programming certain tasks on the GPU easier and more
 
 ### Data-dependent workloads
 
-Produce variable-size data between processing stages, this is sometimes known as data amplification. Curve flattening in vector graphics, geometry tesselation, and ray tracing all have this problem. Because there is no way to reallocate existing buffers or allocate new buffers on the GPU, this requires conservative buffer allocations on the host for worst case scenarios. It also means developers must choose how to handle failures, either by reading back failures from the GPU and rerendering or rendering partial, incorrect results.
+Produce variable-size data between processing stages, this is sometimes known as data amplification. Routing in mixture-of-experts models, curve flattening in vector graphics, geometry tesselation, ray tracing, and miriad other algorithms all have this property. Because there is no way to reallocate existing buffers or allocate new buffers on the GPU, this requires conservative buffer allocations on the host for worst case scenarios. It also means developers must choose how to handle failures, either by reading back failures from the GPU and rerunning a pipeline or computing partial, incorrect results.
 
 ### Order-dependent workloads
 
-Require advanced sorting algorithms with specific hardware requirements and sometimes tens of thousands of lines of code. If two arrays of data need to join together, both arrays must have all of their data available before joining any items.
+Require advanced sorting algorithms with specific hardware requirements and sometimes tens of thousands of lines of code for what is normally a simple operation on CPU. If two arrays of data need to join together, both arrays must have all of their data available before joining any items.
 
 ### Streaming Graphs
 
