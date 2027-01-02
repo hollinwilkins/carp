@@ -266,6 +266,10 @@ if ! KOIBL_CORO_DMEM="$CORO_DMEM" python3 "$REPO/koibl/driver/koibl-stack.py" "$
         > "$OUT/stack.txt"; then
     echo "koiblcc: warning: the tile's stack may overflow:" >&2; cat "$OUT/stack.txt" >&2
 fi
+if ! python3 "$REPO/koibl/driver/koibl-stack-check.py" "$HB_BIN/riscv32-unknown-elf-dramfs-objdump" "$TILE/$ELF" > "$TILE/depth.txt"; then
+    echo "koiblcc: warning: koibl's own frames may overflow a stack:" >&2; cat "$TILE/depth.txt" >&2
+fi
+cat "$TILE/depth.txt" >> "$OUT/stack.txt"
 [[ "${KOIBLCC_VERBOSE:-0}" == 1 ]] && cat "$OUT/stack.txt" >&2
 
 # 3. Unless --no-cpu, the same host code for this host: koibl_run is the CPU runtime

@@ -26,7 +26,11 @@ import glob, os, re, sys
 graph, tiledir, objdump = sys.argv[1:4]
 stacks_c = sys.argv[4] if len(sys.argv) > 4 else None
 CORO_DMEM = int(os.environ.get("KOIBL_CORO_DMEM", "0").rstrip("uU"), 0)   # koibl.h's KOIBL_CORO_DMEM
-MARGIN = 384   # koibl__coro_switch's frame, coro_start, koibl__pop_wait
+# koibl's own frames under a stage: a wait that commits, parks and hands out
+# turns (-DKOIBL_HWCTX), or koibl__coro_switch's. koiblcc checks the linked
+# program against it (koibl-stack-check.py).
+MARGIN = 384
+MARGIN_HWCTX = 640
 SWITCH_FRAME = 112
 su = {}
 for f in glob.glob(tiledir + "/*.su"):
@@ -35,6 +39,7 @@ for f in glob.glob(tiledir + "/*.su"):
         if m:
             name = m.group(1).split(".")[0]
             su[name] = max(su.get(name, 0), int(m.group(2)))
+if "koibl__ctx_build" in su: MARGIN = MARGIN_HWCTX
 stages, calls = [], {}
 for line in open(graph):
     p = line.split()

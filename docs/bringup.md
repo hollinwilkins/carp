@@ -2022,3 +2022,21 @@ While the bound was being removed (milestone16.md 4.5), ctxmix at w=4 became 30%
 - **Cause:** the contexts' hot code had grown by about 1 KB. The linker puts the stages right after it, so one of the test's busiest stages moved onto the same sets of the 4 KB I-cache as `koibl__try_pop` and `ctx_mq_pop`, which it calls for every item.
 - **How to see it:** compare `nm -S` of the two builds, address modulo 4,096, for the functions that call each other in a loop. Do that before changing a design because of one program's number.
 - **Fix:** the group marks and the lanes' window moved into functions of their own, which made the hot code small again.
+
+#### B53. A stage's stack was too small (2027-01-01)
+
+With the new bridges, `tests/hostq` with `-DKOIBL_HWCTX` hung in every run. From the host it looked as if the run had never started: the queues' headers were back in the state that setup leaves.
+
+- **Cause:** `koiblcc` gives a stage its own depth plus a margin for koibl's code under it. The margin was 384 bytes. A wait that commits, parks items and hands out another producer's turn takes 496. So one stage wrote over the saved registers of the next one, which then jumped to a wrong address.
+- **It was there before.** The version before the bridges (373748c) could already need 464 bytes. No test hit it.
+- **Fix:** the margin is 640 bytes with `-DKOIBL_HWCTX` (vanilla needs 240 of its 384). `koiblcc` now measures the real depth in every linked program (`koibl-stack-check.py`) and warns if it is over the margin. It checks the worker's stack too: 512 of 576 bytes.
+- **`KOIBL_HWCTX_DUMP=SECONDS`** also prints the headers of the queues in DRAM now. That is what showed the restart.
+
+#### B54. Producers that keep each other out for good (2027-01-01)
+
+`tests/bridge` on vanilla tiles hung about once in 30–150 runs of one case: queues of 4 items, groups of 3, three workers, and producers with several outputs. It hangs without a bridge too, and in the version before (373748c).
+
+- **What a dump of a hung run showed:** every queue empty, three producers ready to run, and the queues' free slots moving between 2 and 4 all the time.
+- **Cause:** a step reserved one slot on every output before it ran. Three producers at once took one slot each in every queue, so none of them found the 3 it needed in one queue. Each gave up, gave its slots back and tried again.
+- **Fix:** no reservation before a step (milestone16.md 4.9). A stage takes room when it emits, on that output only, and holds none while it waits.
+- **`koibl_emit_n` needs room for the whole group at once,** so anything that holds slots while it waits for more can do this. A retry that gives up everything first was tried as well, but not holding anything in the first place is simpler.

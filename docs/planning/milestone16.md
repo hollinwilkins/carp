@@ -1,12 +1,12 @@
 # Milestone 16: koibl on hardware contexts
 
-Status: **steps 1–5 done** (2027-01-01), all passing on the KV260: stages in contexts and queues on lanes, placement on the host with lanes across cells, work stealing for koibl's stages, turns in a full DRAM queue (section 4), and outputs without a bound (4.5). Everything below is *from Claude* unless marked otherwise.
+Status: **steps 1–6 done** (2027-01-01), all passing on the KV260: stages in contexts and queues on lanes, placement on the host with lanes across cells, work stealing for koibl's stages, turns in a full DRAM queue (section 4), outputs without a bound (4.5), and bridges without fixed sizes (4.8). Everything below is *from Claude* unless marked otherwise.
 
 ## 1. What this is
 
 *From user*: "I want two versions of koibl.h - 1 that works with vanilla hammerblade, 1 that works with our version of it with the scheduler and queue work", "Put everything behind koibl.h, the new version under a macro guard", and "I want to use your design as the basis for development going forward".
 
-`-DKOIBL_HWCTX` selects the version for our tiles (design D: [R19](../research/r19-one-cycle-scheduling.md), `rtl/koibl_ctx`). Programs don't change. Without the macro, the tile code is byte for byte what it was before (checked on 8 programs), except for one bug fix that both versions needed (section 4.4). Step 5 then changed both versions on purpose: `koibl_produce` has no bound any more (4.5). `scripts/hb-arm.sh` loads `manycore2ctx` for such a program and refuses any other firmware. Nothing from M15's unit is used (*from user*: "If you don't need anything from that design, don't incorporate it").
+`-DKOIBL_HWCTX` selects the version for our tiles (design D: [R19](../research/r19-one-cycle-scheduling.md), `rtl/koibl_ctx`). Programs don't change. Without the macro, the tile code is byte for byte what it was before (checked on 8 programs), except for one bug fix that both versions needed (section 4.4). Step 5 then changed both versions on purpose: `koibl_produce` has no bound any more (4.5). So did the bridges (4.8) and vanilla's room for emits (4.9). `scripts/hb-arm.sh` loads `manycore2ctx` for such a program and refuses any other firmware. Nothing from M15's unit is used (*from user*: "If you don't need anything from that design, don't incorporate it").
 
 ## 2. Design
 
@@ -117,12 +117,12 @@ A record from `koibl_emit_n` could be split between cells. ctxmix `SPREAD=2` at 
 
 | | `-DKOIBL_HWCTX` | Vanilla tiles, CPU backend |
 |---|---|---|
-| Room before a step | none | reserved as before, koibl picks how much |
+| Room before a step | none | none either, since the change in section 4.9 |
 | The most one commit holds | the output's part of the buffer (128 words ÷ outputs), or the capacity if that is less | the same, but at most a quarter of the capacity |
 | The largest `koibl_emit_n` | the output's part of the buffer, and the capacity | the same |
 
 - **On a lane** the producer writes straight into its ring in the consumer's tile, as far as there is room, and sleeps when the next group doesn't fit. Each producer's ring has 16 items at least, or the queue's capacity if that is less. That is the limit for a group there.
-- **To another cell or the host** a group has 64 items at most.
+- **To the host** a group has 64 items at most. To another cell: section 4.8.
 
 **How much may wait beside a full queue** is a number of items, at most 511 a producer:
 
@@ -172,6 +172,72 @@ A stage whose items still waited beside a full queue could close that output, go
 - **ctxturns** has a new graph, `group`: groups of 2–16 items mixed with single ones, on DRAM queues and lanes. It passes with the default, 1, 130, 260, 400 and 511 waiting items, with groups of 1, 2 and 6, and without stealing or contexts. `-DKOIBL__TEST_STRICT` hangs it, as it must.
 - **ctxmix, ctxsteal, wordwait, order, hostq, hostq_idle, pcat, pscan, spmc** pass, ctxmix (`SPREAD=2`) with 13 runs in a row, and the CPU backend's whole test set passes.
 - **A bug found on the way:** `koibl_yield_on` could spin for good in a context (bringup.md B51).
+
+### 4.8 Bridges between cells
+
+*From user* (relayed from a side thread): "I think these should work similarly to the other queues. Write as much as is possible at once, don't make the sizes fixed."
+
+With `-DKOIBL_HWCTX` most queues between cells run on lanes. A bridge (`q_p`, send, a ring, recv) is left for those with several consumers, too many producers, or a stage on the vanilla worker.
+
+| | Before | `-DKOIBL_HWCTX` | Vanilla |
+|---|---|---|---|
+| What send writes at once | up to 64 items, once the ring has room for all 64 | what is there and fits in the ring | all that is there, once the ring has room for it |
+| The largest frame | 64 items, fewer if the rings are small | the ring, and the 128-word buffer | the same, rounded down to a power of two |
+| What stays together across the ring | a whole frame | each `koibl_emit_n` group | a whole frame |
+| `q_p`'s capacity | the frame's | the queue's own | the frame's |
+| Least capacity of a queue between cells | 64 | none | none |
+| The largest group | 64 | the ring: 115 items with two rings in a tile, 67 with three | 64 with two or three rings |
+
+- **How the groups' marks travel:** an item that belongs with the one before it has another sequence number in its `q_p` slot (ticket + 2 instead of + 1). In the ring, a frame has one bit an item behind its items. Nothing is marked when the ring alone feeds the queue, since nobody can come between.
+- **recv** leaves what doesn't fit on the ring if it is the queue's only producer. If others share the queue, its items wait beside it for their turn, as any producer's do. Leaving them on the ring there too was 1% slower.
+- **Vanilla's tiles don't know the groups,** only commits, and finding the end of a commit would have cost every commit of every program something. So vanilla waits for room for all of them.
+- **A group larger than the ring** stops the run (`bsg_fail` in send) instead of hanging.
+
+**Results,** cycles ÷ the version before (373748c). `tests/bridge` is new: 9 producers, 3 queues, groups of 1 to `most` items, with 1, 5 or all 9 producers in the other cell.
+
+| `tests/bridge` | `-DKOIBL_HWCTX` | Vanilla |
+|---|---|---|
+| capacity 256, groups up to 40, all producers across | 0.65–0.68 | 0.60–0.68 |
+| the same, 5 of 9 across | 0.77–0.86 | 0.70–0.81 |
+| capacity 64, groups up to 16 | 0.99–1.11 | 0.94–1.04 |
+| one producer across | 0.98–1.08 | 0.94–1.00 |
+
+- **Small queues pay for the marks:** with a capacity of 64, contexts are about 5% slower on average.
+- **A bug found on the way:** a stage's stack could overflow (bringup.md B53), in the version before too.
+- **g1 across cells** is the same: 91 cycles an item with contexts, 122 vanilla.
+- **Against vanilla, this test is 8% slower with contexts.** It has 12 stages that emit groups all the time and wait little, so the contexts bring nothing, and noting every group costs something.
+
+### 4.9 Vanilla reserves nothing before a step either
+
+*From user* (relayed from a side thread): "get it to just get rid of the automatic allocation."
+
+**The problem:** before each step a vanilla worker reserved room on *every* output of the stage, at least one slot each. Three producers with groups of 3 and queues of 4 items could then stop for good: each held one slot in every queue, and nobody ever found 3 free in one. `tests/bridge` hit it about once in 30–150 runs (bringup.md B54). The bug is older than this milestone.
+
+**The rule now,** on vanilla tiles, the CPU backend and `koibl_run_host`:
+
+- A step starts with no room. The first `koibl_emit` on an output takes some, on that output only.
+- If a group doesn't fit, the stage commits what it has, gives back the rest, and waits with nothing held.
+- It runs again when its whole group fits on that output. A full queue that it isn't emitting to doesn't hold it up any more.
+- Each queue remembers the sizes of the groups that had to wait, so whoever makes room knows when to wake a producer.
+- Step functions (the bridges, host queues) can't wait half way, so they still get their room first.
+
+What vanilla doesn't have is turns: who finds room first gets it.
+
+**Cost,** cycles ÷ the same version with the reservation, KV260:
+
+| Program | Ratio |
+|---|---|
+| kvg2 (7 configurations, one cell and two) | 0.99–1.02 |
+| g1 | 0.99 |
+| sharedq | 0.98 |
+| bridge (48 cases) | 0.98 |
+| yield (only waits, no queue) | 1.09 |
+| switch (only `koibl_yield`) | 1.23 |
+
+- **The first version was 3–5% slower** on g1 and sharedq. Every step now goes through `koibl__emit_wait`, which shared I-cache lines with the coroutine switch. It is smaller now and sits on lines that nothing else hot uses, and the worker lost 440 bytes, since step functions get their room out of line.
+- **switch and yield** are slower because of where the test's own stage lands in the I-cache. Moving code by 64–256 bytes moved `switch` between 1.07 and 1.55.
+
+**Checks:** the cases that hung ran about 2,000 times without a hang. Board sets: `logs/vanilla-v16.txt`, `logs/hwctx-v16.txt`. The contexts' tile code is the same but for one instruction and a part of setup.
 
 ## 5. Measurements
 

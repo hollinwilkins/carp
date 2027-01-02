@@ -31,6 +31,7 @@ SET=(
   "g1-spread|60|g1_koibl|-DG1_SPREAD=1 -DG1_PHASES=0x108|^(stream|bulk|BlackParrot)"
   "hostq-spread|60|hostq|-DHOSTQ_SPREAD=1|^hostq"
   "handles-spread|60|handles|-DHANDLES_SPREAD=1|(PASS|FAIL|cycles)"
+  "bridge|60|bridge||^bridge"
   "kvg-spread|60|kvg|${KVG[*]} -DKVG_SPREAD=1 -DKVG_CONFIGS=2|^(stream|bulk)"
   "kvg2-spread|60|kvg2|${KVG[*]} -DKVG_SPREAD=1 -DKVG_CONFIGS=2|^(stream|bulk)"
   "kvg2-order-spread|60|kvg2|${KVG[*]} -DKVG_SPREAD=1 -DKVG_CONFIGS=2 -DKVG2_ORDER=1|^(stream|bulk)"

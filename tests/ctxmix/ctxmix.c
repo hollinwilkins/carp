@@ -27,7 +27,7 @@
 #define LINES 6
 #endif
 #ifdef SPREAD
-#define CAP(n) ((n) < 64 ? 64 : (n))         // KOIBL_BRIDGE_MAX_BATCH: a queue may need a bridge
+#define CAP(n) ((n) < 64 ? 64 : (n))         // bridges needed this once; kept so that runs compare
 #else
 #define CAP(n) (n)
 #endif
