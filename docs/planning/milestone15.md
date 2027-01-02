@@ -112,7 +112,7 @@ This is design B, the pinned unit with its own ready bits, built before the user
   - `bsg_manycore_link_to_cache.sv` decodes only swap, or and add, both for the cache opcode (lines 310–320) and the return type (line 164). An `e_remote_amoand` packet would get a wrong opcode and a credit return.
   - `bsg_manycore_tile_vcache_array.sv` doesn't pass `vcache_amo_support_p` down, so the default at `bsg_manycore_tile_vcache.sv:53` has to change.
 
-  The patch is those two files: `patches/zynq-parrot/import/bsg_manycore/0001-vcache-amoand.patch`.
+  The patch is those two files: `patches/zynq-parrot/import/bsg_manycore/0001-vcache-amoand.patch` (now commit `a25a7e05` in the bsg_manycore fork).
 - **Q13, in cosim** (`tests/multicell/amoand`, `scripts/hb-multicell.sh run amoand pod_X1Y1_ruche_X4Y2_hbm_one_pseudo_channel`, about 30 s): the host sends the vcache `e_remote_amoor`, `_amoadd` and `_amoand` packets on DRAM words, as the unit will.
   - **Without the patch,** amoor and amoadd are right, and amoand stops the simulation: `bsg_manycore_link_to_cache.sv:350: [BSG_ERROR] Invalid packet op: 0111`. M14's hang was probably this as much as the core.
   - **With it,** amoand returns the old value and leaves old & data, including a claim lost on a clear bit (`logs/q13-amoand-*.txt`).

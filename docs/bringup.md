@@ -6,7 +6,6 @@ machine: 16 threads, 30 GB RAM, Ubuntu 26.04.1, kernel 7.0, host GCC 15.2.
 Quick start (after the one-time setup in §2.2):
 
 ```
-scripts/zp-patches.sh apply          # the vcache's amoand, for koibl's RTL; optional
 scripts/hb-sim.sh                    # manycore hello (1 tile) + BP hello_world
 scripts/hb-sim.sh hello hello_world 2 2
 scripts/hb-sim.sh bsg_barrier_amoadd_test hello_world 2 2
@@ -16,9 +15,9 @@ scripts/hb-sim.sh bsg_barrier_amoadd_test hello_world 2 2
 
 | Path | What |
 |---|---|
-| `zynq-parrot/` | Our fork of ZynqParrot, [koivg/zynq-parrot](https://github.com/koivg/zynq-parrot), as a git submodule on its `koibl` branch: upstream plus our commits. The fork's `master` is upstream's |
-| `patches/<submodule-path>/NNNN-*.patch` | Our patches to submodules without a fork of ours: `bsg_manycore`, inside zynq-parrot, and `patches/replicant/` for `build/replicant`. `scripts/zp-patches.sh apply/revert/status`. `.gitmodules` has `ignore = dirty`, so `git status` hides the patched files; `git status --ignore-submodules=none` shows them |
-| `scripts/` | `build-host-tools.sh`, `env.sh`, `hb-sim.sh`, `zp-patches.sh`, `hb-fpga.sh` (bitstream), `hb-board.sh` (KV260 package/install/load/run) |
+| `zynq-parrot/` | Our fork of ZynqParrot, [koivg/zynq-parrot](https://github.com/koivg/zynq-parrot), as a git submodule on its `koibl` branch: upstream plus our commits. Inside it, `import/bsg_manycore` is our fork too, [koivg/bsg_manycore](https://github.com/koivg/bsg_manycore), also on `koibl`. `.gitmodules` has `ignore = dirty`, because the toolchain builds edit nested submodules; `git status --ignore-submodules=none` shows that |
+| `patches/replicant/NNNN-*.patch` | Our patches to bsg_replicant, for the clone in `build/replicant`; `scripts/hb-multicell.sh setup` applies them |
+| `scripts/` | `build-host-tools.sh`, `env.sh`, `hb-sim.sh`, `hb-fpga.sh` (bitstream), `hb-board.sh` (KV260 package/install/load/run) |
 | `board/kv260/` | PYNQ-free `bsg_zynq_pl.h`, on-board Makefile, overlay `.dts`, probe tools |
 | `sim/debug/` | Debug-only SV (e.g. a `bind`-based BP trap monitor) |
 | `docs/` | This notebook |
@@ -30,9 +29,9 @@ scripts/hb-sim.sh bsg_barrier_amoadd_test hello_world 2 2
 ZynqParrot's build writes into `zynq-parrot/{install,work,riscv,bsg_cadenv}`,
 which upstream's `.gitignore` already covers. Generated machine files land in
 `import/bsg_replicant/machines/<machine>/`, which that repo also ignores. So
-`git -C zynq-parrot status` stays clean unless our patches are applied.
+`git -C zynq-parrot status` stays clean.
 
-### Changing zynq-parrot
+### Changing zynq-parrot and bsg_manycore
 
 Our changes to zynq-parrot were patches 0001–0008 in `patches/zynq-parrot/`
 until 2027-01-01. They are now commits on the fork's `koibl` branch, and older
@@ -48,15 +47,19 @@ notes that say "patch 0006" mean these:
 | 0006 | `7417d23` | manycore-example on the KV260 |
 | 0007 | `95aa6ed` | manycore-example: pods in a row |
 | 0008 | `7d2d4ad` | manycore-example: machines with koibl tiles |
+| bsg_manycore 0001 | `a25a7e05`, in koivg/bsg_manycore | The vcache's `amoand` |
 
-To change it, commit in `zynq-parrot/` on `koibl`, push that first, then commit
-the new submodule pointer here. To take in upstream, fetch
-`black-parrot-hdk/zynq-parrot` and merge its `master` into `koibl`. Merge, don't
-rebase: older commits of this repo point at commits on that branch.
+To change one, commit on its `koibl` branch and push it, then commit the new
+submodule pointer in the repo around it, from the inside out: bsg_manycore,
+zynq-parrot, koi-blade. To take in upstream, merge its `master` into `koibl`.
+Merge, don't rebase: older commits point at commits on those branches.
+bsg_manycore's `koibl` starts at `5f7572bd`, which is 92 commits behind the
+fork's `master`.
 
 A checkout from before the change: run `scripts/zp-patches.sh revert` before
-pulling (the pull deletes the patch files), then `git submodule sync
-zynq-parrot` and `git submodule update zynq-parrot`.
+pulling (the pull deletes the patches and the script). Then
+`git submodule sync zynq-parrot`, `git submodule update zynq-parrot`, and the
+same two for `import/bsg_manycore` from inside `zynq-parrot/`.
 
 ---
 
@@ -433,7 +436,6 @@ it corrupts or hangs transactions. So the KV260 board file pins all three
 ### 3.4 Bitstream build
 
 ```
-scripts/zp-patches.sh apply
 scripts/hb-fpga.sh            # make -C .../hammerblade-example/vivado fpga_build
 ```
 
@@ -569,7 +571,6 @@ writes went to real RAM and read back intact. No crash was seen.
 ### 3.7 Results
 
 ```
-scripts/zp-patches.sh apply
 scripts/hb-fpga.sh                                   # ~24 min
 scripts/hb-board.sh package && scripts/hb-board.sh install
 scripts/hb-board.sh load                             # u-dma-buf + xmutil loadapp

@@ -2,8 +2,8 @@
 # (pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel) with every tile a koibl_tile
 # (hetero type 9): the vanilla core and a design C scheduler unit at tile EPA
 # words 0x2000-0x20ff. scripts/hb-fpga.sh sets KOIBL_TILE_RTL for it, and
-# manycore-example's Makefile.hardware then builds the unit; the vcache amoand patch
-# (patches/zynq-parrot/import/bsg_manycore/0001) must be applied.
+# manycore-example's Makefile.hardware then builds the unit. It needs the
+# vcache's amoand, which our bsg_manycore fork has.
 # (found from this file's own directory: scripts/hb-arm.sh includes it with no BSG_MACHINE_PATH)
 KOIBL__MACHINE_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
 include $(KOIBL__MACHINE_DIR)../pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel/Makefile.machine.include

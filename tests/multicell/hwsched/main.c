@@ -5,7 +5,7 @@
 // two tiles at once, and that every word is clear at the end.
 // Needs the machine pod_X1Y1_ruche_X4Y2_hbm_one_pseudo_channel_koibl
 // (patches/replicant/0005) and the vcache's amoand
-// (patches/zynq-parrot/import/bsg_manycore/0001).
+// (in our bsg_manycore fork).
 
 #include <bsg_manycore_regression.h>
 #include <bsg_manycore_cuda.h>

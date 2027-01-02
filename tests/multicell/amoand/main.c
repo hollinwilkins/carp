@@ -2,8 +2,8 @@
 // e_remote_amoand packet on a DRAM word, as design C's scheduler unit will,
 // and check that it answers with the old value and leaves old & data. The
 // same for amoor and amoadd, which the vcache already supports, as a control.
-// Without patches/zynq-parrot/import/bsg_manycore/0001-vcache-amoand.patch
-// the link to the cache doesn't decode amoand.
+// Upstream's link to the cache doesn't decode amoand; our bsg_manycore fork's
+// does (commit a25a7e05).
 
 #include <bsg_manycore_regression.h>
 #include <bsg_manycore_cuda.h>
