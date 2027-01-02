@@ -76,7 +76,7 @@ A host queue's transport is the cross-cell bridge's ring, in DRAM:
 
 The ring format changes, for the bridges too:
 - **Positions run modulo 2·size.** Today the tail and head are uint32 word counts, and the slot is `count % size`. With a size that isn't a power of two (the bridges use 112), the slot sequence breaks when the count wraps at 2³². A graph that runs indefinitely would reach that. Positions modulo 2·size never wrap wrongly, and full and empty stay distinguishable.
-- **The closed flag is in the tail word:** `tail = 2·position + closed`. The reader reads one word. Waiting on that word (4.4) then wakes the reader both when data arrives and when the ring closes. With a separate closed word, a reader that went to sleep on an unchanged tail would never see the close.
+- **The closed flag is in the tail word:** `tail = 2·position + closed` (since 2027-01-02 the flag is the word's top bit and the rest is the plain position, `KOIBL_TAIL_CLOSED`). The reader reads one word. Waiting on that word (4.4) then wakes the reader both when data arrives and when the ring closes. With a separate closed word, a reader that went to sleep on an unchanged tail would never see the close.
 
 ### 4.3 The host's koibl_io
 

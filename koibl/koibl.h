@@ -381,6 +381,11 @@ typedef struct {
 #define KOIBL_BRIDGE_QP_CAP 0       // q_p's capacity, a power of two; 0: koibl chooses (hb_layout)
 #endif
 
+// The ring's tail word: the position, and in the top bit whether the producer
+// has closed it. Positions run modulo 2 * size, so they never reach that bit.
+#define KOIBL_TAIL_CLOSED 0x80000000u
+#define KOIBL_TAIL_POS(w) ((uint32_t)(w) & ~KOIBL_TAIL_CLOSED)
+
 // An spsc queue's side (milestone11.md 4.2), in its own cell's DRAM; only the
 // stage instance that claims it touches pos and aux. The ring (a bridge ring:
 // R_TAIL, R_HEAD, then size data words) is in a tile's DMEM, named by global
@@ -2066,7 +2071,7 @@ static inline void koibl_bp_putfix(uint64_t v, uint64_t d) {
 
 // A ring's words (the bridges and spsc queues, below; the format is in the
 // bridges' comment).
-#define R_TAIL   0      // 2 * position + closed (the producer stores it, after the frame)
+#define R_TAIL   0      // position, and KOIBL_TAIL_CLOSED (the producer stores it, after the frame)
 #define R_HEAD   4      // position: words consumed (the consumer stores it; the producer reads it)
 #define R_DATA   8
 static inline volatile int *ring_word(uint32_t ring, uint32_t i) { return (volatile int *)(ring + 4u * i); }
@@ -2708,8 +2713,8 @@ static KOIBL__COLD int in_state(void *q, int kind) {
     }
     koibl_spsc *c = (koibl_spsc *)q;
     const uint32_t w = (uint32_t)*ring_word(c->ring, R_TAIL);
-    const uint32_t u = ring_used(w >> 1, c->pos, c->size);
-    return (int)(u ? u - 1u - c->aux : 0u) * 2 + !(w & 1u);
+    const uint32_t u = ring_used(KOIBL_TAIL_POS(w), c->pos, c->size);
+    return (int)(u ? u - 1u - c->aux : 0u) * 2 + !(w & KOIBL_TAIL_CLOSED);
 }
 
 // Room for a frame on c (a length word, its items and their marks): how many items, at
@@ -2743,7 +2748,7 @@ static KOIBL__COLD int copy_need(const local_stage *l) {
     if (!KOIBL_IN_KIND(l->kinds, 0)) n = l->in[0]->tail - l->in[0]->head;      // send: all that is there
     else {                                                                 // recv, drain: the next frame
         const koibl_spsc *c = (const koibl_spsc *)l->in[0];
-        if ((uint32_t)*ring_word(c->ring, R_TAIL) >> 1 == c->pos) return 1;
+        if (KOIBL_TAIL_POS(*ring_word(c->ring, R_TAIL)) == c->pos) return 1;
         n = *ring_word(c->ring, ring_slot(c->pos, c->size)) - (int)c->aux;
     }
     return n < 1 ? 1 : n > l->bound[0] ? l->bound[0] : n;
@@ -2848,14 +2853,14 @@ static KOIBL__COLD void spsc_frame(koibl_spsc_out *x, int n, int o) {
     koibl_fence();                              // the frame before the tail
     p = ring_adv(p, (uint32_t)n + 1u + (w >> 16 ? ((uint32_t)n + 31u) >> 5 : 0u), c->size);
     c->pos = p;
-    *ring_word(c->ring, R_TAIL) = (int)(2u * p);
+    *ring_word(c->ring, R_TAIL) = (int)p;
 }
 
 // Closes an spsc output (after a fence: its frames land first). A spill
 // output closes its overflow: the drain closes the ring once that is empty.
 static KOIBL__COLD void spsc_close(void *q, int kind) {
     koibl_spsc *c = kind == KOIBL_KIND_SPILL ? &((koibl_spill *)q)->ovf : (koibl_spsc *)q;
-    *ring_word(c->ring, R_TAIL) = (int)(2u * c->pos + 1u);
+    *ring_word(c->ring, R_TAIL) = (int)(c->pos | KOIBL_TAIL_CLOSED);
 }
 
 // The commit of a spill or drain output: the frame (on the ring or the
@@ -2969,7 +2974,7 @@ static inline __attribute__((always_inline)) void ring_items(const koibl_spsc *c
 // Up to max items from c: whole frames while they fit, and part of one only
 // when the first doesn't. The head moves past each finished frame.
 static KOIBL__COLD int spsc_pop(koibl_spsc *c, int *out, int max) {
-    const uint32_t size = c->size, t = (uint32_t)*ring_word(c->ring, R_TAIL) >> 1;
+    const uint32_t size = c->size, t = KOIBL_TAIL_POS(*ring_word(c->ring, R_TAIL));
     uint32_t h = c->pos, k = c->aux;
     int n = 0;
     while (h != t && n < max) {
@@ -2995,7 +3000,7 @@ static KOIBL__COLD int spsc_pop(koibl_spsc *c, int *out, int max) {
 // Is input i of the running step open? Its producers aren't all done.
 static KOIBL__COLD int in_open(koibl_io *iop, int i) {
     if (!KOIBL_IN_KIND(iop->kinds, i)) return iop->in[i].mpmc.q->open;
-    return !(*ring_word(iop->in[i].spsc.c->ring, R_TAIL) & 1);
+    return !((uint32_t)*ring_word(iop->in[i].spsc.c->ring, R_TAIL) & KOIBL_TAIL_CLOSED);
 }
 
 // has_work below, for a stage with an spsc input.
@@ -4685,7 +4690,7 @@ KOIBL__COLD int koibl__copy_send(koibl_mpmc *q, int *out, int room) {
 // recv or a drain, from ring c: as many whole groups as fit. all: nobody
 // said what belongs together (the host's frames), so a frame stays whole.
 KOIBL__COLD int koibl__copy_recv(koibl_spsc *c, int *out, int room, int all) {
-    const uint32_t size = c->size, t = (uint32_t)*ring_word(c->ring, R_TAIL) >> 1;
+    const uint32_t size = c->size, t = KOIBL_TAIL_POS(*ring_word(c->ring, R_TAIL));
     uint32_t h = c->pos, k = c->aux;
     int n = 0;
     while (h != t && n < room) {
@@ -4940,7 +4945,7 @@ int KOIBL__HOT(12) koibl_pop_any(koibl_io *iop, int *in, int *out, int max) {
 //
 // Positions run modulo 2 * size, so they never wrap wrongly (the count of
 // words used is t - h modulo 2 * size, and full and empty differ). The tail
-// word holds the closed flag too, 2 * tail + closed, so the one word a
+// word holds the closed flag too, in its top bit, so the one word a
 // consumer polls shows new frames and the close.
 //
 // The producer's emits go straight into the ring when the frame can't reach
@@ -4999,7 +5004,7 @@ KOIBL__BRIDGE koibl_status koibl__copy(void *s, koibl_io *io) {
         const koibl_spsc *c = io->in[0].spsc.c;
         int fits = 1;
         if (!(c->ring >> 31) || KOIBL_OUT_KIND(io->kinds, 0) == KOIBL_KIND_DRAIN)   // not a host queue's recv
-            fits = (uint32_t)*ring_word(c->ring, R_TAIL) >> 1 != c->pos && *ring_word(c->ring, ring_slot(c->pos, c->size)) - (int)c->aux <= room;
+            fits = KOIBL_TAIL_POS(*ring_word(c->ring, R_TAIL)) != c->pos && *ring_word(c->ring, ring_slot(c->pos, c->size)) - (int)c->aux <= room;
         n = fits ? koibl_try_pop(io, 0, h->buf + h->count, room) : 0;
     }
 #endif
@@ -5011,7 +5016,7 @@ KOIBL__BRIDGE koibl_status koibl__copy(void *s, koibl_io *io) {
         const koibl_spsc *c = io->in[0].spsc.c;
         if (c->ring >> 31) {                    // DRAM
             const uint32_t w = (uint32_t)*ring_word(c->ring, R_TAIL);
-            if (!(w & 1u) && (w >> 1) == c->pos && !c->aux) {
+            if (w == c->pos && !c->aux) {
                 io->pending = KOIBL__WAIT_WORD;
                 io->watch = (const volatile int32_t *)ring_word(c->ring, R_TAIL);
                 io->seen = (int32_t)w;
@@ -6567,7 +6572,7 @@ static int hr_flush(struct koibl__sess *S, koibl__ring *R) {
     if (need > first) S->ops->write(S->rt, R->ring + 4u * KOIBL__RD, (const uint32_t *)R->frame + first, need - first);
     S->ops->fence(S->rt);            // the frame before the tail
     R->pos = hr_adv(R->pos, need, size);
-    S->ops->store(S->rt, R->ring + 4u * KOIBL__RT, 2u * R->pos);
+    S->ops->store(S->rt, R->ring + 4u * KOIBL__RT, R->pos);
     S->moved += need;
     R->nframe = 0;
     return 1;
@@ -6596,7 +6601,7 @@ static void hr_reserve(koibl__ring *R, size_t n) {
 // Takes what R's ring holds into R's buffer.
 static void hr_drain(struct koibl__sess *S, koibl__ring *R) {
     if (R->closed) return;
-    const uint32_t w = S->ops->load(S->rt, R->ring + 4u * KOIBL__RT), t = w >> 1, size = R->size;
+    const uint32_t w = S->ops->load(S->rt, R->ring + 4u * KOIBL__RT), t = KOIBL_TAIL_POS(w), size = R->size;
     if (t != R->pos) {
         const uint32_t n = hr_used(t, R->pos, size), slot = hr_slot(R->pos, size);
         const uint32_t first = n < size - slot ? n : size - slot;
@@ -6615,7 +6620,7 @@ static void hr_drain(struct koibl__sess *S, koibl__ring *R) {
         S->ops->store(S->rt, R->ring + 4u * KOIBL__RH, t);
         S->moved += n;
     }
-    if (w & 1u) R->closed = 1;       // t was the last tail, and it is all taken
+    if (w & KOIBL_TAIL_CLOSED) R->closed = 1;       // t was the last tail, and it is all taken
 }
 
 // Sends what the host has built, and takes what its rings hold. Outside a
@@ -6702,7 +6707,7 @@ void koibl__h_close(struct koibl__sess *S, int o) {
     if (!S->waited) {
         hr_flush_wait(S, R);
         S->ops->fence(S->rt);
-        S->ops->store(S->rt, R->ring + 4u * KOIBL__RT, 2u * R->pos + 1u);
+        S->ops->store(S->rt, R->ring + 4u * KOIBL__RT, R->pos | KOIBL_TAIL_CLOSED);
     }
     R->closed = 1;
 }
@@ -6761,10 +6766,10 @@ static const koibl__ring_ops hm_ops = { hm_op_load, hm_op_store, hm_op_write, hm
 // The ring a host output feeds -> its queue (as the tiles' recv, koibl__copy).
 static koibl_status koibl__hrecv(void *p, koibl_io *io) {
     koibl__hstate *s = p;
-    const uint32_t w = hm_load(&s->ring[KOIBL__RT]), t = w >> 1, size = s->size;
+    const uint32_t w = hm_load(&s->ring[KOIBL__RT]), t = KOIBL_TAIL_POS(w), size = s->size;
     uint32_t h = s->pos;
     if (t == h) {
-        if (w & 1u) return KOIBL_DONE;
+        if (w & KOIBL_TAIL_CLOSED) return KOIBL_DONE;
         io->pending = KOIBL__WAIT_WORD;
         io->watch = &s->ring[KOIBL__RT];
         io->seen = (int32_t)w;
@@ -6806,7 +6811,7 @@ static koibl_status koibl__hsend(void *p, koibl_io *io) {
     const int n = koibl_try_pop(io, 0, buf, max);
     if (!n) {
         if (!io->final) return KOIBL_BLOCKED;
-        hm_store(&s->ring[KOIBL__RT], 2u * s->pos + 1u);
+        hm_store(&s->ring[KOIBL__RT], s->pos | KOIBL_TAIL_CLOSED);
         return KOIBL_DONE;
     }
     uint32_t t = s->pos;
@@ -6817,7 +6822,7 @@ static koibl_status koibl__hsend(void *p, koibl_io *io) {
         t = hr_adv(t, 1u, size);
     }
     s->pos = t;
-    hm_store(&s->ring[KOIBL__RT], 2u * t);
+    hm_store(&s->ring[KOIBL__RT], t);
     return KOIBL_CONTINUE;
 }
 
