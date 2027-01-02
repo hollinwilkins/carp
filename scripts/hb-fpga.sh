@@ -11,8 +11,7 @@
 # HB_DESIGN: hammerblade (BlackParrot and the manycore, the default) or
 # manycore. HB_MACHINE_PATH: the bsg_replicant machine (default: the design's,
 # pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel).
-# Needs patches/zynq-parrot/0002-add-kv260-board.patch (and 0006 for manycore) applied
-# (scripts/zp-patches.sh apply).  Log: logs/hb-fpga-<target>-<timestamp>.log
+# Needs the submodule's koibl branch (it has the KV260 board).  Log: logs/hb-fpga-<target>-<timestamp>.log
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$REPO/scripts/env.sh"
@@ -29,7 +28,7 @@ DESIGN="${HB_DESIGN:-hammerblade}"
 VIV="$ZP_DIR/cosim/$DESIGN-example/vivado"
 [[ -n "${HB_MACHINE_PATH:-}" ]] && export BSG_MACHINE_PATH="$(cd "$HB_MACHINE_PATH" && pwd)"
 # a *_koibl machine (milestone15.md H3): every tile a koibl_tile, whose RTL
-# patches/zynq-parrot/0008 adds to the file list
+# manycore-example's Makefile.hardware adds to the file list
 [[ "${BSG_MACHINE_PATH:-}" == *_koibl ]] && export KOIBL_TILE_RTL="$REPO/rtl/koibl_sched"
 rm -f "$VIV/"{config,vivado}.tcl
 

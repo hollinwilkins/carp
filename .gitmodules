@@ -1,4 +1,5 @@
 [submodule "zynq-parrot"]
 	path = zynq-parrot
-	url = https://github.com/black-parrot-hdk/zynq-parrot.git
+	url = https://github.com/koivg/zynq-parrot.git
 	ignore = dirty
+	branch = koibl

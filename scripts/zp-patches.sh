@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Apply / revert / check our patches against upstream submodules.
+# Apply / revert / check our patches against submodules we have no fork of.
+# Changes to zynq-parrot itself are commits on its koibl branch instead
+# (docs/bringup.md, "Changing zynq-parrot").
 #
 #   scripts/zp-patches.sh apply   # before building
 #   scripts/zp-patches.sh revert  # leaves the submodules clean again
@@ -7,8 +9,8 @@
 #
 # Layout: patches/<path-of-submodule-relative-to-repo>/NNNN-*.patch, made with
 # paths relative to that submodule's root (git diff style a/ b/ prefixes).
-# Never commit the submodule while patches are applied; the superproject only
-# records the upstream commit.
+# Never commit a submodule's patched files: its parent records the upstream
+# commit.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cmd="${1:-status}"

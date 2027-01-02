@@ -6,19 +6,18 @@ machine: 16 threads, 30 GB RAM, Ubuntu 26.04.1, kernel 7.0, host GCC 15.2.
 Quick start (after the one-time setup in §2.2):
 
 ```
-scripts/zp-patches.sh apply          # optional: stricter pass/fail (§2.5)
+scripts/zp-patches.sh apply          # the vcache's amoand, for koibl's RTL; optional
 scripts/hb-sim.sh                    # manycore hello (1 tile) + BP hello_world
 scripts/hb-sim.sh hello hello_world 2 2
 scripts/hb-sim.sh bsg_barrier_amoadd_test hello_world 2 2
-scripts/zp-patches.sh revert         # before committing
 ```
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `zynq-parrot/` | Upstream ZynqParrot as a git submodule. **Never edited in place.** |
-| `patches/<submodule-path>/NNNN-*.patch` | Our patches to upstream; `scripts/zp-patches.sh apply/revert/status`. `.gitmodules` has `ignore = dirty`, so `git status` hides them; `git status --ignore-submodules=none` shows them |
+| `zynq-parrot/` | Our fork of ZynqParrot, [koivg/zynq-parrot](https://github.com/koivg/zynq-parrot), as a git submodule on its `koibl` branch: upstream plus our commits. The fork's `master` is upstream's |
+| `patches/<submodule-path>/NNNN-*.patch` | Our patches to submodules without a fork of ours: `bsg_manycore`, inside zynq-parrot, and `patches/replicant/` for `build/replicant`. `scripts/zp-patches.sh apply/revert/status`. `.gitmodules` has `ignore = dirty`, so `git status` hides the patched files; `git status --ignore-submodules=none` shows them |
 | `scripts/` | `build-host-tools.sh`, `env.sh`, `hb-sim.sh`, `zp-patches.sh`, `hb-fpga.sh` (bitstream), `hb-board.sh` (KV260 package/install/load/run) |
 | `board/kv260/` | PYNQ-free `bsg_zynq_pl.h`, on-board Makefile, overlay `.dts`, probe tools |
 | `sim/debug/` | Debug-only SV (e.g. a `bind`-based BP trap monitor) |
@@ -33,12 +32,38 @@ which upstream's `.gitignore` already covers. Generated machine files land in
 `import/bsg_replicant/machines/<machine>/`, which that repo also ignores. So
 `git -C zynq-parrot status` stays clean unless our patches are applied.
 
+### Changing zynq-parrot
+
+Our changes to zynq-parrot were patches 0001–0008 in `patches/zynq-parrot/`
+until 2027-01-01. They are now commits on the fork's `koibl` branch, and older
+notes that say "patch 0006" mean these:
+
+| Patch | Commit | What |
+|---|---|---|
+| 0001 | `3929b66` | `ps.cpp` fails on nonzero finish codes; timestamps |
+| 0002 | `46c0a0b` | The KV260 board |
+| 0003 | `a98f810` | No `FREQ_HZ` on `CLK.RT_CLK` |
+| 0004 | `6bd8a2c` | `bsg_mem_1rw_sync_mask_write_bit_from_1r1w` in the file list |
+| 0005 | `aacfcd4` | Tile output while BlackParrot runs |
+| 0006 | `7417d23` | manycore-example on the KV260 |
+| 0007 | `95aa6ed` | manycore-example: pods in a row |
+| 0008 | `7d2d4ad` | manycore-example: machines with koibl tiles |
+
+To change it, commit in `zynq-parrot/` on `koibl`, push that first, then commit
+the new submodule pointer here. To take in upstream, fetch
+`black-parrot-hdk/zynq-parrot` and merge its `master` into `koibl`. Merge, don't
+rebase: older commits of this repo point at commits on that branch.
+
+A checkout from before the change: run `scripts/zp-patches.sh revert` before
+pulling (the pull deletes the patch files), then `git submodule sync
+zynq-parrot` and `git submodule update zynq-parrot`.
+
 ---
 
 ## Phase 1: repository setup (2026-12-27)
 
 ```
-git submodule add https://github.com/black-parrot-hdk/zynq-parrot.git zynq-parrot
+git submodule add https://github.com/black-parrot-hdk/zynq-parrot.git zynq-parrot   # now koivg's fork, see Layout
 cd zynq-parrot && make checkout          # 4m32s, logs/checkout.log
 ```
 
@@ -286,7 +311,7 @@ and a duplicated line). Same cause, probably via the printf lock word in DRAM.
 **Fix:**
 - `skip_zeros=0`. `hb-sim.sh` always passes it. The NBF grows from 8087 to
   8683 lines for `hello` + `hello_world`.
-- `patches/zynq-parrot/0001-hammerblade-example-report-finish-codes.patch`
+- Patch 0001 (now commit `3929b66` in the fork)
   makes `ps.cpp` print the BP finish code and return nonzero, giving
   BSG FAIL, if it isn't 0. It also handles `bsg_fail()` (EPA `0xEAD8`) from
   the manycore. Verified: with `skip_zeros=1`, it turns the false PASS into
@@ -369,7 +394,7 @@ between the PS and the PL's AXI interconnect does not show up as an error;
 it corrupts or hangs transactions. So the KV260 board file pins all three
 (patch 0002).
 
-### 3.3 Patches (in `patches/zynq-parrot/`)
+### 3.3 Patches (now commits in the fork, see [Layout](#layout))
 
 - **0002-add-kv260-board.patch**:
   - `Makefile.env`: `BOARDNAME=kv260` gives `PART=xck26-sfvc784-2LV-c`

@@ -33,7 +33,7 @@ Done when:
 
 | Phase | What | State |
 |---|---|---|
-| P1 | The machine `board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel` (the 4×2 machine with pods_x = 2, tiles 2×2, host and origin at x = 2); `patches/zynq-parrot/0007-manycore-example-pods-in-a-row.patch`; the bitstream: fit and timing | Done: 78,277 LUTs (66.8%), WNS +12.05 ns at 40 MHz, 31.5 min; firmware `manycore2c` |
+| P1 | The machine `board/kv260/machines/pod_X2Y1_mesh_X2Y2_hbm_one_pseudo_channel` (the 4×2 machine with pods_x = 2, tiles 2×2, host and origin at x = 2); the top's pods in a row (patch 0007, now a commit in the zynq-parrot fork); the bitstream: fit and timing | Done: 78,277 LUTs (66.8%), WNS +12.05 ns at 40 MHz, 31.5 min; firmware `manycore2c` |
 | P2 | Firmware as its own app (the design is still `manycore`, so `hb-board.sh` needs a firmware name apart from the design); dram-probe across both pods; stock replicant tests per pod | Done: firmware `manycore2c` (`HB_FW`); dram-probe passes on all 8 vcaches of both cells (217 checks) |
 | P3 | koibl on two cells on the board: multicell, g1_koibl spread, hostq; whatever the ARM replicant platform needs for a second pod | Done: no host changes needed; g1_koibl spread, hostq spread, kvg and kvg2 spread (both orders) pass; the ten programs pass both backends |
 | P4 | Measurements and docs (bringup, overview) | Done (§5); manycore2c is the default test bed (*from user*) |
