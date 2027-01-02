@@ -14,7 +14,7 @@ but for the worker's to koibl__copy and cuda-lite's main to the kernel; the runt
 import os, re, subprocess, sys
 
 ROOTS = ("koibl__try_pop", "koibl__pop_wait", "koibl__emit_wait", "koibl_pop_any", "koibl_pop_n", "koibl_yield",
-         "koibl_yield_on", "koibl_close", "koibl__group", "koibl__spmc_more", "koibl_out_wrote")
+         "koibl_yield_on", "koibl_close", "koibl__group_k", "koibl__spmc_more", "koibl_out_wrote")
 stack = os.path.join(os.path.dirname(os.path.abspath(__file__)), "koibl-stack.py")
 text = subprocess.run([sys.argv[1], "-d", sys.argv[2]], capture_output=True, text=True, check=True).stdout
 frame, calls, f = {}, {}, None

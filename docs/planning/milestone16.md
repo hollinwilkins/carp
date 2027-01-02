@@ -1,6 +1,6 @@
 # Milestone 16: koibl on hardware contexts
 
-Status: **steps 1–6 done** (2027-01-01), all passing on the KV260: stages in contexts and queues on lanes, placement on the host with lanes across cells, work stealing for koibl's stages, turns in a full DRAM queue (section 4), outputs without a bound (4.5), and bridges without fixed sizes (4.8). Everything below is *from Claude* unless marked otherwise.
+Status: **steps 1–6 done** (2027-01-01), all passing on the KV260: stages in contexts and queues on lanes, placement on the host with lanes across cells, work stealing for koibl's stages, turns in a full DRAM queue (section 4), outputs without a bound (4.5), and bridges without fixed sizes (4.8). Large shared queues got faster in both versions after that (4.10). Everything below is *from Claude* unless marked otherwise.
 
 ## 1. What this is
 
@@ -238,6 +238,44 @@ What vanilla doesn't have is turns: who finds room first gets it.
 - **switch and yield** are slower because of where the test's own stage lands in the I-cache. Moving code by 64–256 bytes moved `switch` between 1.07 and 1.55.
 
 **Checks:** the cases that hung ran about 2,000 times without a hang. Board sets: `logs/vanilla-v16.txt`, `logs/hwctx-v16.txt`. The contexts' tile code is the same but for one instruction and a part of setup.
+
+### 4.10 Large shared queues: work per item
+
+*From user*: "Yes", to speeding up large shared queues with contexts, where `tests/bridge` with 256-item queues took 1.26–1.50× vanilla's time.
+
+Cycle counters around each part of the queues' code showed that neither the turn rules nor the contexts were the largest part. Most of it was code that waited for DRAM once per item. Two of the causes were in vanilla too.
+
+| What was slow | Cost | Now | Where |
+|---|---|---|---|
+| The pop's copy loop ran out of registers and kept values on the stage's stack, which is in DRAM | about 60 cycles per four items | walks the slots in runs with one pointer (`koibl_mpmc_get`, `_put`, `_mark`) | both |
+| `koibl_emit_n` copied one item at a time from the stage's stack | a round trip an item | four loads in flight | both |
+| Looking for a waiting producer whose first group fits read its marks a bit at a time, a load each, for every producer | about 2,900 cycles a hand-out | each producer's first group size is in a word of its own (`round_first`) | contexts |
+| Almost every producer that parked started a round | a hand-out per parked commit | only if it can change something: its group fits, or is smaller than what is waited for | contexts |
+| `koibl__group` was a call, with a division, and made the stage save registers | about 200 cycles a group | in place, about 35 | contexts |
+| Clearing and copying marks went item by item | a few cycles an item | word by word | contexts |
+
+**Results,** `tests/bridge`, geometric means over 12 cases each (`logs/vanilla-v16.txt`, `hwctx-v16.txt` before, `-v17.txt` now):
+
+| Capacity | Vanilla, now ÷ before | Contexts, now ÷ before | Contexts ÷ vanilla, before | Contexts ÷ vanilla, now |
+|---|---|---|---|---|
+| 4 | 1.01 | 0.99 | 0.92 | 0.90 |
+| 32 | 0.99 | 0.91 | 0.96 | 0.88 |
+| 64 | 0.94 | 0.87 | 1.15 | 1.07 |
+| 256 | 0.84 | 0.79 | 1.37 | 1.28 |
+
+| Other programs, now ÷ before | Vanilla | Contexts |
+|---|---|---|
+| g1, one cell | 0.92 | 0.95 |
+| g1 stream across cells | 0.95 | 0.89 |
+| sharedq | 0.96 | 0.93 |
+| kvg2, kvg2 ordered, across cells | 1.02, 1.00 | 1.00, 1.01 |
+
+- **256-item queues are still slower with contexts,** 1.18–1.39×, since vanilla got faster too. At w=1 with one producer across they are 20% slower, and that is hardly the contexts: without any (`KOIBL_HWCTX_NONE=1`) it was about the same. What is left is the turns (items that wait beside the queue are copied twice), the marks, and code that shares I-cache sets.
+- **Who hands out the turns** was measured again: `KOIBL__HELP=1` stays the best over sharedq and bridge.
+- **Moving `mq_fill`** off the pop's I-cache sets was tried twice and dropped. It helped some cases and made others up to 12% slower.
+- **Slower:** vanilla's sharedq `even` at w=4 (1.12×) and `handles` across cells (1.07×). Neither was looked into; the other sizes of both tests are the same or faster, so placement is likely.
+
+**Checks:** over 4,000 runs of the cases that hung before and of full queues with contexts, with 1–511 waiting items and without contexts or stealing. `ctxturns` with `-DKOIBL__TEST_STRICT` still hangs, as it must. Both board sets (18 of 18 each), the soak and the CPU tests pass.
 
 ## 5. Measurements
 

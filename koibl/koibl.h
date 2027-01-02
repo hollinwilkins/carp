@@ -153,10 +153,10 @@
 #define KOIBL_MPMC_HWM_OFFSET 160u   // koibl_mpmc.hwm
 #define koibl_mpmc_bytes_rv32(cap) (KOIBL_MPMC_HEADER_BYTES + 8u * (uint32_t)(cap))
 // -DKOIBL_HWCTX, after the slots: which producers wait for room (a bit each),
-// two words per producer, then room for the items each waits with: so many
+// three words per producer, then room for the items each waits with: so many
 // buffer-fulls (koibl__wait_frames), each KOIBL__FRAME_HEAD words and the items
 // (koibl__hand_out).
-#define KOIBL__ROUND_WORDS(producers) (((uint32_t)(producers) + 31u) / 32u + 2u * (uint32_t)(producers))
+#define KOIBL__ROUND_WORDS(producers) (((uint32_t)(producers) + 31u) / 32u + 3u * (uint32_t)(producers))
 #define KOIBL__WAIT_FRAMES_MAX 15u
 #define KOIBL__WAIT_ITEMS_MAX 511u
 #define KOIBL__FRAME_HEAD 5u
@@ -703,6 +703,67 @@ static inline void koibl_mpmc_init(koibl_mpmc *q, int cap) {
     koibl_fence();
 }
 
+// No use of a..d before here: so every load above goes out before one is waited for.
+#define KOIBL__LOADED(a, b, c, d) __asm__ __volatile__("" : "+r"(a), "+r"(b), "+r"(c), "+r"(d))
+// The slots t..t+n-1 in runs up to the array's end, so that the loops below
+// need one pointer: with one per item and the masks, the compiler kept
+// values on the stack, which for a stage is in DRAM (60 cycles per four items).
+#define KOIBL__RUNS(q, t, n, m, p, run) \
+    for (int left_ = (n), run = 0; left_ > 0 && (run = (m) + 1 - ((t) & (m)), run = run < left_ ? run : left_, 1); left_ -= run) \
+        for (volatile int *p = &(q)->slot[2 * ((t) & (m))]; p; p = 0)
+// Are q0..q3 t, t + 1, t + 2, t + 3? (Each in the register it is in.)
+static inline __attribute__((always_inline)) int koibl__in_row(int q0, int q1, int q2, int q3, int t) {
+    q1 -= 1; q2 -= 2; q3 -= 3;
+    KOIBL__LOADED(q0, q1, q2, q3);
+    return !((q0 ^ t) | (q1 ^ t) | (q2 ^ t) | (q3 ^ t));
+}
+// n items to slots t..: waits for each to be free (seq == ticket). Loads go
+// out four items at a time, so their round trips overlap (the items may be
+// in DRAM too).
+static inline __attribute__((always_inline)) void koibl_mpmc_put(koibl_mpmc *q, const int *items, int t, int n, int m) {
+    KOIBL__RUNS(q, t, n, m, p, run) {
+        int k = run;
+        for (; k >= 4; k -= 4, t += 4, p += 8, items += 4) {
+            int q0 = p[0], q1 = p[2], q2 = p[4], q3 = p[6];
+            int v0 = items[0], v1 = items[1], v2 = items[2], v3 = items[3];
+            KOIBL__LOADED(v0, v1, v2, v3);
+            KOIBL__LOADED(q0, q1, q2, q3);
+            while (!koibl__in_row(q0, q1, q2, q3, t)) { q0 = p[0]; q1 = p[2]; q2 = p[4]; q3 = p[6]; }
+            p[1] = v0; p[3] = v1; p[5] = v2; p[7] = v3;
+        }
+        for (; k > 0; k--, t++, p += 2) {
+            const int v = *items++;
+            while (p[0] != t) { }
+            p[1] = v;
+        }
+    }
+}
+// Slots t.. each get their ticket + d as their mark.
+static inline __attribute__((always_inline)) void koibl_mpmc_mark(koibl_mpmc *q, int t, int n, int m, int d) {
+    KOIBL__RUNS(q, t, n, m, p, run)
+        for (const int end = t + run; t != end; t++, p += 2) p[0] = t + d;
+}
+// The items of slots t.. to out, each once its producer has marked it (one
+// may be in the middle of its commit: a bounded wait).
+static inline __attribute__((always_inline)) void koibl_mpmc_get(koibl_mpmc *q, int *out, int t, int n, int m) {
+    KOIBL__RUNS(q, t, n, m, p, run) {
+        int k = run;
+        for (; k >= 4; k -= 4, t += 4, p += 8, out += 4) {
+            int q0, q1, q2, q3, v0, v1, v2, v3;
+            do {
+                q0 = p[0]; q1 = p[2]; q2 = p[4]; q3 = p[6];
+                v0 = p[1]; v1 = p[3]; v2 = p[5]; v3 = p[7];
+                KOIBL__LOADED(q0, q1, q2, q3);
+            } while (!koibl__in_row(q0, q1, q2, q3, t + 1));
+            out[0] = v0; out[1] = v1; out[2] = v2; out[3] = v3;
+        }
+        for (; k > 0; k--, t++, p += 2) {
+            int q0, v0;
+            do { q0 = p[0]; v0 = p[1]; __asm__ __volatile__("" : "+r"(q0)); } while (q0 != t + 1);
+            *out++ = v0;
+        }
+    }
+}
 // Waits until slots t..t+n-1 are free (seq == ticket). The four loads of a
 // group go out before any is compared, so their round trips overlap.
 static inline void koibl_mpmc_wait_free(koibl_mpmc *q, int t, int n, int m) {
@@ -727,7 +788,7 @@ static inline void koibl_mpmc_free(koibl_mpmc *q, int t, int n, int m) {
 #else
     __asm__ __volatile__("" ::: "memory");
 #endif
-    for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m)] = t + j + q->cap;
+    koibl_mpmc_mark(q, t, n, m, m + 1);
 }
 
 // Tries to push k items. Returns k, or 0 if there wasn't room (nothing done).
@@ -735,10 +796,9 @@ static inline int koibl_mpmc_try_push(koibl_mpmc *q, const int *items, int k) {
     if (koibl_amoadd(&q->credits, -k) < k) { koibl_amoadd(&q->credits, k); return 0; }
     int t = koibl_amoadd(&q->tail, k);
     int m = q->cap - 1;
-    koibl_mpmc_wait_free(q, t, k, m);
-    for (int j = 0; j < k; j++) q->slot[2 * ((t + j) & m) + 1] = items[j];
+    koibl_mpmc_put(q, items, t, k, m);
     koibl_fence();
-    for (int j = 0; j < k; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
+    koibl_mpmc_mark(q, t, k, m, 1);
     koibl_fence();
     koibl_amoadd(&q->ready, k);
     return k;
@@ -755,24 +815,8 @@ static inline int koibl_mpmc_try_pop_w(koibl_mpmc *q, int *out, int k, int *oc, 
     if (got < k) *orr = koibl_amoadd(&q->ready, k - got);
     if (got == 0) return 0;
     int t = koibl_amoadd(&q->head, got);
-    int m = q->cap - 1, j = 0;
-    for (; j + 4 <= got; j += 4) {
-        volatile int *s0 = &q->slot[2 * ((t + j) & m)], *s1 = &q->slot[2 * ((t + j + 1) & m)];
-        volatile int *s2 = &q->slot[2 * ((t + j + 2) & m)], *s3 = &q->slot[2 * ((t + j + 3) & m)];
-        int q0 = s0[0], q1 = s1[0], q2 = s2[0], q3 = s3[0];
-        int v0 = s0[1], v1 = s1[1], v2 = s2[1], v3 = s3[1];
-        if (q0 != t + j + 1 || q1 != t + j + 2 || q2 != t + j + 3 || q3 != t + j + 4) {
-            // a producer is mid-commit: bounded wait, then read again
-            while (s0[0] != t + j + 1 || s1[0] != t + j + 2 || s2[0] != t + j + 3 || s3[0] != t + j + 4) { }
-            v0 = s0[1]; v1 = s1[1]; v2 = s2[1]; v3 = s3[1];
-        }
-        out[j] = v0; out[j + 1] = v1; out[j + 2] = v2; out[j + 3] = v3;
-    }
-    for (; j < got; j++) {
-        volatile int *s = &q->slot[2 * ((t + j) & m)];
-        while (s[0] != t + j + 1) { }
-        out[j] = s[1];
-    }
+    int m = q->cap - 1;
+    koibl_mpmc_get(q, out, t, got, m);
     koibl_mpmc_free(q, t, got, m);
     *oc = koibl_amoadd(&q->credits, got);
     return got;
@@ -820,10 +864,9 @@ static inline void koibl_mpmc_commit_w(koibl_mpmc *q, const int *items, int n, i
     if (n > 0) {
         int t = koibl_amoadd(&q->tail, n);
         int m = cap - 1;
-        koibl_mpmc_wait_free(q, t, n, m);
-        for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m) + 1] = items[j];
+        koibl_mpmc_put(q, items, t, n, m);
         koibl_fence();
-        for (int j = 0; j < n; j++) q->slot[2 * ((t + j) & m)] = t + j + 1;
+        koibl_mpmc_mark(q, t, n, m, 1);
         koibl_fence();
         *orr = koibl_amoadd(&q->ready, n);
     }
@@ -1110,13 +1153,39 @@ static inline void koibl_emit(koibl_io *io, int o, int v) {
 // Where a commit may be split if it doesn't fit: bit p is set if item p of
 // the output buffer belongs to the same group as the one
 // before it. The commit clears them.
-void koibl__group(const koibl_io *io, int o, int n);   // the n items emitted last
+// koibl__pool is the output buffer; koibl__group_bits the marks, a word more
+// (koibl__group may write a 0 there), and the outputs that have any.
+#ifdef KOIBL__TILE
+#define KOIBL__ADDR(p, sym) __asm__ __volatile__("lui %0, %%hi(" #sym ")\n\taddi %0, %0, %%lo(" #sym ")" : "=r"(p))
+#else
+#define KOIBL__ADDR(p, sym) ((p) = 0)    // never runs there
+#endif
+void koibl__group_k(const koibl_io *io, int o, int n);
+// The n > 1 items emitted last are a group. In place: a call here would put
+// the stage's registers on its stack, in DRAM, at every group.
+static inline __attribute__((always_inline)) void koibl__group(const koibl_io *io, int o, int n) {
+    const koibl_out_head *h = &io->out[o].h;
+    if (n > 33 || KOIBL_OUT_KIND(io->kinds, o)) { koibl__group_k(io, o, n); return; }   // another kind's buf may be in its ring
+    const int *pool;
+    uint32_t *b;                         // made here each time: in a loop the compiler would keep them on the stack
+    KOIBL__ADDR(pool, koibl__pool);
+    KOIBL__ADDR(b, koibl__group_bits);
+    const uint32_t at = (uint32_t)(h->buf - pool + h->count - n) + 1u, s = at & 31u, m = 0xffffffffu >> (33 - n);
+    b[KOIBL_OUT_BUF_WORDS / 32 + 1] |= 1u << o;
+    b += at >> 5;
+    b[0] |= m << s;
+    b[1] |= m >> 1 >> (31u - s);
+}
 #endif
 static inline void koibl_emit_n(koibl_io *io, int o, const int *v, int n) {
     koibl_out_head *h = &io->out[o].h;
     if (h->bound - h->count < n) koibl__emit_wait(io, o, n);
-    int *b = h->buf + h->count;
-    for (int k = 0; k < n; k++) b[k] = v[k];
+    int *b = h->buf + h->count, k = 0;
+    for (; k + 4 <= n; k += 4) {                     // v is mostly on the stage's stack, in DRAM: four loads in flight
+        const int v0 = v[k], v1 = v[k + 1], v2 = v[k + 2], v3 = v[k + 3];
+        b[k] = v0; b[k + 1] = v1; b[k + 2] = v2; b[k + 3] = v3;
+    }
+    for (; k < n; k++) b[k] = v[k];
     h->count += n;
 #ifdef KOIBL_HWCTX
     if (n > 1 && KOIBL_OUT_KIND(io->kinds, o) != KOIBL_KIND_LANE) koibl__group(io, o, n);
@@ -2031,7 +2100,11 @@ typedef struct {
 // runs it again (cl_j). pl: a polled stage's, for its test.
 static local_stage cl, pl;
 static int cl_j;
+#ifdef KOIBL_HWCTX
+int pool[KOIBL_BUF_WORDS] __asm__("koibl__pool");   // koibl_emit_n needs to know where it is
+#else
 static int pool[KOIBL_BUF_WORDS];
+#endif
 // The step's koibl_io, at the same DMEM address on every tile: a blocking
 // stage keeps its io pointer while it moves between tiles.
 static koibl_io io;
@@ -2222,8 +2295,9 @@ static KOIBL__SMALL(4) int round_next(const volatile uint32_t *m, int nw, int la
     return -1;
 }
 // Output o's items (x) are in the queue or beside it: its group marks go.
-static uint32_t group_bits[KOIBL_BUF_WORDS / 32];
-static uint32_t group_outs;                 // the outputs that have any
+uint32_t koibl__group_bits[KOIBL_BUF_WORDS / 32 + 2];
+#define group_bits koibl__group_bits
+#define group_outs koibl__group_bits[KOIBL_BUF_WORDS / 32 + 1]   // the outputs that have any
 static inline void group_done(int n_out, int n, int o) {
     if (__builtin_expect(!(group_outs >> o & 1u), 1)) return;
     group_outs &= ~(1u << o);
@@ -2231,41 +2305,27 @@ static inline void group_done(int n_out, int n, int o) {
         for (int i = 0; i < KOIBL_BUF_WORDS / 32; i++) group_bits[i] = 0;
         return;
     }
-    for (uint32_t at = (uint32_t)(o * KOIBL__SHARE(n_out)), end = at + (uint32_t)n; at < end; at++)
-        group_bits[at >> 5] &= ~(1u << (at & 31u));
+    const uint32_t at = (uint32_t)(o * KOIBL__SHARE(n_out)), end = at + (uint32_t)n;
+    for (uint32_t i = at >> 5; 32u * i < end; i++) {
+        uint32_t v = 0xffffffffu;
+        if (32u * i < at) v <<= at & 31u;
+        if (end - 32u * i < 32u) v &= ~(0xffffffffu << (end & 31u));
+        group_bits[i] &= ~v;
+    }
 }
 static inline void mq_shut(koibl_mpmc *q) {
     koibl_amoadd(&q->open, -1);
     wake_closed(q);
 }
 // n items into q, their room taken: ready before. The items' room is free or
-// about to be (koibl_mpmc_wait_free); a consumer that claims one before its
+// about to be (koibl_mpmc_put); a consumer that claims one before its
 // mark lands waits for it, so one fence is enough: what the stage wrote,
 // and the values, before the marks.
-static inline __attribute__((always_inline)) void mq_values(volatile int *slot, int t, const int *items, int n, int m) {
-    int i = 0;
-    for (; i + 4 <= n; i += 4) {                     // eight loads in flight (the items may be in DRAM)
-        volatile int *const s0 = slot + 2 * ((t + i) & m), *const s1 = slot + 2 * ((t + i + 1) & m);
-        volatile int *const s2 = slot + 2 * ((t + i + 2) & m), *const s3 = slot + 2 * ((t + i + 3) & m);
-        const int q0 = s0[0], q1 = s1[0], q2 = s2[0], q3 = s3[0];
-        const int v0 = items[i], v1 = items[i + 1], v2 = items[i + 2], v3 = items[i + 3];
-        if ((q0 ^ (t + i)) | (q1 ^ (t + i + 1)) | (q2 ^ (t + i + 2)) | (q3 ^ (t + i + 3)))
-            while (s0[0] != t + i || s1[0] != t + i + 1 || s2[0] != t + i + 2 || s3[0] != t + i + 3) { }
-        s0[1] = v0; s1[1] = v1; s2[1] = v2; s3[1] = v3;
-    }
-    for (; i < n; i++) {
-        volatile int *const s = slot + 2 * ((t + i) & m);
-        const int v = items[i];
-        while (s[0] != t + i) { }
-        s[1] = v;
-    }
-}
 static int __attribute__((noinline, section(".text.koibl_mq.7"))) mq_fill(koibl_mpmc *q, const int *items, int n, int cap) {
     const int t = koibl_amoadd(&q->tail, n), m = cap - 1;
-    volatile int *const slot = q->slot;
-    mq_values(slot, t, items, n, m);
+    koibl_mpmc_put(q, items, t, n, m);
     koibl_fence();
-    for (int i = 0; i < n; i++) slot[2 * ((t + i) & m)] = t + i + 1;
+    koibl_mpmc_mark(q, t, n, m, 1);
     return koibl_amoadd(&q->ready, n);
 }
 // The same, for a commit with groups (bits: its marks; at: where its first
@@ -2274,11 +2334,19 @@ static int __attribute__((noinline, section(".text.koibl_cold"))) mq_fill_groups
     if (!q->marks) return mq_fill(q, items, n, cap);
     const int t = koibl_amoadd(&q->tail, n), m = cap - 1;
     volatile int *const slot = q->slot;
-    mq_values(slot, t, items, n, m);
+    koibl_mpmc_put(q, items, t, n, m);
     koibl_fence();
-    for (int i = 0; i < n; i++, at++) slot[2 * ((t + i) & m)] = t + i + 1 + (int)(bits[at >> 5] >> (at & 31u) & 1u);
+    uint32_t v = bits[at >> 5] >> (at & 31u);        // a load a word: it may be in DRAM
+    for (int i = 0; i < n; i++) {
+        slot[2 * ((t + i) & m)] = t + i + 1 + (int)(v & 1u);
+        v >>= 1;
+        if (!(++at & 31u)) v = bits[at >> 5];
+    }
     return koibl_amoadd(&q->ready, n);
 }
+// After the producers' words: the size of the first group each has waiting,
+// valid while its bit is set. So whether a turn is of use is one load away.
+static inline volatile uint32_t *round_first(volatile uint32_t *m, int n_prod) { return m + ((n_prod + 31) >> 5) + 2 * n_prod; }
 // n of a commit's items fit: how many go without splitting a group. bits:
 // its marks; at: where its first item was in the output buffer.
 static KOIBL__SMALL(4) int whole_groups(const uint32_t *bits, uint32_t at, int n) {
@@ -2286,8 +2354,15 @@ static KOIBL__SMALL(4) int whole_groups(const uint32_t *bits, uint32_t at, int n
     while (n && v >> (i & 31u) & 1u) { n--; if (!(i-- & 31u)) v = bits[i >> 5]; }
     return n;
 }
-// How much of what a producer (w, a) has waiting fits in `free` slots: its
-// whole frames | items << 4; or, negative, its first group's size.
+// The size of the group at item at, of n items (bits: in the tile, or in DRAM: a load a word).
+static inline __attribute__((always_inline)) int first_group(const uint32_t *bits, uint32_t at, int n) {
+    int size = 1;
+    uint32_t i = at + 1u, v = bits[i >> 5] >> (i & 31u);
+    while (size < n && v & 1u) { size++; v >>= 1; if (!(++i & 31u)) v = bits[i >> 5]; }
+    return size;
+}
+// How much of what a producer (w, a) has waiting fits in `free` slots, its
+// first group at least: whole frames | items << 4.
 // (Nothing through pointers: a stage's stack is in DRAM.)
 static KOIBL__SMALL(4) int round_take(const koibl_mpmc *q, uint32_t w, uint32_t a, int free) {
     int k = 0, sum = 0;
@@ -2296,16 +2371,8 @@ static KOIBL__SMALL(4) int round_take(const koibl_mpmc *q, uint32_t w, uint32_t 
         const uint32_t f = p[0];
         const int c = (int)(f & 255u);
         if (sum + c > free) {                        // the groups of this one that fit
-            int n = free - sum, size = 1;
-            if (n < 0) n = 0;
-            if (f >> 24) {
-                const uint32_t at = (f >> 16 & 255u) + (f >> 8 & 255u);
-                if (n) n = whole_groups(p + 1, at, n);
-                if (!n && !k)
-                    while (size < c && p[1 + ((at + (uint32_t)size) >> 5)] >> ((at + (uint32_t)size) & 31u) & 1u) size++;
-            }
-            if (!n && !k) return -size;
-            sum += n;
+            const int n = free - sum;
+            sum += n && f >> 24 ? whole_groups(p + 1, (f >> 16 & 255u) + (f >> 8 & 255u), n) : n;
             break;
         }
         sum += c;
@@ -2315,16 +2382,16 @@ static KOIBL__SMALL(4) int round_take(const koibl_mpmc *q, uint32_t w, uint32_t 
 }
 #ifndef KOIBL__TEST_STRICT                           // tests/ctxturns hangs without this
 // Producer j's first group doesn't fit (need: its size), and no consumer is
-// popping: the next producer with one that does, as round_take has it
-// (| producer << 16); or, negative, the smallest first group.
+// popping: the next producer with one that does; or, negative, the smallest
+// first group.
 static int __attribute__((noinline, section(".text.koibl_cold"))) round_any(koibl_mpmc *q, int j, int free, int need) {
     if (!free) return -1;                        // full: no need to look at them all
-    const int nw = (q->n_prod + 31) >> 5;
-    const volatile uint32_t *const m = round_of(q);
+    const int np = q->n_prod, nw = (np + 31) >> 5;
+    volatile uint32_t *const m = round_of(q), *const first = round_first(m, np);
     for (int i = round_next(m, nw, j); i != j; i = round_next(m, nw, i)) {
-        const int r = round_take(q, m[nw + 2 * i], m[nw + 2 * i + 1], free);
-        if (r >= 0) return r | i << 16;
-        if (-r < need) need = -r;
+        const int size = (int)first[i];
+        if (size <= free) return i;
+        if (size < need) need = size;
     }
     return -need;
 }
@@ -2333,7 +2400,8 @@ static int __attribute__((noinline, section(".text.koibl_cold"))) round_any(koib
 static KOIBL__SMALL(4) void koibl__hand_out(koibl_mpmc *q) {
     if (koibl_amoadd(&q->gate, 1)) return;           // whoever is inside looks again
     volatile uint32_t *const m = round_of(q);
-    const int nw = (q->n_prod + 31) >> 5;
+    const int np = q->n_prod, nw = (np + 31) >> 5;
+    volatile uint32_t *const first = round_first(m, np);
     int seen;
     do {
         // Mostly a consumer comes for one turn, so round trips are what this
@@ -2360,19 +2428,17 @@ static KOIBL__SMALL(4) void koibl__hand_out(koibl_mpmc *q) {
                 }
                 if (!turns) { free = koibl_amoadd(&q->credits, -KOIBL__TURNS); turns = 1; }
             }
-            uint32_t w = m[nw + 2 * j], a = m[nw + 2 * j + 1];
-            int k = j, n = (int)(w & 511u), take = KOIBL__FRAMES(w);   // whose items go, how many, and the frames that empties
-            if (n > free) {
-                n = round_take(q, w, a, free);
-                if (n >= 0) { take = n & 15; n >>= 4; }
-            }
-            if (n >= 0) last = j;
+            int k = j;                                   // whose items go
+            const int size = (int)first[j];
+            if (size <= free) last = j;
             else {
+                int need = size;
 #ifndef KOIBL__TEST_STRICT
-                if (!popping) n = round_any(q, j, free, -n);   // who stops popping comes here after that
+                if (!popping && (k = round_any(q, j, free, size)) < 0) need = -k;   // who stops popping comes here after that
+#else
+                k = -1;
 #endif
-                if (n < 0) {
-                    const int need = -n;
+                if (popping || k < 0) {
                     q->need = need;
                     q->next = j;
                     q->turn = last;
@@ -2383,12 +2449,10 @@ static KOIBL__SMALL(4) void koibl__hand_out(koibl_mpmc *q) {
                     j = -1;
                     continue;
                 }
-                k = n >> 16;
-                take = n & 15;
-                n = n >> 4 & 511;
-                w = m[nw + 2 * k];
-                a = m[nw + 2 * k + 1];
             }
+            const uint32_t w = m[nw + 2 * k], a = m[nw + 2 * k + 1];
+            int n = (int)(w & 511u), take = KOIBL__FRAMES(w);   // how many, and the frames that empties
+            if (n > free) { n = round_take(q, w, a, free); take = n & 15; n >>= 4; }
             free -= n;
             koibl_amoadd(&q->credits, -n);
 #ifdef KOIBL_STATS
@@ -2416,7 +2480,13 @@ static KOIBL__SMALL(4) void koibl__hand_out(koibl_mpmc *q) {
             const uint32_t was = (uint32_t)koibl_amoadd((volatile int *)&m[nw + 2 * k],
                                                         (int)(((h - (w >> 28)) << 28) - (uint32_t)take * KOIBL__FRAME - (uint32_t)n));
             const int more = KOIBL__FRAMES(was) - take;
-            if (more) koibl_amoor((volatile int *)&m[k >> 5], (int)bit);   // some are left, or came meanwhile: to the round's end
+            if (more) {                              // some are left, or came meanwhile: to the round's end
+                const uint32_t *const p = (const uint32_t *)q->park + KOIBL__AREA_AT(a) + h * KOIBL__AREA_SIZE(a);
+                const uint32_t f = p[0];
+                first[k] = f >> 24 ? (uint32_t)first_group(p + 1, (f >> 16 & 255u) + (f >> 8 & 255u), (int)(f & 255u)) : 1u;
+                koibl_fence();
+                koibl_amoor((volatile int *)&m[k >> 5], (int)bit);
+            }
             if ((was & KOIBL__WAITS) && take) {
                 if (was & KOIBL__HOME_WAY) lane_ring(was >> 16 & 0xfffu);
                 else wake_j((int)(was >> 16 & 0xfffu));
@@ -2491,7 +2561,7 @@ static inline __attribute__((always_inline)) int mq_commit(koibl_mpmc *q, const 
     const int used = q->cap - (c - n);
     if (used > q->hwm) q->hwm = used;
 #endif
-    wake_ready(q, __builtin_expect(group_outs >> k & 1u, 0) ? mq_fill_groups(q, items, n, cap, group_bits, (uint32_t)(items - pool)) : mq_fill(q, items, n, cap), n, b);
+    wake_ready(q, __builtin_expect(group_outs >> k & 1u, 0) && q->marks ? mq_fill_groups(q, items, n, cap, group_bits, (uint32_t)(items - pool)) : mq_fill(q, items, n, cap), n, b);
     return 0;
 }
 // A producer (w: its word) whose last items may still wait beside the queue, closes it.
@@ -2547,11 +2617,21 @@ static int __attribute__((noinline, section(".text.koibl_mq.9"))) mq_park(koibl_
     if (!KOIBL__FRAMES(v)) {
         volatile uint32_t *const m = round_of(q);
         const int j = (int)(w - m - ((np + 31) >> 5)) >> 1;
+        const int size = marks ? first_group(group_bits, (uint32_t)(items - pool), n) : 1;
+        round_first(m, np)[j] = (uint32_t)size;
+        koibl_fence();
         koibl_amoor((volatile int *)&m[j >> 5], (int)(1u << (j & 31)));
         koibl_fence();
-        // others wait already, and there is no room for the next, or none at all: whoever makes it sees this one
+        // Others wait already, and there is no room for the next, or none
+        // at all: whoever makes it sees this one. Nor is a round of use if
+        // this one's first group doesn't fit either, and a smaller one is
+        // waited for (need). That holds if nobody hands out now (gate, read
+        // first): who starts later sees this one's bit.
+        const int idle = !q->gate;
+        koibl_fence();
         const int free = q->credits + KOIBL__TURNS, need = q->need;
-        if (!(free < KOIBL__TURNS / 2 && free < need && free < 1)) koibl__hand_out(q);
+        if (!(free < KOIBL__TURNS / 2 && free < need)) koibl__hand_out(q);
+        else if (free >= 1 && !(idle && free < size && need <= size)) koibl__hand_out(q);
     }
     return KOIBL__FRAMES(v + add) < steps ? 1 : 3;
 }
@@ -3885,7 +3965,7 @@ int KOIBL__CTX(5) koibl_pop_n(koibl_io *iop, int i, int *out, int n) {
     }
     return got;
 }
-void KOIBL__CTX(5) koibl__group(const koibl_io *io, int o, int n) {
+void KOIBL__COLD koibl__group_k(const koibl_io *io, int o, int n) {
     uint32_t at = (uint32_t)(o * KOIBL__SHARE(io->n_out) + io->out[o].h.count - n) + 1u;   // an spsc output's buf may be in its ring
     for (n--; n > 0; n -= 32, at += 32u) {
         const uint32_t m = n < 32 ? (1u << n) - 1u : 0xffffffffu, s = at & 31u;
@@ -4537,8 +4617,14 @@ int __attribute__((noinline)) KOIBL__HOT(09) koibl__try_pop(koibl_io *iop, int i
 
 #ifdef KOIBL_HWCTX
 // koibl__copy's two halves where groups matter.
-// Output 0's item p belongs with the one before it.
-static inline void copy_mark(int p) { group_bits[p >> 5] |= 1u << (p & 31); group_outs |= 1u; }
+// The marks v of output 0's n (1 to 32) items from p on.
+static inline void copy_marks(int p, uint32_t v, int n) {
+    const uint32_t s = (uint32_t)p & 31u;
+    v &= 0xffffffffu >> (32 - n);
+    group_bits[p >> 5] |= v << s;
+    group_bits[(p >> 5) + 1] |= v >> 1 >> (31u - s);
+    group_outs |= 1u;
+}
 // send, from a q_p that keeps the groups: as many whole ones as fit in
 // `room` items at out, and their marks. This stage is q's only consumer, so
 // it looks before it takes.
@@ -4547,25 +4633,29 @@ KOIBL__COLD int koibl__copy_send(koibl_mpmc *q, int *out, int room) {
     int n = have < room ? have : room, i = 0;
     volatile int *const slot = q->slot;
     if (n <= 0) return 0;
-    for (; i + 4 <= n; i += 4) {
-        volatile int *const s0 = slot + 2 * ((t + i) & m), *const s1 = slot + 2 * ((t + i + 1) & m);
-        volatile int *const s2 = slot + 2 * ((t + i + 2) & m), *const s3 = slot + 2 * ((t + i + 3) & m);
-        uint32_t q0, q1, q2, q3;
-        int v0, v1, v2, v3;
-        do {                                         // again if its producer is still at it
-            q0 = (uint32_t)(s0[0] - (t + i + 1)); q1 = (uint32_t)(s1[0] - (t + i + 2));
-            q2 = (uint32_t)(s2[0] - (t + i + 3)); q3 = (uint32_t)(s3[0] - (t + i + 4));
-            v0 = s0[1]; v1 = s1[1]; v2 = s2[1]; v3 = s3[1];
-        } while (__builtin_expect((q0 | q1 | q2 | q3) > 1u, 0));
-        out[i] = v0; out[i + 1] = v1; out[i + 2] = v2; out[i + 3] = v3;
-        group_bits[i >> 5] |= (q0 | q1 << 1 | q2 << 2 | q3 << 3) << (i & 31);
-    }
-    for (; i < n; i++) {
-        volatile int *const s = slot + 2 * ((t + i) & m);
-        uint32_t q0;
-        do q0 = (uint32_t)(s[0] - (t + i + 1)); while (q0 > 1u);
-        out[i] = s[1];
-        group_bits[i >> 5] |= q0 << (i & 31);
+    KOIBL__RUNS(q, t + i, n, m, p, run) {
+        const int end = i + run;
+        for (; i + 4 <= end; i += 4, p += 8) {
+            uint32_t q0, q1, q2, q3;
+            int v0, v1, v2, v3;
+            do {                                     // again if its producer is still at it
+                q0 = (uint32_t)p[0]; q1 = (uint32_t)p[2]; q2 = (uint32_t)p[4]; q3 = (uint32_t)p[6];
+                v0 = p[1]; v1 = p[3]; v2 = p[5]; v3 = p[7];
+                KOIBL__LOADED(q0, q1, q2, q3);
+                const uint32_t x = (uint32_t)(t + i + 1);
+                q0 -= x; q1 -= x + 1u; q2 -= x + 2u; q3 -= x + 3u;
+            } while (__builtin_expect((q0 | q1 | q2 | q3) > 1u, 0));
+            out[i] = v0; out[i + 1] = v1; out[i + 2] = v2; out[i + 3] = v3;
+            const uint32_t g = q0 | q1 << 1 | q2 << 2 | q3 << 3, s = (uint32_t)i & 31u;   // a run may start anywhere
+            group_bits[i >> 5] |= g << s;
+            if (s > 28u) group_bits[(i >> 5) + 1] |= g >> (32u - s);
+        }
+        for (; i < end; i++, p += 2) {
+            uint32_t q0;
+            do q0 = (uint32_t)(p[0] - (t + i + 1)); while (q0 > 1u);
+            out[i] = p[1];
+            group_bits[i >> 5] |= q0 << (i & 31);
+        }
     }
     if (n < have) {                                  // does the last one go on?
         volatile int *const s = slot + 2 * ((t + n) & m);
@@ -4601,7 +4691,7 @@ KOIBL__COLD int koibl__copy_recv(koibl_spsc *c, int *out, int room, int all) {
     while (h != t && n < room) {
         const uint32_t sl = ring_slot(h, size);
         const int w = *ring_word(c->ring, sl), len = w & 0xffff;
-        uint32_t mk[KOIBL_BUF_WORDS / 32 + 1] = { 0 };
+        uint32_t mk[KOIBL_BUF_WORDS / 32 + 2] = { 0 };
         if (w >> 16) for (int j = 0; j < len; j += 32) mk[j >> 5] = (uint32_t)*ring_word(c->ring, ring_slot(ring_adv(h, 1u + (uint32_t)(len + (j >> 5)), size), size));
         int take = len - (int)k;
         if (take > room - n) {
@@ -4611,8 +4701,12 @@ KOIBL__COLD int koibl__copy_recv(koibl_spsc *c, int *out, int room, int all) {
             if (!take) break;
         }
         ring_items(c, sl + 1u + k, out + n, take, size);
-        if (all) for (int j = 1; j < take; j++) copy_mark(n + j);
-        else if (w >> 16) for (int j = 1; j < take; j++) if (mk[(k + (uint32_t)j) >> 5] >> ((k + (uint32_t)j) & 31u) & 1u) copy_mark(n + j);
+        if (all || w >> 16)                          // the first one starts a group
+            for (int j = 1; j < take; j += 32) {
+                const uint32_t at = k + (uint32_t)j, *const b = &mk[at >> 5], s = at & 31u;
+                const uint32_t v = all ? 0xffffffffu : b[0] >> s | (s ? b[1] << (32u - s) : 0u);
+                copy_marks(n + j, v, take - j < 32 ? take - j : 32);
+            }
         n += take;
         k += (uint32_t)take;
         if ((int)k == len) { h = ring_adv(h, (uint32_t)len + 1u + (w >> 16 ? ((uint32_t)len + 31u) >> 5 : 0u), size); k = 0; }

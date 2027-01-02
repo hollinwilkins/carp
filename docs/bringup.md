@@ -2040,3 +2040,13 @@ With the new bridges, `tests/hostq` with `-DKOIBL_HWCTX` hung in every run. From
 - **Cause:** a step reserved one slot on every output before it ran. Three producers at once took one slot each in every queue, so none of them found the 3 it needed in one queue. Each gave up, gave its slots back and tried again.
 - **Fix:** no reservation before a step (milestone16.md 4.9). A stage takes room when it emits, on that output only, and holds none while it waits.
 - **`koibl_emit_n` needs room for the whole group at once,** so anything that holds slots while it waits for more can do this. A retry that gives up everything first was tried as well, but not holding anything in the first place is simpler.
+
+#### B55. Copy loops that spill to DRAM (2027-01-01)
+
+A pop cost 26 cycles an item, although it sends eight loads at once and a round trip is 17 cycles.
+
+- **Cause:** the loop kept a pointer for each of four slots, the values, their marks and the expected marks. That is more than the registers, so the compiler put three values on the stack in the middle of the loop. A stage's stack is in DRAM: storing a value waits for its load, and reading it back is another round trip.
+- **How to see it:** look for `(sp)` inside the loop in the tile's disassembly. The C code shows nothing.
+- **Fix:** slots are contiguous up to the array's end, so one pointer does, and the comparison works in the registers that hold the marks (`koibl__in_row`).
+- **The same rule for a stage's own code:** an array on its stack is in DRAM. Load several elements before using the first one, as `koibl_emit_n` does now.
+- Addresses of globals can end up on the stack too, when a loop uses them (`KOIBL__ADDR`).
