@@ -65,19 +65,19 @@ int main(void) {
     koibl_stage * host = koibl_host_stage(g);
 
     // attach the host stage to write to the in queue at output port 0
-    koibl_produce(host, in, 16);
+    koibl_produce(host, in);
 
     // attach the host stage to read from the out queue at input port 0
     koibl_consume(host, out);
 
     // create a scale stage instance
-    koibl_stage * scale = koibl_stage_new(g, scale, &(scale_t){ 2 }, sizeof(scale_t));
+    koibl_stage * scaler = koibl_stage_new(g, scale, &(ex_scale){ 2 }, sizeof(ex_scale));
 
     // attach the scale stage to read from the in queue at input port 0
-    koibl_consume(scale, in);
+    koibl_consume(scaler, in);
 
     // attach the scale stage to write to the out queue at output port 0
-    koibl_produce(scale, out, 16);
+    koibl_produce(scaler, out);
 
     // materialize the graph, either on the CPU or HammerBlade device depending on configuration
     koibl_io *io = koibl_start(g, (koibl_run_opts){ .workers = 2 });
