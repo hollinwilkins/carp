@@ -4,7 +4,7 @@
 lassign $argv name out list incs
 set part xck26-sfvc784-2LV-c
 if {$name eq "unit"} {
-    read_verilog -sv [file join [file dirname [info script]] koibl_ctx_unit.sv]
+    read_verilog -sv [lsearch -inline [split [read [set f [open $list]]] "\n"] */koibl_ctx_unit.sv]
     synth_design -top koibl_ctx_unit -part $part -mode out_of_context
 } else {
     set f [open $list]; set files [split [string trim [read $f]] "\n"]; close $f

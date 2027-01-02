@@ -53,8 +53,13 @@ To change one, commit on its `koibl` branch and push it, then commit the new
 submodule pointer in the repo around it, from the inside out: bsg_manycore,
 zynq-parrot, koi-blade. To take in upstream, merge its `master` into `koibl`.
 Merge, don't rebase: older commits point at commits on those branches.
-bsg_manycore's `koibl` starts at `5f7572bd`, which is 92 commits behind the
-fork's `master`.
+The last merge was upstream's `795245e9` on 2027-01-02 (B56). A merge of
+bsg_manycore may need a newer BaseJump STL too, which is upstream's repo at a
+newer commit.
+
+The hardware contexts are commit `96df6d48` in bsg_manycore. They are a build
+option: `KOIBL_HWCTX=1 scripts/hb-fpga.sh` builds tiles with eight contexts,
+and without it the core is upstream's.
 
 A checkout from before the change: run `scripts/zp-patches.sh revert` before
 pulling (the pull deletes the patches and the script). Then
@@ -73,7 +78,8 @@ cd zynq-parrot && make checkout          # 4m32s, logs/checkout.log
 ZynqParrot is pinned at **`88e21981ff19b3d7fe408cda251c3ddade05ba88`** (master,
 2026-06-16, "Merge pull request #127 … add-bp-minimal-readme").
 
-Its submodules, at the commits it records:
+Its submodules, at the commits it recorded then (bsg_manycore and basejump_stl
+have moved since, see B56):
 
 | Submodule | Commit | describe |
 |---|---|---|
@@ -2076,3 +2082,47 @@ A pop cost 26 cycles an item, although it sends eight loads at once and a round 
 - **Fix:** slots are contiguous up to the array's end, so one pointer does, and the comparison works in the registers that hold the marks (`koibl__in_row`).
 - **The same rule for a stage's own code:** an array on its stack is in DRAM. Load several elements before using the first one, as `koibl_emit_n` does now.
 - Addresses of globals can end up on the stack too, when a loop uses them (`KOIBL__ADDR`).
+
+#### B56. Upstream's bsg_manycore under our changes (2027-01-02)
+
+Upstream's `master` (`795245e9`, 92 commits) is merged into our bsg_manycore
+fork, and the hardware contexts are on top as a commit instead of a patch that
+a script applied.
+
+| Submodule | Before | Now |
+|---|---|---|
+| import/bsg_manycore (`koibl`) | a25a7e05 | 96df6d48 |
+| import/basejump_stl | b17588e1 | 9b141608 (upstream's; the new bsg_manycore needs its cache and tag master) |
+| import/bsg_replicant | 83e2441b | the same: its 38 newer commits are mostly simulator and macOS work |
+
+- **Contexts are a build option** (`KOIBL_HWCTX=1`). The number comes from a package, `koibl_cfg_pkg.sv` (0) or `koibl_cfg_ctx_pkg.sv` (8), because the Makefiles' defines don't reach Vivado through the IP packaging.
+- **Fixes in the core that came with it:** an older floating-point result could overwrite a newer `flw`; a result could be written back twice in a stall; an `.aq` fence could clear too early; FP flags were lost when another CSR instruction issued; flags and signs of `fcvt` and `fmul`.
+- **What the contexts needed:** upstream changed when the FP write-back stages move. The context number beside the `flw` write-back now follows the remote response when one is forced in, and the one beside the FPU's last stage moves every cycle.
+- **Checked in the one-tile testbench** (short runs): with 0 and with 8 contexts, the same trace, cycle for cycle, as upstream's core on 750 random programs and 146 directed cases. `make ctx` in `testbenches/single_tile` mixes random programs over the contexts: 300 mixes, 12,568 switches, nothing wrong. Nine of twelve planted bugs are caught; the other three look like they can't change anything (a remote response can't arrive before MEM holds the running context).
+
+Bitstreams at 40 MHz:
+
+| Firmware | LUTs before | LUTs now | Slack now |
+|---|---|---|---|
+| manycore2ctx | 86,991 (74.3%) | 90,403 (77.2%) | +6.38 ns |
+| manycore2c | 78,277 (66.8%) | 79,694 (68.0%) | +11.09 ns |
+| hammerblade (BlackParrot) | not compared | 82,861 (70.8%) | +14.06 ns |
+
+On the KV260, all of it passes: the board set (18 of 18) on both machines, the
+cases that used to hang, the soak programs, the contexts' own unit test, and
+`hello` with `hello_world` on BlackParrot.
+
+Cycles on the new hardware ÷ the old, same programs (under 1 is faster):
+
+| Program | manycore2c | manycore2ctx |
+|---|---|---|
+| kvg2, two cells | 0.978 | 0.991 |
+| kvg2, in order | 1.005 | 1.000 |
+| g1 (9 results) | 1.000 | 1.001 |
+| sharedq (16) | 1.000 | 1.001 |
+| bridge (48) | 0.998 | 1.003 |
+| geometric mean of all programs | 0.998 | 1.000 |
+
+So the merge costs area and no speed. Single results move by up to 6%, one run
+each. The firmware from before is in `build/kv260/fw-before-merge/` on the
+workstation.

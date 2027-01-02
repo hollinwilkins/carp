@@ -11,6 +11,8 @@
 # HB_DESIGN: hammerblade (BlackParrot and the manycore, the default) or
 # manycore. HB_MACHINE_PATH: the bsg_replicant machine (default: the design's,
 # pod_X1Y1_mesh_X2Y2_hbm_one_pseudo_channel).
+# KOIBL_HWCTX=1: our tiles, with eight hardware contexts each (firmware
+# manycore2ctx, milestone16.md); without it, upstream's tiles (manycore2c).
 # Needs the submodule's koibl branch (it has the KV260 board).  Log: logs/hb-fpga-<target>-<timestamp>.log
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,6 +32,7 @@ VIV="$ZP_DIR/cosim/$DESIGN-example/vivado"
 # a *_koibl machine (milestone15.md H3): every tile a koibl_tile, whose RTL
 # manycore-example's Makefile.hardware adds to the file list
 [[ "${BSG_MACHINE_PATH:-}" == *_koibl ]] && export KOIBL_TILE_RTL="$REPO/rtl/koibl_sched"
+export KOIBL_HWCTX="${KOIBL_HWCTX:-0}"
 rm -f "$VIV/"{config,vivado}.tcl
 
 targets=("$@"); [[ ${#targets[@]} -eq 0 ]] && targets=(fpga_build)

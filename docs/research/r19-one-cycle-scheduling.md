@@ -1,6 +1,6 @@
 # R19: Scheduling a tile's stages in one cycle
 
-**Status:** design D is in RTL and measured (2026-12-31): [rtl/koibl_ctx](../../rtl/koibl_ctx). Its unit passes a model test, its core passes [tests/multicell/ctx](../../tests/multicell/ctx) in cosim, and it runs on the KV260, on all 8 tiles of the two-cell machine. koibl itself doesn't use it yet. Everything here is *from Claude* unless marked. Prior art: papers read for this note are marked **[read]**, abstracts, slides or search excerpts **[excerpt]**, and what is from memory **[memory]**, to be checked before it is cited (as in [R7](r7-related-work.md)).
+**Status:** design D is in RTL and measured (2026-12-31): [rtl/koibl_ctx](../../rtl/koibl_ctx). Its unit passes a model test, its core passes [tests/multicell/ctx](../../tests/multicell/ctx) in cosim, and it runs on the KV260, on all 8 tiles of the two-cell machine. koibl uses it with `-DKOIBL_HWCTX` ([M16](../planning/milestone16.md)), and the RTL is now in our bsg_manycore fork. Everything here is *from Claude* unless marked. Prior art: papers read for this note are marked **[read]**, abstracts, slides or search excerpts **[excerpt]**, and what is from memory **[memory]**, to be checked before it is cited (as in [R7](r7-related-work.md)).
 **Question** (*from user*): "Warp scheduling is extremely fast, it schedules warps every cycle. I want you to explore designs where the tiles could be scheduled in 1 cycle based on queue readiness."
 **Answer:**
 - **Yes, the decision takes one cycle, and the whole switch two.** A GPU can pick a warp every cycle because every warp it picks from is already *resident*: registers, PC and readiness bits sit in the core. koibl's stages aren't. Their state is in DRAM, so a switch today is a search, a claim, a descriptor fetch and a register save, 400 to 4,700 cycles. No faster scheduler fixes that; the stages have to live in the tile.
@@ -202,7 +202,7 @@ It is worth building only if D shows tiles stalled on loads with other contexts 
 
 ## What was built and measured
 
-[rtl/koibl_ctx](../../rtl/koibl_ctx): the unit, the banked register file, a patch to four files of the core and its tile (`apply.sh`, for a copy of zynq-parrot; the stock machine stays the default), and `koibl_ctx.h` for tile code.
+The RTL is in our bsg_manycore fork (`v/vanilla_bean/koibl_ctx_unit.sv`, `koibl_ctx_regfile.sv`, and changes to the core and its tile), built with `KOIBL_HWCTX=1`; without it a tile is upstream's. (Until 2027-01-01 it was a patch for a copy of zynq-parrot.) [rtl/koibl_ctx](../../rtl/koibl_ctx) has its tests, its synthesis script and `koibl_ctx.h` for tile code.
 
 **The unit against a model** (`rtl/koibl_ctx/tb`): 8 million random operations, 1.0 million switches, stalled and flushed waits, spawns and exits, and network operations at the same time. No difference.
 

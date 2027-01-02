@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # LUTs, block RAM and timing of the contexts: rtl/koibl_ctx/synth.sh ZYNQ_PARROT_DIR [stock|ctx|unit ...]
-# The tree's RTL is copied; the copy gets the patch or not (apply.sh).
+# stock and ctx are the tree's two tiles, KOIBL_HWCTX=0 and 1.
 set -euo pipefail
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ZP="$(cd "$1" && pwd)"; shift
@@ -13,10 +13,9 @@ for n in "${@:-stock ctx unit}"; do for name in $n; do
     cp -r "$ZP/import/bsg_manycore/"{v,machines} "$T/import/bsg_manycore/"
     ln -s "$ZP/import/bsg_manycore/imports/HardFloat" "$T/import/bsg_manycore/imports/HardFloat"
     cp "$ZP/cosim/manycore-example/Makefile.hardware" "$T/cosim/manycore-example/"
-    "$D/apply.sh" revert "$T" >/dev/null 2>&1 || true
-    [[ "$name" == stock ]] || "$D/apply.sh" apply "$T" >/dev/null
+    hw=1; [[ "$name" == stock ]] && hw=0
     M="$T/import/bsg_manycore"
-    make -s --no-print-directory -f - BASEJUMP_STL_DIR="$STL" BSG_MANYCORE_DIR="$M" DESIGN_DIR=/none DESIGN_VSRC_DIR=/none \
+    make -s --no-print-directory -f - KOIBL_HWCTX=$hw BASEJUMP_STL_DIR="$STL" BSG_MANYCORE_DIR="$M" DESIGN_DIR=/none DESIGN_VSRC_DIR=/none \
         COSIM_VSRC_DIR=/none > files_$name.txt <<MK
 include $T/cosim/manycore-example/Makefile.hardware
 all:
