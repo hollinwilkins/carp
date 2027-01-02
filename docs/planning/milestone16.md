@@ -205,7 +205,7 @@ With `-DKOIBL_HWCTX` most queues between cells run on lanes. A bridge (`q_p`, se
 - **Small queues pay for the marks:** with a capacity of 64, contexts are about 5% slower on average.
 - **A bug found on the way:** a stage's stack could overflow (bringup.md B53), in the version before too.
 - **g1 across cells** is the same: 91 cycles an item with contexts, 122 vanilla.
-- **Against vanilla, this test is 8% slower with contexts.** It has 12 stages that emit groups all the time and wait little, so the contexts bring nothing, and noting every group costs something.
+- **Against vanilla, this test is 9% slower with contexts on average,** from 0.73× to 1.50× (`logs/vanilla-v16.txt`, `logs/hwctx-v16.txt`). With a capacity of 4 or 32 it is mostly faster, with 256 always slower: 1.26–1.50×. It has 12 stages that emit groups all the time and wait little, so the contexts bring nothing, and noting every group costs something.
 
 ### 4.9 Vanilla reserves nothing before a step either
 
